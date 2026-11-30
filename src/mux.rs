@@ -247,6 +247,7 @@ fn title_loop<F>(
 where
     F: FnMut(usize) -> Result<(), TitleError>,
 {
+    let _awake = crate::KeepAwake::acquire();
     let multi_title = indices.len() > 1;
     let mut titles_written = 0usize;
     // A hard failure `keep_going` passed over: the rip's outcome when no title was written.

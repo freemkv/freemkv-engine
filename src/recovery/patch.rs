@@ -1300,6 +1300,7 @@ pub(crate) fn patch_titled(
     halt: &EngineHalt<'_>,
     main_title: Option<usize>,
 ) -> Result<PatchOutcome> {
+    let _awake = crate::KeepAwake::acquire();
     halt.linked(|lib| patch_linked(disc, reader, path, opts, halt, lib, main_title))
 }
 

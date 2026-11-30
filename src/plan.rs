@@ -221,6 +221,7 @@ pub fn run(plan: &Plan, sink: &dyn Sink) -> crate::Result<Report> {
 /// ring, an opened source, a title run's options, an image run's passes, its stop token
 /// and its own event listener.
 pub fn run_with(plan: &Plan, with: RunWith<'_>, sink: &dyn Sink) -> crate::Result<Report> {
+    let _awake = crate::KeepAwake::acquire();
     let sources = with
         .sources
         .clone()

@@ -118,6 +118,7 @@ fn mux_image_titles_then(
     halt: &Halt,
     then: impl Fn(io::Result<libfreemkv::MuxOutcome>) -> io::Result<libfreemkv::MuxOutcome>,
 ) -> RipOutcome {
+    let _awake = crate::KeepAwake::acquire();
     let halt = EngineHalt::new(halt, None).with_sink(sink);
     let sink = &HaltSink {
         inner: sink,
@@ -503,6 +504,7 @@ fn remux_opening(
     halt: &Halt,
     staged_partial: Option<&Path>,
 ) -> io::Result<RemuxReport> {
+    let _awake = crate::KeepAwake::acquire();
     // §4.2: "cancellation is `EngineHalt::is_cancelled() = op.is_cancelled() || extra ||
     // sink.should_cancel()`".
     let halt = EngineHalt::new(halt, None).with_sink(sink);

@@ -906,6 +906,7 @@ pub(crate) fn recover(
     sink: &dyn Sink,
     halt: &crate::EngineHalt<'_>,
 ) -> crate::Result<MultipassResult> {
+    let _awake = crate::KeepAwake::acquire();
     let plan = plan_passes(opts.max_passes.min(u8::MAX as u32) as u8);
 
     // The recovery sweeps an image of the other raw/decrypt mode fresh; say so where users see it.

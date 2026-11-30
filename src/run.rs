@@ -183,6 +183,7 @@ pub fn recover_to_iso(
     job: &Job,
     sink: &dyn Sink,
 ) -> crate::Result<CopyResult> {
+    let _awake = crate::KeepAwake::acquire();
     let bridge = ProgressBridge::new(sink);
 
     sink.log(

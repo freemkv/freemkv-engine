@@ -406,6 +406,20 @@ the default scheduler.
 
 ---
 
+## Sleep
+
+The engine keeps the host from idle-sleeping while it works: `run`/`run_with`,
+`recover_to_iso`, multipass, sweep/patch/copy, the title loops and remuxes each
+hold a `KeepAwake` for their duration. Nothing to wire. To also cover the gaps
+between engine calls (scan, then rip, then remux), hold one yourself:
+`let _awake = freemkv_engine::KeepAwake::acquire();`. Guards are counted
+process-wide, so nesting is free. Only idle sleep is held off; the display may
+still turn off. Linux uses a logind inhibitor (`systemd-inhibit` or
+`elogind-inhibit`), macOS `caffeinate -i`, Windows `SetThreadExecutionState`;
+a host without one (e.g. a container) rips as before.
+
+---
+
 ## What NOT to do
 
 - **Don't print.** Nothing in the engine writes to stdout/stderr; neither should

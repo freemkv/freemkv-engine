@@ -149,6 +149,7 @@ pub(crate) fn copy_titled(
     halt: &EngineHalt<'_>,
     main_title: Option<usize>,
 ) -> Result<CopyResult> {
+    let _awake = crate::KeepAwake::acquire();
     // Pre-flight decrypt gate: without it, a decrypting copy of an encrypted disc
     // with no usable key would silently write ciphertext to the ISO and still
     // return Ok at exit 0. `--raw` (opts.decrypt == false) makes this a no-op.
@@ -943,6 +944,7 @@ pub(crate) fn sweep_titled(
     halt: &EngineHalt<'_>,
     main_title: Option<usize>,
 ) -> Result<CopyResult> {
+    let _awake = crate::KeepAwake::acquire();
     halt.linked(|lib| sweep_linked(disc, reader, path, opts, scope, halt, lib, main_title))
 }
 
