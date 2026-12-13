@@ -1,0 +1,131 @@
+# yaml-language-server: $schema=https://modernci.dev/schema/ci.json
+# Imported from .github/workflows/ci.yml, .github/workflows/comment-guard.yml, .github/workflows/doc-links.yml, .github/workflows/identity-guard.yml, .github/workflows/leak-guard.yml, .github/workflows/qa.yml by import-github-actions 0.0.0.
+# Would extend: pack/rust (check packs are not in the config yet; the flattened equivalent is below).
+# Scripts read GITHUB_* variables: needs env_compat: github.
+checks:
+  # from .github/workflows/ci.yml:53 (job resolve-msrv)
+  resolve-msrv:
+    run: "echo \"v=$(grep -m1 '^rust-version' Cargo.toml | sed -E 's/.*\\\"([^\\\"]+)\\\".*/\\1/')\" >> \"$GITHUB_OUTPUT\""
+    timeout: 300
+  # from .github/workflows/ci.yml:73 (job changelog)
+  changelog:
+    run: |-
+      set -e
+      # Require a CHANGELOG entry for the crate version on main
+      set -euo pipefail
+      version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+      if grep -qE "^## \[${version}\]" CHANGELOG.md; then
+        echo "CHANGELOG.md has an entry for ${version}."
+        exit 0
+      fi
+      msg="CHANGELOG.md has no '## [${version}]' entry"
+      if [ "${GITHUB_REF_NAME:-}" = "main" ] || [ "${GITHUB_BASE_REF:-}" = "main" ]; then
+        echo "::error::${msg} — main requires a changelog entry for the released version."
+        exit 1
+      fi
+      echo "::warning::${msg} (allowed on ${GITHUB_REF_NAME:-unknown}; required before it can reach main)."
+    timeout: 300
+  # from .github/workflows/ci.yml:97 (job lint)
+  # NOT CONVERTED line 106: uses freemkv/.github/.github/actions/checkout-siblings@v1 (needs actions-compat)
+  # would extend: pack/rust (from dtolnay/rust-toolchain at line 115)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 123)
+  lint:
+    run: |-
+      set -e
+      (
+      cd freemkv-engine
+      cargo fmt --check
+      )
+      (
+      cd freemkv-engine
+      cargo +stable clippy --all-targets -- -D warnings
+      )
+    tools:
+      "rust": "stable"
+    needs: ["resolve-msrv"]
+    timeout: 1200
+  # from .github/workflows/ci.yml:132 (job test)
+  # NOT CONVERTED line 141: uses freemkv/.github/.github/actions/checkout-siblings@v1 (needs actions-compat)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 149)
+  test:
+    run: |-
+      set -e
+      (
+      cd freemkv-engine
+      cargo test --tests
+      )
+    needs: ["resolve-msrv"]
+    timeout: 1800
+  # from .github/workflows/ci.yml:159 (job deny)
+  # NOT CONVERTED line 168: uses freemkv/.github/.github/actions/checkout-siblings@v1 (needs actions-compat)
+  # would extend: pack/rust (from dtolnay/rust-toolchain at line 173)
+  # NOT CONVERTED line 176: uses taiki-e/install-action@cargo-deny (needs actions-compat)
+  deny:
+    run: |-
+      set -e
+      (
+      cd freemkv-engine
+      cargo deny --all-features check advisories bans licenses sources
+      )
+    tools:
+      "rust": "stable"
+    timeout: 900
+  # from .github/workflows/ci.yml:188 (job test-release)
+  # NOT CONVERTED line 197: uses freemkv/.github/.github/actions/checkout-siblings@v1 (needs actions-compat)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 205)
+  test-release:
+    run: |-
+      set -e
+      (
+      cd freemkv-engine
+      cargo test --release --tests
+      )
+    needs: ["resolve-msrv"]
+    timeout: 2400
+  # from .github/workflows/ci.yml:229 (job consumers)
+  # NOT CONVERTED line 238: uses freemkv/.github/.github/actions/checkout-siblings@v1 (needs actions-compat)
+  # would extend: pack/rust (from dtolnay/rust-toolchain at line 265)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 268)
+  consumers:
+    run: |-
+      set -e
+      # Point the consumer at THIS engine commit
+      for c in freemkv; do
+        mkdir -p "$c/.cargo"
+        cat > "$c/.cargo/config.toml" <<'EOF'
+      [patch.crates-io]
+      libfreemkv = { path = "../libfreemkv" }
+      freemkv-keysources = { path = "../freemkv-keysources" }
+      freemkv-engine = { path = "../freemkv-engine" }
+      freemkv-i18n = { path = "../freemkv-i18n" }
+      freemkv-unlock = { path = "../freemkv-unlock" }
+      EOF
+      done
+      # Install GTK4 + libadwaita development headers (for freemkv)
+      sudo apt-get update
+      sudo apt-get install -y libgtk-4-dev libadwaita-1-dev build-essential
+      (
+      cd freemkv
+      cargo check --all-targets
+      )
+      (
+      cd freemkv
+      cargo check --all-targets --features gui
+      )
+    tools:
+      "rust": "stable"
+    timeout: 1800
+  # from .github/workflows/ci.yml:282 (job coverage)
+  # NOT CONVERTED line 291: uses freemkv/.github/.github/actions/checkout-siblings@v1 (needs actions-compat)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 300)
+  # NOT CONVERTED line 303: uses taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 (needs actions-compat)
+  # NOT CONVERTED line 312: codecov/codecov-action (coverage upload; would be a compat step with required: false)
+  coverage:
+    run: |-
+      set -e
+      (
+      cd freemkv-engine
+      cargo llvm-cov --workspace --lcov --output-path lcov.info
+      )
+    needs: ["resolve-msrv"]
+    timeout: 2400
