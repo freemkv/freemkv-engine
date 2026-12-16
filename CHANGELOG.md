@@ -4,11 +4,15 @@ All notable changes to `freemkv-engine` are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the
 project follows semantic versioning.
 
-## [Unreleased]
+## [1.8.12] — UNRELEASED
 
 ### Added
 
 - The host no longer idle-sleeps during a rip, recovery or remux (freemkv#115). Every long-running entry point holds a `KeepAwake` guard: a `systemd-inhibit`/`elogind-inhibit` sleep+idle lock on Linux, `caffeinate -i` on macOS, `SetThreadExecutionState` on Windows. Guards are counted, released if the process dies, and best effort (a host without the mechanism rips as before). Front ends may hold their own `KeepAwake` across several engine calls.
+
+### Fixed
+
+- The locked cookie is 0.18.3 and url 2.5.9, for RUSTSEC-2026-0594 and -0592.
 
 ## [1.8.11] — 2026-11-21
 
