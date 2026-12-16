@@ -12,7 +12,7 @@ project follows semantic versioning.
 
 ### Fixed
 
-- The locked cookie is 0.18.3 and url 2.5.9, for RUSTSEC-2026-0594 and -0592.
+- The locked cookie is 0.18.3, url 2.5.9 and serde_json 1.0.157, for RUSTSEC-2026-0594, -0592, -0649, -0650 and -0659.
 
 ## [1.8.11] — 2026-11-21
 
