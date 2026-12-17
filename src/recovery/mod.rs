@@ -44,17 +44,17 @@ pub(crate) fn is_damage_candidate(err: &Error) -> bool {
 
 /// Label the error that aborted a pass at `block_lba`.
 ///
-/// Only a MEDIUM/TRANSPORT fault becomes [`Error::DiscRead`] (E6000,
-/// "disc may be dirty — clean it"); every other error keeps its own code.
-/// This used to relabel *every* error, misreporting decrypt refusals as
-/// bogus `E6000 status 0x00` reads (freemkv/freemkv#55). A `DiscRead`
-/// with status `0x00` and no sense data is that bug's signature.
+/// Only a disc/medium read fault becomes [`Error::DiscRead`] (E6000,
+/// "disc may be dirty — clean it"); dead-bus transport faults and every other
+/// error keep their own code so disconnects never misreport as bad sectors.
 fn classify_pass_abort(err: Error, block_lba: u32) -> Error {
     match err {
         // Already a DiscRead: its sector is the source's own (at least as
         // precise as the batch start) and a `None` status must stay `None`.
         e @ Error::DiscRead { .. } => e,
-        // A raw SCSI or dead-bus fault, re-anchored to the block we were reading.
+        // Dead-bus / disconnected-drive fault: keep E4000/E5000/E1000 intact.
+        e if e.is_scsi_transport_failure() => e,
+        // A raw SCSI read fault, re-anchored to the block we were reading.
         e if is_read_fault(&e) => {
             let (status, sense) = extract_scsi_context(&e);
             Error::DiscRead {

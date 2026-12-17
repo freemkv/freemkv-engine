@@ -157,35 +157,37 @@ fn a_skipping_sweep_aborts_on_a_non_read_error() {
     );
 }
 
-// Dead-bus faults take the skip arm's AbortPass route and surface as E6000
-// with the transport-failure status, anchored to the failing block.
+// Dead-bus faults take the skip arm's AbortPass route and preserve their own
+// transport error code (E4000/E5000/E1000) rather than flattening into E6000.
 #[test]
 fn a_skipping_sweep_aborts_on_a_dead_bus() {
-    let faults: [fn() -> Error; 2] = [
-        || Error::IoError {
-            source: std::io::Error::other("ENODEV"),
-        },
-        || Error::DeviceNotFound {
-            path: "/dev/sr0".into(),
-        },
+    let faults: [(fn() -> Error, u16); 3] = [
+        (
+            || Error::ScsiError {
+                opcode: 0x28,
+                status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                sense: None,
+            },
+            libfreemkv::error::E_SCSI_ERROR,
+        ),
+        (
+            || Error::IoError {
+                source: std::io::Error::other("ENODEV"),
+            },
+            libfreemkv::error::E_IO_ERROR,
+        ),
+        (
+            || Error::DeviceNotFound {
+                path: "/dev/sr0".into(),
+            },
+            libfreemkv::error::E_DEVICE_NOT_FOUND,
+        ),
     ];
-    for fault in faults {
+    for (fault, expected_code) in faults {
         let (err, iso, _t) = sweep_err(Fault::Err(fault), true);
-        match err {
-            Error::DiscRead {
-                sector,
-                status,
-                sense,
-            } => {
-                assert_eq!(sector, FAIL_LBA as u64);
-                assert_eq!(
-                    status,
-                    Some(libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE)
-                );
-                assert_eq!(sense, None);
-            }
-            other => panic!("expected DiscRead, got {other:?}"),
-        }
+        assert!(err.is_scsi_transport_failure(), "got {err:?}");
+        assert_eq!(err.code(), expected_code, "got {err:?}");
+        assert_eq!(err.scsi_sense(), None);
         assert_eq!(damage_bytes(&iso), 0, "a dead bus is not a bad sector");
     }
 }

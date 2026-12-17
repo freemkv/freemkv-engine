@@ -390,6 +390,7 @@ pub fn mux_title(
     total_bytes_hint: u64,
     sink: &dyn Sink,
 ) -> std::io::Result<libfreemkv::MuxOutcome> {
+    let _awake = crate::KeepAwake::acquire();
     let opts = libfreemkv::MuxOptions {
         title_index: input_opts.title_index.unwrap_or(mux_opts.title_index),
         raw: input_opts.raw || mux_opts.raw,

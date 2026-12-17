@@ -88,6 +88,12 @@ fn every_long_running_entry_point_holds_a_guard() {
             "pub(crate) fn recover(",
         ),
         ("mux.rs", include_str!("mux.rs"), "fn title_loop<F>("),
+        ("mux.rs", include_str!("mux.rs"), "pub fn mux_title("),
+        (
+            "extract.rs",
+            include_str!("extract.rs"),
+            "pub fn extract_tree_with(",
+        ),
         (
             "remux.rs",
             include_str!("remux.rs"),

@@ -38,6 +38,7 @@ pub fn extract_tree_with(
     keys: Option<&libfreemkv::keys::KeyRing>,
     sink: &dyn Sink,
 ) -> crate::Result<libfreemkv::ExtractResult> {
+    let _awake = crate::KeepAwake::acquire();
     // One should_cancel → halt bridge for the whole engine (see `with_cancel_watcher`), so
     // cancelling even a small extraction is deterministic. Both shells poll the result.
     crate::run::with_cancel_watcher(sink, |halt| {

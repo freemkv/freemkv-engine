@@ -12,6 +12,8 @@ project follows semantic versioning.
 
 ### Fixed
 
+- Dead-bus transport failures during image copy/sweep recovery keep their own error code (`E4000`/`E5000`/`E1000`) instead of being relabeled as `E6000` ("disc may be dirty or scratched").
+- `extract_tree_with` and `mux_title` now also acquire `KeepAwake`, and `write_undo` closes its temporary file handle before renaming it (avoiding Windows sharing violations).
 - The locked cookie is 0.18.3, url 2.5.9 and serde_json 1.0.157, for RUSTSEC-2026-0594, -0592, -0649, -0650 and -0659.
 
 ## [1.8.11] — 2026-11-21

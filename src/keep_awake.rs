@@ -3,8 +3,7 @@
 //!
 //! Every long-running engine entry point (`run`, recovery sweeps and patches,
 //! multipass, title muxes, remuxes) holds a [`KeepAwake`] for its duration, so every
-//! front end gets this without wiring anything. A front end that spans several engine
-//! calls (scan, then rip, then remux) can hold its own guard across all of them.
+//! front end gets this for free, and may also hold its own guard across several calls.
 //!
 //! Guards are counted process-wide: the first one asks the OS to stay awake and the
 //! last one to drop releases it, so nested and concurrent guards cost nothing.
@@ -220,7 +219,7 @@ mod os {
         let (ready, started) = mpsc::channel::<bool>();
         let thread = std::thread::Builder::new()
             .name("freemkv-keep-awake".into())
-            .stack_size(64 * 1024)
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let _ = ready.send(set(ES_CONTINUOUS | ES_SYSTEM_REQUIRED));
                 // Returns once the sender drops.

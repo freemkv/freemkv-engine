@@ -349,6 +349,7 @@ fn write_undo(undo: &Path, image_len: u64, records: &[Record]) -> io::Result<()>
             .open(&tmp)?;
         f.write_all(&buf)?;
         f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, undo)
     };
     if let Err(e) = write() {

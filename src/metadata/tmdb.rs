@@ -926,7 +926,7 @@ pub fn map_episodes(
         .iter()
         .enumerate()
         .map(|(i, &secs)| {
-            let episode = start.saturating_add(i as u16);
+            let episode = start.saturating_add(u16::try_from(i).unwrap_or(u16::MAX));
             let name = episodes
                 .iter()
                 .find(|e| e.number == episode)
