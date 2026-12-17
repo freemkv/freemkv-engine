@@ -631,6 +631,7 @@ pub(super) fn job(target: PathBuf, replace: bool) -> RemuxJob {
         streams: StreamChoice::default(),
         target,
         replace,
+        default_audio_language: None,
     }
 }
 
@@ -1583,6 +1584,7 @@ fn branch_job(iso: PathBuf, target: PathBuf) -> RemuxJob {
         },
         target,
         replace: false,
+        default_audio_language: None,
     }
 }
 

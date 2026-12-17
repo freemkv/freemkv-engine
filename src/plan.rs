@@ -179,6 +179,9 @@ pub struct TitleOptions {
     pub skip_errors: bool,
     /// A live drive's read batch in sectors; 0 is the drive's detected maximum.
     pub batch_sectors: u16,
+    /// Optional language tag to mark as the default output audio track (`FlagDefault=1`).
+    /// `None` keeps the disc's default.
+    pub default_audio_language: Option<String>,
 }
 
 /// What a front end hands [`run_with`] beside the plan. `Default` holds nothing: the run
@@ -656,6 +659,9 @@ fn title(
             raw: plan.raw,
             selection: selection(plan, &topts, title)?,
             title_index: idx,
+            default_audio_language: crate::streams::canonical_or_raw(
+                topts.default_audio_language.as_deref(),
+            ),
         })
     };
     let outcome = match held {

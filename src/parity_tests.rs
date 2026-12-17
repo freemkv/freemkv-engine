@@ -229,6 +229,7 @@ fn parity_engine_remux_iso() {
         streams: StreamChoice::default(),
         target: target.clone(),
         replace,
+        default_audio_language: None,
     };
     for (tag, job) in [
         ("main", mk(None, false)),

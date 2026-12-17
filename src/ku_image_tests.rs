@@ -266,6 +266,7 @@ fn open_image_resolves_once_and_hands_the_set_to_every_title() {
         streams: crate::StreamChoice::default(),
         target: dir.path().join("remux.mkv"),
         replace: false,
+        default_audio_language: None,
     };
     crate::remux::remux_iso_sources(&job, f, &crate::NoopSink, &crate::Halt::new()).unwrap();
     assert_eq!(calls.len(), 1, "one request, for title 1's group");
@@ -470,6 +471,7 @@ fn a_stopped_remux_makes_no_key_request() {
         streams: crate::StreamChoice::default(),
         target: dir.path().join("remux.mkv"),
         replace: false,
+        default_audio_language: None,
     };
     let f = factory(&[(Answer::Online, &[K1])], &calls);
     let err = crate::remux::remux_iso_sources(&job, f, &Stopped, &crate::Halt::new()).unwrap_err();
@@ -1183,6 +1185,7 @@ fn a_stop_after_the_remux_open_asks_nothing_more() {
         streams: crate::StreamChoice::default(),
         target: dir.path().join("remux.mkv"),
         replace: false,
+        default_audio_language: None,
     };
     let f = factory(&[(Answer::Online, &[K1, K2])], &calls);
     let err =

@@ -529,6 +529,7 @@ fn remux_iso_with_op_token_stops_the_real_mux() {
         streams: StreamChoice::default(),
         target: target.clone(),
         replace: true,
+        default_audio_language: None,
     };
     let op = Halt::new();
     let f = factory(&[(Answer::Online, &[K1, K2])], &Calls::default());
@@ -651,6 +652,7 @@ fn remux_preempt_then_requeue_same_target() {
         streams: StreamChoice::default(),
         target: target.clone(),
         replace: true,
+        default_audio_language: None,
     };
     let f = || factory(&[(Answer::Online, &[K1, K2])], &Calls::default());
     let never = Halt::new();
@@ -826,6 +828,7 @@ fn remux_real_sync_reports_through_the_sink() {
         streams: StreamChoice::default(),
         target: dir.path().join("Movie.mkv"),
         replace: false,
+        default_audio_language: None,
     };
     let w = Watch::default();
     let f = factory(&[(Answer::Online, &[K1, K2])], &Calls::default());

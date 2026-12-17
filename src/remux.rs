@@ -44,6 +44,7 @@ pub fn mux_options_batched(raw: bool, batch_sectors: u16) -> libfreemkv::MuxOpti
         // Per title from `MuxPlan::streams` (an `iso://` title) or `InputOptions` (`dir://`).
         selection: libfreemkv::StreamSelection::default(),
         title_index: 0,
+        default_audio_language: None,
     }
 }
 
@@ -419,6 +420,9 @@ pub struct RemuxJob {
     /// Replace an existing `target`. Without it an existing target is refused
     /// before anything is read.
     pub replace: bool,
+    /// Optional language tag to mark as the default output audio track (`FlagDefault=1`).
+    /// `None` keeps the disc's default.
+    pub default_audio_language: Option<String>,
 }
 
 /// What [`remux_iso`] produced.
@@ -532,7 +536,9 @@ fn remux_opening(
     let (opened, idx, keys) = halt.linked(open)?;
     let title = &opened.disc.titles[idx];
     let selection = title_selection(title, &job.streams)?;
-    let options = mux_options(false);
+    let mut options = mux_options(false);
+    options.default_audio_language =
+        crate::streams::canonical_or_raw(job.default_audio_language.as_deref());
     land_verified(
         job,
         idx,

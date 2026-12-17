@@ -486,17 +486,48 @@ pub fn is_language_tag(tag: &str) -> bool {
     normalize_lang(tag).is_some()
 }
 
+/// Resolve `tag` (an ISO 639 code, BCP-47 locale, withdrawn DVD-era code, or English
+/// name) to its canonical 3-letter ISO 639-3 / 639-2/T code. Returns `None` for empty,
+/// unrecognized, or undetermined (`"und"`) tags.
+pub fn canonical_language_code(tag: &str) -> Option<String> {
+    normalize_lang(tag)
+        .filter(|&l| l != Language::Und)
+        .map(|l| l.to_639_3().to_string())
+}
+
+// Canonicalize an optional language tag for libfreemkv, preserving non-empty unrecognized
+// codes as passthrough while dropping empty or undetermined (`"und"`) tags.
+pub(crate) fn canonical_or_raw(tag: Option<&str>) -> Option<String> {
+    let trimmed = tag?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(lang) = normalize_lang(trimmed) {
+        return (lang != Language::Und).then(|| lang.to_639_3().to_string());
+    }
+    Some(trimmed.to_string())
+}
+
 pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
     let t = tag.trim();
     if t.is_empty() {
         return None;
     }
     let lower = t.to_ascii_lowercase();
+    let base = lower.split(['-', '_']).next().unwrap_or(&lower);
+    let iso1 = match base {
+        "iw" => "he",
+        "in" => "id",
+        "ji" => "yi",
+        "jw" => "jv",
+        "mo" => "ro",
+        other => other,
+    };
     // 639-1 two-letter, then 639-3/639-2-T three-letter.
-    Language::from_639_1(&lower)
-        .or_else(|| Language::from_639_3(&lower))
+    Language::from_639_1(iso1)
+        .or_else(|| Language::from_639_3(base))
         // 639-2/B bibliographic (fre, ger, dut, …) → 639-3/T, then resolve.
-        .or_else(|| bib_to_terminologic(&lower).and_then(Language::from_639_3))
+        .or_else(|| bib_to_terminologic(base).and_then(Language::from_639_3))
         // Full English name, case-insensitive.
         .or_else(|| Language::from_name_lowercase(&lower))
 }

@@ -9,6 +9,7 @@ project follows semantic versioning.
 ### Added
 
 - The host no longer idle-sleeps during a rip, recovery or remux (freemkv#115). Every long-running entry point holds a `KeepAwake` guard: a `systemd-inhibit`/`elogind-inhibit` sleep+idle lock on Linux, `caffeinate -i` on macOS, `SetThreadExecutionState` on Windows. Guards are counted, released if the process dies, and best effort (a host without the mechanism rips as before). Front ends may hold their own `KeepAwake` across several engine calls.
+- `default_audio_language` on `TitleOptions` and `RemuxJob` to mark a preferred output audio track as default (`FlagDefault=1`), along with `canonical_language_code` and support for BCP-47 locale subtags and withdrawn DVD-era ISO 639-1 codes (`iw`, `in`, `ji`, `jw`, `mo`).
 
 ### Fixed
 

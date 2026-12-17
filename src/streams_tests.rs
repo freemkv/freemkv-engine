@@ -156,12 +156,50 @@ fn unknown_three_letter_tags_do_not_resolve() {
 
 #[test]
 fn language_tags_front_ends_may_accept() {
-    for tag in ["de", "ger", "deu", "German", " en "] {
+    for tag in [
+        "de", "ger", "deu", "German", " en ", "pt-BR", "iw", "in", "ji", "jw", "mo",
+    ] {
         assert!(is_language_tag(tag), "{tag}");
     }
     for tag in ["", "  ", "xx", "zzz", "de,en"] {
         assert!(!is_language_tag(tag), "{tag}");
     }
+}
+
+#[test]
+fn canonical_language_code_resolves_iso_bcp47_dvd_and_names() {
+    let cases = [
+        ("de", Some("deu")),
+        ("ger", Some("deu")),
+        ("deu", Some("deu")),
+        ("German", Some("deu")),
+        ("pt-BR", Some("por")),
+        ("pt_BR", Some("por")),
+        ("de-DE", Some("deu")),
+        ("iw", Some("heb")),
+        ("iw-IL", Some("heb")),
+        ("in", Some("ind")),
+        ("ji", Some("yid")),
+        ("jw", Some("jav")),
+        ("mo", Some("ron")),
+        ("", None),
+        ("   ", None),
+        ("und", None),
+        ("UND", None),
+        ("zzz", None),
+    ];
+    for (input, want) in cases {
+        assert_eq!(
+            canonical_language_code(input).as_deref(),
+            want,
+            "canonical_language_code({input:?})"
+        );
+    }
+    assert_eq!(canonical_or_raw(None), None);
+    assert_eq!(canonical_or_raw(Some("")), None);
+    assert_eq!(canonical_or_raw(Some("und")), None);
+    assert_eq!(canonical_or_raw(Some("German")).as_deref(), Some("deu"));
+    assert_eq!(canonical_or_raw(Some(" scr ")).as_deref(), Some("scr"));
 }
 
 fn audio(pid: u16, lang: &str) -> Stream {

@@ -90,8 +90,8 @@ pub use run::recover_to_iso;
 pub use sink::{Event, Level, NoopSink, Progress, RecoveryEvent, Sink};
 pub use speed::SpeedEstimator;
 pub use streams::{
-    StreamSelError, SubtitleFilter, UnmatchedClass, is_language_tag, resolve_stream_selection,
-    resolve_stream_selection_forced,
+    StreamSelError, SubtitleFilter, UnmatchedClass, canonical_language_code, is_language_tag,
+    resolve_stream_selection, resolve_stream_selection_forced,
 };
 
 // Re-exports so a front-end can depend on the engine alone: a UI needs the
