@@ -4,6 +4,12 @@ All notable changes to `freemkv-engine` are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the
 project follows semantic versioning.
 
+## [1.8.13] — UNRELEASED
+
+### Changed
+
+- Aligned the component version with freemkv 1.8.13. No engine behavior changes.
+
 ## [1.8.12] — 2026-12-18
 
 ### Added
