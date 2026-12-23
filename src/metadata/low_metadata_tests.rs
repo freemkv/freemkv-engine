@@ -335,7 +335,7 @@ fn low_lookup_stops_on_transport_failure() {
     let sink = RecordingSink::default();
     super::TEST_API_BASE.with(|b| *b.borrow_mut() = Some("api_key".to_string()));
     assert!(matches!(
-        fetch_multi("Heat", "KEY", &sink),
+        fetch_multi("Heat", &Client::new("KEY", &sink)),
         Err(Failure::Stop)
     ));
 }
@@ -387,4 +387,67 @@ fn the_free_functions_return_what_tmdb_answers() {
     server.join().unwrap();
     assert_eq!(eps.len(), 1);
     assert_eq!(eps[0].name, "Pilot");
+}
+
+fn ok_response(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+// Every failure keeps its cause for the front end, and an answered call has none.
+#[test]
+fn the_client_says_why_tmdb_did_not_answer() {
+    let sink = RecordingSink::default();
+    let client = Client::new("KEY", &sink);
+    for (status, why) in [
+        ("401 Unauthorized", Problem::BadKey),
+        ("429 Too Many Requests", Problem::Busy),
+        ("503 Unavailable", Problem::Http(503)),
+    ] {
+        let server = serve_once(status_response(status));
+        assert!(client.search("Heat", 5).is_empty());
+        server.join().unwrap();
+        assert_eq!(client.problem(), Some(why), "{status}");
+        let server = serve_once(status_response(status));
+        assert_eq!(client.check_key(), Err(why), "{status}");
+        server.join().unwrap();
+    }
+    for body in ["RAW", "{}"] {
+        let server = serve_once(ok_response(body));
+        assert!(client.search("Heat", 5).is_empty());
+        server.join().unwrap();
+        assert_eq!(client.problem(), Some(Problem::Unreadable), "{body}");
+    }
+    let server = serve_once(ok_response(r#"{"results":[]}"#));
+    assert!(client.search("Heat", 5).is_empty());
+    server.join().unwrap();
+    assert_eq!(client.problem(), None, "no match is not a failure");
+    let server = serve_once(ok_response(r#"{"images":{}}"#));
+    assert_eq!(client.check_key(), Ok(()));
+    server.join().unwrap();
+    super::TEST_API_BASE.with(|b| *b.borrow_mut() = Some("api_key".to_string()));
+    assert_eq!(client.check_key(), Err(Problem::Offline));
+}
+
+#[test]
+fn posters_come_only_from_tmdbs_image_host_at_thumbnail_size() {
+    assert_eq!(
+        thumbnail_url("https://image.tmdb.org/t/p/w300/abc.jpg").as_deref(),
+        Some("https://image.tmdb.org/t/p/w154/abc.jpg")
+    );
+    for other in [
+        "",
+        "https://image.tmdb.org/t/p/w300/",
+        "https://image.tmdb.org/t/p/w300",
+        "https://image.tmdb.org.example/t/p/w300/abc.jpg",
+        "http://image.tmdb.org/t/p/w300/abc.jpg",
+        "/abc.jpg",
+    ] {
+        assert_eq!(thumbnail_url(other), None, "{other}");
+    }
+    assert!(is_image(&[0xFF, 0xD8, 0xFF, 0xE0]) && is_image(b"\x89PNG\r\n\x1a\n...."));
+    assert!(!is_image(b"<html>") && !is_image(b"GIF89a") && !is_image(b""));
 }

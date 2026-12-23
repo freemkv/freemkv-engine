@@ -22,21 +22,86 @@ pub struct TmdbResult {
 pub struct Client<'a> {
     api_key: &'a str,
     sink: &'a dyn crate::Sink,
+    problem: std::cell::Cell<Option<Problem>>,
+}
+
+/// Why TMDB did not answer, in terms an operator can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    /// HTTP 401: the API key is wrong.
+    BadKey,
+    /// HTTP 429: too many requests; a later one may work.
+    Busy,
+    /// Any other HTTP error status.
+    Http(u16),
+    /// No answer at all: offline, DNS, firewall, TLS or a timeout.
+    Offline,
+    /// An answer that is not what TMDB sends.
+    Unreadable,
 }
 
 impl<'a> Client<'a> {
     pub fn new(api_key: &'a str, sink: &'a dyn crate::Sink) -> Self {
-        Self { api_key, sink }
+        Self {
+            api_key,
+            sink,
+            problem: std::cell::Cell::new(None),
+        }
     }
     pub fn lookup(&self, label: &str) -> Result<Option<TmdbResult>, LookupFailed> {
-        lookup_with(label, self.api_key, self.sink)
+        self.problem.set(None);
+        lookup_with(label, self)
     }
     pub fn search(&self, query: &str, limit: usize) -> Vec<TmdbResult> {
-        search_with(query, self.api_key, limit, self.sink)
+        self.problem.set(None);
+        search_with(query, limit, self)
     }
     pub fn season_episodes(&self, tv_id: u64, season: u16) -> Vec<Episode> {
-        season_episodes_with(tv_id, season, self.api_key, self.sink)
+        self.problem.set(None);
+        season_episodes_with(tv_id, season, self)
     }
+    /// Whether TMDB accepts the API key.
+    pub fn check_key(&self) -> Result<(), Problem> {
+        self.problem.set(None);
+        let url = format!(
+            "{}/3/configuration?api_key={}",
+            api_base(),
+            urlencoded(self.api_key)
+        );
+        let _ = fetch_url(&url, "configuration", self);
+        self.problem().map_or(Ok(()), Err)
+    }
+    /// Why a request of the last call failed; `None` when TMDB answered them all, so an
+    /// empty result really is "no match".
+    pub fn problem(&self) -> Option<Problem> {
+        self.problem.get()
+    }
+}
+
+/// Where TMDB serves posters from: the only origin [`poster`] fetches.
+const POSTER_BASE: &str = "https://image.tmdb.org/t/p/";
+
+// Largest poster kept; a w154 JPEG is about 10 KB.
+const MAX_POSTER_BYTES: u64 = 1024 * 1024;
+
+// The thumbnail-size (w154) address of a result's `poster_url` (w300), or `None` for
+// anything not on TMDB's image host.
+fn thumbnail_url(poster_url: &str) -> Option<String> {
+    let (_, file) = poster_url.strip_prefix(POSTER_BASE)?.split_once('/')?;
+    (!file.is_empty()).then(|| format!("{POSTER_BASE}w154/{file}"))
+}
+
+// JPEG or PNG by its leading bytes, so nothing else reaches a platform image decoder.
+fn is_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF]) || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+/// A result's poster as a small JPEG or PNG file, or `None` when it has none or it could not
+/// be fetched. Posters are public: no key is sent.
+pub fn poster(result: &TmdbResult) -> Option<Vec<u8>> {
+    let resp = AGENT.get(thumbnail_url(&result.poster_url)?).call().ok()?;
+    let bytes = read_capped_bytes(resp.into_body().into_reader(), MAX_POSTER_BYTES).ok()?;
+    is_image(&bytes).then_some(bytes)
 }
 
 /// Identify a disc label without a front-end diagnostic sink.
@@ -132,8 +197,8 @@ fn read_capped_json(resp: ureq::http::Response<ureq::Body>) -> std::io::Result<s
 // Run a `search/multi` request via the shared timeout-bounded AGENT. Splits
 // out 401 (bad key, throttled warning) from other status/transport errors
 // instead of collapsing every failure to "no results", hiding the cause.
-fn fetch_multi(query: &str, api_key: &str, sink: &dyn crate::Sink) -> Fetched {
-    fetch_url_checked(&search_multi_url(query, api_key), query, sink)
+fn fetch_multi(query: &str, client: &Client) -> Fetched {
+    fetch_url_checked(&search_multi_url(query, client.api_key), query, client)
 }
 
 /// Why a fetch failed, as far as the query-variant loop cares.
@@ -155,11 +220,17 @@ fn status_failure(code: u16) -> Failure {
     }
 }
 
-fn fetch_url(url: &str, query: &str, sink: &dyn crate::Sink) -> Option<serde_json::Value> {
-    fetch_url_checked(url, query, sink).ok()
+fn fetch_url(url: &str, query: &str, client: &Client) -> Option<serde_json::Value> {
+    fetch_url_checked(url, query, client).ok()
 }
 
-fn fetch_url_checked(url: &str, query: &str, sink: &dyn crate::Sink) -> Fetched {
+// One request; a failure's cause is kept on `client` for [`Client::problem`].
+fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
+    let sink = client.sink;
+    let failed = |problem, failure| {
+        client.problem.set(Some(problem));
+        Err(failure)
+    };
     match AGENT.get(url).call() {
         Ok(resp) => match read_capped_json(resp) {
             Ok(json) => Ok(json),
@@ -169,12 +240,12 @@ fn fetch_url_checked(url: &str, query: &str, sink: &dyn crate::Sink) -> Fetched 
                     crate::Level::Warn,
                     "TMDB: response could not be read or parsed",
                 );
-                Err(Failure::Next)
+                failed(Problem::Unreadable, Failure::Next)
             }
         },
         Err(ureq::Error::StatusCode(401)) => {
             warn_bad_key_throttled(sink);
-            Err(Failure::Stop)
+            failed(Problem::BadKey, Failure::Stop)
         }
         Err(ureq::Error::StatusCode(code)) => {
             tracing::warn!(query = %query, status = code, "tmdb: HTTP error status");
@@ -182,7 +253,11 @@ fn fetch_url_checked(url: &str, query: &str, sink: &dyn crate::Sink) -> Fetched 
                 crate::Level::Warn,
                 &format!("TMDB: HTTP error status {code}"),
             );
-            Err(status_failure(code))
+            let problem = match code {
+                429 => Problem::Busy,
+                code => Problem::Http(code),
+            };
+            failed(problem, status_failure(code))
         }
         Err(e) => {
             // Do NOT log `e` directly: the URL has the api_key in its query
@@ -194,7 +269,7 @@ fn fetch_url_checked(url: &str, query: &str, sink: &dyn crate::Sink) -> Fetched 
                 crate::Level::Warn,
                 &format!("TMDB: request failed (network/transport: {error_kind})"),
             );
-            Err(Failure::Stop)
+            failed(Problem::Offline, Failure::Stop)
         }
     }
 }
@@ -248,15 +323,11 @@ fn bad_key_warning_due() -> bool {
 /// junk-shaped trailing tokens peeled one at a time (`query_variants`). Returns the first
 /// confident match (exact title + year), else the best guess; a failed query with no
 /// confident match is an error, not "no match".
-fn lookup_with(
-    label: &str,
-    api_key: &str,
-    sink: &dyn crate::Sink,
-) -> Result<Option<TmdbResult>, LookupFailed> {
-    if api_key.is_empty() {
+fn lookup_with(label: &str, client: &Client) -> Result<Option<TmdbResult>, LookupFailed> {
+    if client.api_key.is_empty() {
         return Ok(None);
     }
-    lookup_using(label, |variant| fetch_multi(variant, api_key, sink))
+    lookup_using(label, |variant| fetch_multi(variant, client))
 }
 
 /// TMDB could not be asked (network, HTTP or response failure), as opposed to "no match".
@@ -371,19 +442,15 @@ pub fn exact_match<'a>(
 
 /// Return up to `limit` candidate matches for `query`, best first (exact dated
 /// title → dated → popularity). Powers the "needs review" correction picker.
-fn search_with(
-    query: &str,
-    api_key: &str,
-    limit: usize,
-    sink: &dyn crate::Sink,
-) -> Vec<TmdbResult> {
-    if api_key.is_empty() || query.trim().is_empty() {
+fn search_with(query: &str, limit: usize, client: &Client) -> Vec<TmdbResult> {
+    if client.api_key.is_empty() || query.trim().is_empty() {
         return Vec::new();
     }
-    let Ok(json) = fetch_multi(query, api_key, sink) else {
+    let Ok(json) = fetch_multi(query, client) else {
         return Vec::new();
     };
     let Some(results) = json["results"].as_array() else {
+        client.problem.set(Some(Problem::Unreadable));
         return Vec::new();
     };
     rank_search_results(query, results, limit)
@@ -868,21 +935,16 @@ pub fn numbered_episode_names(
 /// no-redirect policy as `fetch_multi`. Returns an empty vec on ANY failure
 /// (bad id, no season, network, non-JSON) — the TV auto-naming path degrades to
 /// plain sequential numbering rather than blocking.
-fn season_episodes_with(
-    tv_id: u64,
-    season: u16,
-    api_key: &str,
-    sink: &dyn crate::Sink,
-) -> Vec<Episode> {
-    if api_key.is_empty() || tv_id == 0 {
+fn season_episodes_with(tv_id: u64, season: u16, client: &Client) -> Vec<Episode> {
+    if client.api_key.is_empty() || tv_id == 0 {
         return Vec::new();
     }
     let url = format!(
         "{}/3/tv/{tv_id}/season/{season}?api_key={}",
         api_base(),
-        urlencoded(api_key)
+        urlencoded(client.api_key)
     );
-    fetch_url(&url, &format!("TV {tv_id} season {season}"), sink)
+    fetch_url(&url, &format!("TV {tv_id} season {season}"), client)
         .map(|json| parse_episodes(&json))
         .unwrap_or_default()
 }

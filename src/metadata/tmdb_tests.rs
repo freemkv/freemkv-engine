@@ -383,7 +383,11 @@ fn a_transport_failure_never_logs_the_api_key() {
             .with_ansi(false),
     );
     let got = tracing::subscriber::with_default(subscriber, || {
-        fetch_url("api_key=SECRETKEY123", "q", &crate::NoopSink)
+        fetch_url(
+            "api_key=SECRETKEY123",
+            "q",
+            &Client::new("", &crate::NoopSink),
+        )
     });
     assert!(got.is_none());
     let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();

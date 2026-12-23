@@ -6,9 +6,9 @@ project follows semantic versioning.
 
 ## [1.8.13] — UNRELEASED
 
-### Changed
+### Added
 
-- Aligned the component version with freemkv 1.8.13. No engine behavior changes.
+- TMDB: `Client::problem` says why TMDB did not answer (key rejected, too many requests, another HTTP status, offline, unreadable), `Client::check_key` tests an API key, and `tmdb::poster` fetches a result's poster at thumbnail size, from TMDB's image host only.
 
 ## [1.8.12] — 2026-12-18
 
