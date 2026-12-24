@@ -33,6 +33,7 @@ fn stand_in_that_asks(dir: &Path, name: &str, takes: &str, hangs: &str, asks: &s
     let script = format!(
         r#"#!/bin/sh
 if [ "$1" = --help ]; then
+    [ -e '{at}/slow-help' ] && exec sleep 30
     [ '{asks}' = none ] || echo '     --no-ask-password    Do not attempt interactive authorization'
     exit 0
 fi
@@ -212,6 +213,25 @@ fn the_idle_lock_is_taken_where_the_full_one_asks_or_hangs() {
     }
 }
 
+// A tool whose `--help` does not answer in time is still asked for the full lock, in the way
+// that cannot prompt.
+#[test]
+fn a_slow_help_does_not_cost_the_full_lock() {
+    const NAME: &str = "a_slow_help_does_not_cost_the_full_lock";
+    if let Some(dir) = std::env::var_os(CASE) {
+        let _guard = guard_at_once();
+        held_pid(Path::new(&dir)).expect("a helper holds the lock");
+        return;
+    }
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let full = "--what=sleep:idle";
+    stand_in_that_asks(dir.path(), "systemd-inhibit", "--what=*", "none", full);
+    std::fs::write(dir.path().join("slow-help"), b"").unwrap();
+    let calls = run_case(NAME, dir.path());
+    assert_eq!(calls, ["systemd-inhibit --what=sleep:idle"]);
+}
+
 // A crash runs no destructor: the helper must end by itself, or the host could not suspend
 // until someone found it.
 #[test]
@@ -220,6 +240,9 @@ fn a_crash_releases_the_lock() {
     if let Some(dir) = std::env::var_os(CASE) {
         let _guard = guard_at_once();
         held_pid(Path::new(&dir)).expect("the helper runs");
+        // `held` is written just before the helper says so: a crash in between would end it by
+        // its broken pipe, whatever it runs afterwards.
+        std::thread::sleep(Duration::from_millis(300));
         std::process::abort();
     }
     // An orphan no init reaps stays listed as a zombie, which holds nothing.
