@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 // Minimum interval between the timed persists of `record()` and `promote()`, bounding the
@@ -185,12 +185,13 @@ pub(crate) struct MapfileDisown(Arc<AtomicBool>, PathBuf, Arc<Mutex<MapStats>>);
 impl MapfileDisown {
     /// Revoke the mapfile's right to write. Idempotent, and safe to call
     /// from a thread other than the one that owns the `Mapfile` — that is
-    /// the entire point. Its path stays listed while the abandoned `Mapfile` lives.
+    /// the entire point. Its path stays listed while the abandoned `Mapfile` lives. Memory only:
+    /// the output may hang.
     pub(crate) fn disown(&self) {
         self.0.store(true, Ordering::Release);
         let mut live = ABANDONED.lock().unwrap_or_else(PoisonError::into_inner);
         live.retain(|(_, w)| w.strong_count() > 0);
-        live.push((canonical(&self.1), Arc::downgrade(&self.0)));
+        live.push((self.1.clone(), Arc::downgrade(&self.0)));
     }
 
     /// The counts of the map as its file last held them, never more than the file holds.
@@ -199,21 +200,31 @@ impl MapfileDisown {
     }
 }
 
-// Mapfiles disowned while their writer thread may still run, process-wide: a later run in
-// the same process must not rename an image such a writer can still touch. Known limit: another
-// process sees only the artifact lock, released when this run ends.
+/// Mapfiles disowned while their writer thread may still run, process-wide: a later run in
+/// the same process must not rename an image such a writer can still touch. Known limit: another
+/// process sees only the artifact lock, released when this run ends.
+// Every rip takes this lock: paths are resolved before it, never under it, or one hung mount
+// would stall them all.
 static ABANDONED: Mutex<Vec<(PathBuf, std::sync::Weak<AtomicBool>)>> = Mutex::new(Vec::new());
 
 /// Whether an abandoned writer of the mapfile at `path` is still alive (still holds it).
 pub(crate) fn abandoned_writer_alive(path: &Path) -> bool {
+    let path = canonical(path);
     let mut live = ABANDONED.lock().unwrap_or_else(PoisonError::into_inner);
     live.retain(|(_, w)| w.strong_count() > 0);
-    let path = canonical(path);
     live.iter().any(|(p, _)| *p == path)
 }
 
+// The key a mapfile is listed under, the same whenever it is asked for: the folder resolved,
+// plus the name as given, since the file may not exist and each save replaces it. Case is
+// folded: many volumes do, and a false match only makes a later run more careful.
 fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let folder = parent_dir(path).and_then(|dir| std::fs::canonicalize(dir).ok());
+    let full = match (folder, path.file_name()) {
+        (Some(folder), Some(name)) => folder.join(name),
+        _ => path.to_path_buf(),
+    };
+    full.to_string_lossy().to_lowercase().into()
 }
 
 /// Time-batched mapfile. `record()` keeps in-memory state up-to-date on every call and
@@ -260,6 +271,9 @@ pub struct Mapfile {
     /// has been abandoned; once set, no further write reaches the path. See
     /// [`MapfileDisown`].
     disowned: Arc<AtomicBool>,
+    /// [`canonical`] of `path`, resolved when the first handle is made: at the start of a pass,
+    /// while the output still answers.
+    listed_as: OnceLock<PathBuf>,
     /// `stats()` as of the last save (or the load): what [`MapfileDisown::saved_stats`] gives.
     saved: Arc<Mutex<MapStats>>,
     /// See [`Mapfile::damage_epoch`].
@@ -311,6 +325,7 @@ impl Mapfile {
             scope: None,
             raw: None,
             disowned: Arc::new(AtomicBool::new(false)),
+            listed_as: OnceLock::new(),
             saved: Arc::default(),
             damage_epoch: 0,
             #[cfg(test)]
@@ -465,6 +480,7 @@ impl Mapfile {
             scope,
             raw,
             disowned: Arc::new(AtomicBool::new(false)),
+            listed_as: OnceLock::new(),
             saved: Arc::default(),
             damage_epoch: 0,
             #[cfg(test)]
@@ -591,7 +607,7 @@ impl Mapfile {
     pub(crate) fn disown_handle(&self) -> MapfileDisown {
         MapfileDisown(
             Arc::clone(&self.disowned),
-            self.path.clone(),
+            self.listed_as.get_or_init(|| canonical(&self.path)).clone(),
             Arc::clone(&self.saved),
         )
     }

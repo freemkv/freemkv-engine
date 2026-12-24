@@ -543,11 +543,24 @@ fn code_lang(code: &str) -> Option<Language> {
         .or_else(|| bib_to_terminologic(code).and_then(Language::from_639_3))
 }
 
-// The registered variants accepted right after a language (IANA subtag registry; one with a
-// digit always is). Any other word there is more likely a mistyped language ("en-frnch").
-const LANGUAGE_VARIANTS: [&str; 13] = [
-    "arevela", "arevmda", "boont", "fonipa", "hognorsk", "monoton", "nedis", "oxendict", "polyton",
-    "rozaj", "scouse", "tarask", "valencia",
+// The registered variants of letters only (IANA language subtag registry). A list, because by
+// shape they are any word of 5 to 8 letters, so a rule would take a mistyped language
+// ("en-frnch") for one. A variant with a digit needs no entry.
+const LETTER_VARIANTS: &[&str] = &[
+    "akhmimic", "akuapem", "aluku", "anpezo", "aranes", "arevela", "arevmda", "arkaika", "asante",
+    "auvern", "balanka", "barla", "basiceng", "bauddha", "bciav", "bcizbl", "biscayan", "biske",
+    "blasl", "bohairic", "bohoric", "boont", "bornholm", "cisaup", "cornu", "creiss", "dajnko",
+    "ekavsk", "emodeng", "fascia", "fayyumic", "fodom", "fonipa", "fonkirsh", "fonnapa", "fonupa",
+    "fonxsamp", "gallo", "gascon", "gherd", "grclass", "grital", "grmistr", "hepburn", "heploc",
+    "hognorsk", "hsistemo", "huett", "ijekavsk", "itihasa", "ivanchov", "jauer", "jyutping",
+    "kkcor", "kleinsch", "kociewie", "kscor", "laukika", "leidentr", "lemosin", "lengadoc",
+    "lipaw", "lycopol", "mdcegyp", "mdctrans", "mesokem", "metelko", "monoton", "ndyuka", "nedis",
+    "newfound", "nicard", "njiva", "nulik", "osojs", "oxendict", "pamaka", "peano", "pehoeji",
+    "pinyin", "polyton", "provenc", "puter", "rigik", "rozaj", "rumgr", "sahidic", "saigon",
+    "scotland", "scouse", "simple", "solba", "sotav", "spanglis", "surmiran", "sursilv", "sutsilv",
+    "synnejyl", "tailo", "tarask", "tongyong", "tunumiit", "uccor", "ucrcor", "ulster", "unifon",
+    "vaidika", "valbadia", "valencia", "vallader", "vecdruka", "viennese", "vivaraup", "wadegile",
+    "xsistemo",
 ];
 
 // The languages whose tag an extended language subtag may follow ("zh-yue"), as ISO 639-3.
@@ -580,7 +593,7 @@ fn is_locale_suffix(language: Language, rest: &str) -> bool {
         .next_if(|s| letters(s, 2) || (s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())));
     let mut anchored = script || region.is_some();
     subtags.all(|s| {
-        anchored |= has_digit(s) || LANGUAGE_VARIANTS.contains(&s);
+        anchored |= has_digit(s) || LETTER_VARIANTS.contains(&s);
         anchored && (s.len() >= 5 || (s.len() == 4 && s.starts_with(|c: char| c.is_ascii_digit())))
     })
 }
