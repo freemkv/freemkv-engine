@@ -1662,6 +1662,66 @@ fn disowning_prunes_only_dead_writers_and_tracks_the_live_one() {
     drop((live, other));
 }
 
+// After a Stop on a hung mount `disown` must not ask it for anything: the path was resolved
+// when the handle was made. Here the link to the folder is gone by then, as the mount would be.
+#[cfg(unix)]
+#[test]
+fn disowning_does_not_need_the_mapfiles_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let map = Mapfile::create(&link.join("d.mapfile"), 0x800, "t").unwrap();
+    let disown = map.disown_handle();
+    std::fs::remove_file(&link).unwrap();
+    disown.disown();
+    assert!(abandoned_writer_alive(&real.join("d.mapfile")));
+    // The handle keeps the writer listed too.
+    drop((map, disown));
+    assert!(!abandoned_writer_alive(&real.join("d.mapfile")));
+}
+
+// However the later run reaches the mapfile, it finds the writer: through a linked folder,
+// with the file deleted meanwhile, or in other letters (one file on many volumes; where it is
+// two, the extra match only costs a zero write).
+#[test]
+fn an_abandoned_writer_is_found_by_any_spelling_of_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let path = real.join("Disc.iso.mapfile");
+    let map = Mapfile::create(&path, 0x800, "t").unwrap();
+    map.disown_handle().disown();
+    assert!(abandoned_writer_alive(&path));
+    assert!(abandoned_writer_alive(&real.join("disc.ISO.mapfile")));
+    assert!(!abandoned_writer_alive(&real.join("other.iso.mapfile")));
+    assert!(!abandoned_writer_alive(
+        &dir.path().join("Disc.iso.mapfile")
+    ));
+    std::fs::remove_file(&path).unwrap();
+    assert!(abandoned_writer_alive(&path), "deleted meanwhile");
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(abandoned_writer_alive(&link.join("Disc.iso.mapfile")));
+    }
+    drop(map);
+}
+
+// Every rip in the process takes the list's lock, so nothing under it may touch a disk.
+#[test]
+fn no_path_is_resolved_under_the_abandoned_writers_lock() {
+    let src = include_str!("mapfile.rs");
+    let mut locks = src.split("ABANDONED.lock()").skip(1).peekable();
+    assert!(locks.peek().is_some());
+    for after in locks {
+        let held = after.split_once("\n}").expect("the function ends").0;
+        assert!(!held.contains("canonical("), "{held}");
+        assert!(!held.contains("fs::"), "{held}");
+    }
+}
+
 // An unpersisted record never reaches disk on its own, however long ago the last persist was;
 // only `flush` writes it. Its range contract matches `record`'s.
 #[test]

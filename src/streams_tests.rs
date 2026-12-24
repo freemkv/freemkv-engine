@@ -812,6 +812,11 @@ fn well_formed_locales_work_from_settings_and_the_command_line() {
         ("sl-rozaj", "slv", vec![]),
         ("sl-rozaj-biske", "slv", vec![]),
         ("be-tarask", "bel", vec![]),
+        ("oc-gascon", "oci", vec![]),
+        ("sr-ijekavsk", "srp", vec![]),
+        ("sl-solba", "slv", vec![]),
+        ("rm-vallader", "roh", vec![]),
+        ("en-simple", "eng", vec![]),
         // Extensions and private use.
         ("en-US-u-hc-h12", "eng", vec![]),
         ("zh-u-co-pinyin", "zho", vec![2]),
