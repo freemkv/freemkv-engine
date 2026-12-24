@@ -339,3 +339,93 @@ fn a_scoped_resume_of_a_staged_map_adds_its_scope_to_the_earlier_one() {
     .expect("still staged");
     assert_eq!(scope, [(0, 100 * 2048), (6000 * 2048, 100 * 2048)]);
 }
+
+// A reader whose every read from `bad` on runs `on_fail`, then fails as unreadable media and
+// raises the returned stop flag, so the pass ends there without its damage cooldown.
+fn stops_on_damage(
+    sectors: u32,
+    bad: u32,
+    mut on_fail: impl FnMut() + Send + 'static,
+) -> (Reader, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raised = flag.clone();
+    let r = reader(sectors, move |lba| {
+        (lba >= bad).then(|| {
+            on_fail();
+            raised.store(true, std::sync::atomic::Ordering::SeqCst);
+            Error::DiscRead {
+                sector: lba as u64,
+                status: None,
+                sense: None,
+            }
+        })
+    });
+    (r, flag)
+}
+
+// Sweeps a 64-sector disc whose reads fail from sector 32 on, and returns the image's bytes
+// from there after checking that the failed batch was recorded as damage.
+fn image_past_the_damage(
+    iso: &std::path::Path,
+    resume: bool,
+    on_fail: impl FnMut() + Send + 'static,
+) -> Vec<u8> {
+    let d = disc(64);
+    let (mut r, flag) = stops_on_damage(64, 32, on_fail);
+    let mut o = opts(resume, true);
+    o.batch_sectors = Some(32);
+    o.halt = Some(flag);
+    let res = sweep(&d, &mut r, iso, &o).expect("a stop is not an error");
+    assert!(res.halted);
+    let map = mapfile::Mapfile::load(&d.mapfile_for(iso)).unwrap();
+    assert_eq!(
+        map.ranges_with(&mapfile::damage_sector_statuses()),
+        vec![(32 * 2048, 32 * 2048)]
+    );
+    std::fs::read(iso).unwrap().split_off(32 * 2048)
+}
+
+// A crash can leave bytes in the image that the older map on disk still calls NonTried. A
+// resumed pass that cannot read there must zero them, as an uninterrupted rip would have.
+#[test]
+fn a_resumed_sweep_zeroes_stale_bytes_where_a_read_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("resume-fill.iso");
+    let total = 64 * 2048u64;
+    std::fs::write(&iso, vec![0x77u8; total as usize]).unwrap();
+    let mut map = mapfile::Mapfile::create(&disc(64).mapfile_for(&iso), total, "t").unwrap();
+    map.record(0, 32 * 2048, mapfile::SectorStatus::Finished)
+        .unwrap();
+    map.flush().unwrap();
+    drop(map);
+    let past = image_past_the_damage(&iso, true, || {});
+    assert!(past.iter().all(|&b| b == 0), "stale bytes were kept");
+    let kept = std::fs::read(&iso).unwrap();
+    assert!(
+        kept[..32 * 2048].iter().all(|&b| b == 0x77),
+        "the sweep resumed"
+    );
+}
+
+// An abandoned writer of an earlier run can still write into the image a fresh sweep has just
+// emptied: with one alive, a fill must write its zeros instead of trusting the empty image.
+#[test]
+fn a_fresh_sweep_zeroes_damage_an_abandoned_writer_wrote_over() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("late-write.iso");
+    let writer =
+        mapfile::Mapfile::create(&disc(64).mapfile_for(&iso), 64 * 2048, "earlier run").unwrap();
+    writer.disown_handle().disown();
+    let image = iso.clone();
+    let past = image_past_the_damage(&iso, false, move || {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&image)
+            .unwrap();
+        f.seek(SeekFrom::Start(32 * 2048)).unwrap();
+        f.write_all(&[0x77u8; 32 * 2048]).unwrap();
+    });
+    drop(writer);
+    assert!(past.iter().all(|&b| b == 0), "the old disc's bytes stayed");
+}

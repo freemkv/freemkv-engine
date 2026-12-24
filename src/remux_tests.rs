@@ -1907,3 +1907,89 @@ fn a_refusal_with_no_planned_title_starts_no_title() {
     assert!(matches!(out, RipOutcome::Failed { title_index: 3, .. }));
     assert_eq!(*events.0.lock().unwrap(), ["start:3", "done:3:false"]);
 }
+
+// The job's default audio language, as the user typed it, decides which track of the MKV is
+// the default one; without it the disc's first track stays the default.
+#[test]
+fn a_remux_marks_the_asked_audio_language_default() {
+    use crate::test_fixtures::{Answer, Calls, K1, add_german_audio, bd_image, default_flags};
+    let mut fx = bd_image(&[Some(K1)], 1);
+    let keydb = [(Answer::Keydb, &[K1][..])];
+    let scope = KeyScope::Titles(vec![0]);
+    let keys = crate::test_fixtures::resolve(&fx, scope, &keydb, &Calls::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "d.iso");
+    add_german_audio(&mut fx.disc.titles[0]);
+    for (asked, german) in [(None, false), (Some("German"), true)] {
+        let mut disc = bd_image(&[Some(K1)], 1).disc;
+        disc.titles = fx.disc.titles.clone();
+        let opts = OpenImageOptions {
+            disc: Some(disc),
+            ..OpenImageOptions::known(keys.clone())
+        };
+        let target = dir.path().join(format!("{german}.mkv"));
+        let job = RemuxJob {
+            iso: ImageSource::Iso(iso.clone()),
+            title: Some(0),
+            default_audio_language: asked.map(str::to_string),
+            ..job(target.clone(), false)
+        };
+        remux_opening(&job, opts, &Events::default(), &Halt::new(), None).expect("remuxes");
+        let want = [("eng".to_string(), !german), ("deu".to_string(), german)];
+        assert_eq!(default_flags(&target), want, "asked for {asked:?}");
+    }
+}
+
+// The watchdog calls a copy stalled after 60 s without progress, so progress must follow the
+// bytes: a slow destination that took the first MiB has moved the count.
+#[cfg(unix)]
+#[test]
+fn a_slow_staged_copy_reports_progress_for_every_mib() {
+    use std::os::fd::OwnedFd;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("s.mkv");
+    let data: Vec<u8> = (0..4 << 20).map(|i: u32| (i % 251) as u8).collect();
+    std::fs::write(&source, &data).unwrap();
+    // A pipe takes only what its reader drains: the destination's speed is this test's.
+    let (mut slow, end) = std::io::pipe().unwrap();
+    let mut dst = StagedDst::File(std::fs::File::from(OwnedFd::from(end)));
+    let (copied, quit) = (AtomicU64::new(0), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let (copied, quit) = (&copied, &quit);
+        let copy = s.spawn(move || {
+            let mut src = std::fs::File::open(&source).unwrap();
+            let n = copy_all(&mut src, &mut dst, copied, quit);
+            drop(dst);
+            n
+        });
+        let mut got = vec![0u8; 2 << 20];
+        slow.read_exact(&mut got).unwrap();
+        let t0 = Instant::now();
+        while copied.load(Ordering::Relaxed) < 1 << 20 && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let seen = copied.load(Ordering::Relaxed);
+        slow.read_to_end(&mut got).unwrap();
+        assert_eq!(copy.join().unwrap().unwrap(), data.len() as u64);
+        assert!(got == data);
+        assert!(seen >= 1 << 20, "2 MiB were taken, {seen} bytes reported");
+    });
+}
+
+// Longer than any one copy call (16 MiB at most): every chunk is copied and counted.
+#[test]
+fn a_staged_copy_of_several_chunks_is_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, out) = (dir.path().join("s.mkv"), dir.path().join("d.partial"));
+    let data: Vec<u8> = (0..(33 << 20) + 12_345)
+        .map(|i: u32| (i % 251) as u8)
+        .collect();
+    std::fs::write(&source, &data).unwrap();
+    let mut dst = StagedDst::File(create_new_file(&out).unwrap());
+    let (copied, quit) = (AtomicU64::new(0), AtomicBool::new(false));
+    let mut src = std::fs::File::open(&source).unwrap();
+    let n = copy_all(&mut src, &mut dst, &copied, &quit).unwrap();
+    assert_eq!(n, data.len() as u64);
+    assert_eq!(copied.load(Ordering::Relaxed), n);
+    assert!(std::fs::read(&out).unwrap() == data);
+}

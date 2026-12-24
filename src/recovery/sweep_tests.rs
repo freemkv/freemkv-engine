@@ -764,6 +764,14 @@ fn stats_replies_carry_damage_only_when_it_changed() {
     sink.apply(WorkItem::SkipFill { pos: 2 * B, len: B })
         .unwrap();
     assert_eq!(ask(&mut sink), Some(Some(vec![(B, 2 * B)])));
+    // A reply carrying new damage that is dropped (the channel is still full) was not
+    // delivered: the next one that fits carries the ranges again.
+    sink.apply(WorkItem::StatsRequest).unwrap();
+    sink.apply(WorkItem::SkipFill { pos: 3 * B, len: B })
+        .unwrap();
+    sink.apply(WorkItem::StatsRequest).unwrap();
+    assert_eq!(try_recv_progress(&rx).unwrap().bad_ranges, None);
+    assert_eq!(ask(&mut sink), Some(Some(vec![(B, 3 * B)])));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

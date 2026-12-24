@@ -3426,6 +3426,8 @@ fn the_sweep_start_reports_the_progress_it_resumes_from_only_when_resuming() {
 
 struct TransportDown {
     hard: bool,
+    // Raised by the failing read itself: a Stop pressed while the bus is dead.
+    stop: Option<libfreemkv::Halt>,
 }
 impl libfreemkv::SectorSource for TransportDown {
     fn read_sectors(
@@ -3435,6 +3437,9 @@ impl libfreemkv::SectorSource for TransportDown {
         _buf: &mut [u8],
         _recovery: bool,
     ) -> libfreemkv::Result<usize> {
+        if let Some(stop) = &self.stop {
+            stop.cancel();
+        }
         if self.hard {
             return Err(libfreemkv::Error::WholeDiscKeyMissing);
         }
@@ -3464,7 +3469,7 @@ impl crate::PassHost for Recovering {
 }
 
 fn sweep_over_a_dead_transport(
-    cancelled: bool,
+    stopped_in_the_read: bool,
     hard: bool,
 ) -> (crate::Result<MultipassResult>, u32) {
     let (_dir, iso) = scratch_iso("dead-transport");
@@ -3477,11 +3482,11 @@ fn sweep_over_a_dead_transport(
     };
     let op = libfreemkv::Halt::new();
     let halt = crate::EngineHalt::new(&op, None);
-    if cancelled {
-        op.cancel();
-    }
     let mut host = Recovering {
-        reader: TransportDown { hard },
+        reader: TransportDown {
+            hard,
+            stop: stopped_in_the_read.then(|| op.clone()),
+        },
         calls: 0,
     };
     let r = recover(
@@ -3507,7 +3512,10 @@ fn a_recovered_transport_is_retried_only_up_to_the_attempt_cap() {
 #[test]
 fn a_stopped_run_does_not_ask_the_host_to_recover_the_transport() {
     let (r, calls) = sweep_over_a_dead_transport(true, false);
-    let _ = r;
+    assert!(
+        r.is_err_and(|e| e.is_scsi_transport_failure()),
+        "the read failed on the dead bus, not on a Stop seen before it"
+    );
     assert_eq!(calls, 0);
 }
 

@@ -1294,17 +1294,20 @@ fn a_publish_rebuilds_the_damage_view_only_when_damage_changed() {
     assert_eq!(damage(&shared), 0, "recovered damage rebuilds it");
 }
 
-// A recovered span whose write fails part-way leaves the map on disk without it.
+// A recovered span whose write fails part-way disowns the map: neither it nor the span
+// recovered before it, whose bytes were never synced, reaches the map on disk as Finished.
 #[test]
 fn a_partial_patch_write_leaves_no_unsynced_range_finished() {
     let dir = tempfile::tempdir().unwrap();
     let (mut sink, img) = mem_patch_sink(dir.path(), 4 * 2048);
-    img.state().fail_after = Some(100);
-    let item = PatchItem::Recovered {
-        pos: 0,
+    let item = |pos| PatchItem::Recovered {
+        pos,
         buf: vec![0x5Au8; 2048],
     };
-    assert!(sink.apply(item).is_err());
+    sink.apply(item(0)).unwrap();
+    assert_eq!(img.state().syncs, 0, "the first span is not durable yet");
+    img.state().fail_after = Some(100);
+    assert!(sink.apply(item(2048)).is_err());
     drop(sink);
     let on_disk = Mapfile::load(&dir.path().join("out.map")).unwrap();
     assert!(on_disk.ranges_with(&[SectorStatus::Finished]).is_empty());

@@ -782,6 +782,45 @@ pub(crate) fn clip_title(
     title
 }
 
+/// Tag `title`'s one audio stream English and add a German AC-3 one no packet carries: two
+/// tracks a mux can mark default.
+pub(crate) fn add_german_audio(title: &mut libfreemkv::DiscTitle) {
+    for stream in &mut title.streams {
+        if let libfreemkv::Stream::Audio(a) = stream {
+            a.language = "eng".into();
+        }
+    }
+    title
+        .streams
+        .push(libfreemkv::Stream::Audio(libfreemkv::AudioStream {
+            pid: AUDIO_PID + 1,
+            codec: libfreemkv::Codec::Ac3,
+            channels: libfreemkv::AudioChannels::Stereo,
+            language: "deu".into(),
+            sample_rate: libfreemkv::SampleRate::S48,
+            secondary: false,
+            purpose: libfreemkv::LabelPurpose::Normal,
+            label: Default::default(),
+        }));
+}
+
+/// Each track's language in the MKV at `path`, and whether it is a default track: no
+/// `FlagDefault` = 0 (RFC 9559: 0x88, default 1) after its `Language` (0x22B59C).
+pub(crate) fn default_flags(path: &Path) -> Vec<(String, bool)> {
+    let mkv = std::fs::read(path).unwrap();
+    let find = |hay: &[u8], id: &[u8]| hay.windows(id.len()).position(|w| w == id);
+    let head = &mkv[..find(&mkv, b"\x1F\x43\xB6\x75").expect("a cluster")];
+    let mut tracks = Vec::new();
+    let mut rest = head;
+    while let Some(at) = find(rest, b"\x22\xB5\x9C\x83") {
+        let language = String::from_utf8(rest[at + 4..at + 7].to_vec()).unwrap();
+        rest = &rest[at + 7..];
+        let entry = &rest[..find(rest, b"\x22\xB5\x9C\x83").unwrap_or(rest.len())];
+        tracks.push((language, find(entry, b"\x88\x81\x00").is_none()));
+    }
+    tracks
+}
+
 /// Two cuts of one programme: shared clips "a" and "c" around a per-language "b-<lang>".
 /// MainMovie is title 0 (eng) unless German is wanted, then title 1 (deu).
 pub(crate) fn branch_titles() -> Vec<libfreemkv::DiscTitle> {

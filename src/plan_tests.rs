@@ -1153,3 +1153,37 @@ fn a_stopped_or_wedged_copy_is_never_renamed() {
     assert!(image_names(&copy(false), None, &eh, &path, &fx.disc).is_none());
     drop(writer);
 }
+
+// A title run's default audio language, as the user typed it, decides which track of the MKV
+// is the default one; without it the disc's first track stays the default.
+#[test]
+fn a_title_run_marks_the_asked_audio_language_default() {
+    use crate::test_fixtures::{add_german_audio, default_flags, resolve};
+    let fx = bd_image(&[Some(K1)], 1);
+    let keydb = [(Answer::Keydb, &[K1][..])];
+    let scope = libfreemkv::keys::KeyScope::Titles(vec![0]);
+    let keys = resolve(&fx, scope, &keydb, &Calls::default()).unwrap();
+    let mut scanned = libfreemkv::ScannedTitle::of(&fx.disc, 0).unwrap();
+    add_german_audio(&mut scanned.title);
+    let dir = tempfile::tempdir().unwrap();
+    for (asked, german) in [(None, false), (Some("German"), true)] {
+        let out = dir.path().join(format!("{german}.mkv"));
+        let p = plan("disc://", &format!("mkv://{}", out.display()));
+        let with = RunWith {
+            keys: Some(keys.clone()),
+            held: Some(Held::Title {
+                reader: Box::new(fx.source()),
+                title: Box::new(scanned.clone()),
+            }),
+            title: TitleOptions {
+                batch_sectors: 60,
+                default_audio_language: asked.map(str::to_string),
+                ..TitleOptions::default()
+            },
+            ..RunWith::default()
+        };
+        run_with(&p, with, &crate::NoopSink).expect("muxes");
+        let want = [("eng".to_string(), !german), ("deu".to_string(), german)];
+        assert_eq!(default_flags(&out), want, "asked for {asked:?}");
+    }
+}

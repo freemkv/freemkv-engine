@@ -383,13 +383,13 @@ fn a_transport_failure_never_logs_the_api_key() {
             .with_ansi(false),
     );
     let got = tracing::subscriber::with_default(subscriber, || {
-        fetch_url(
+        fetch_url_checked(
             "api_key=SECRETKEY123",
             "q",
             &Client::new("", &crate::NoopSink),
         )
     });
-    assert!(got.is_none());
+    assert!(got.is_err());
     let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
     assert!(out.contains("tmdb: request failed"), "logged: {out}");
     assert!(!out.contains("SECRETKEY123"), "key leaked: {out}");

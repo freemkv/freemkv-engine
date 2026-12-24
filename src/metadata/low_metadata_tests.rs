@@ -451,3 +451,79 @@ fn posters_come_only_from_tmdbs_image_host_at_thumbnail_size() {
     assert!(is_image(&[0xFF, 0xD8, 0xFF, 0xE0]) && is_image(b"\x89PNG\r\n\x1a\n...."));
     assert!(!is_image(b"<html>") && !is_image(b"GIF89a") && !is_image(b""));
 }
+
+// A reply that is JSON but not TMDB's (a captive portal, a proxy) is a failure with a cause
+// for every call, and never proof that the key works.
+#[test]
+fn a_reply_of_the_wrong_shape_is_unreadable_for_every_call() {
+    type Call = fn(&Client) -> bool;
+    let calls: [(&str, &str, Call); 4] = [
+        ("search", "results", |c| c.search("Heat", 5).is_empty()),
+        ("lookup", "results", |c| c.lookup("Heat").is_err()),
+        ("season", "episodes", |c| c.season_episodes(7, 3).is_empty()),
+        ("check_key", "images", |c| {
+            c.check_key() == Err(Problem::Unreadable)
+        }),
+    ];
+    for (name, field, call) in calls {
+        for body in [
+            r#"{"error":"login required"}"#.to_string(),
+            format!(r#"{{"{field}":null}}"#),
+            "[]".to_string(),
+        ] {
+            let client = Client::new("KEY", &crate::NoopSink);
+            let server = serve_once(ok_response(&body));
+            assert!(call(&client), "{name}: {body}");
+            server.join().unwrap();
+            assert_eq!(
+                client.problem(),
+                Some(Problem::Unreadable),
+                "{name}: {body}"
+            );
+        }
+    }
+}
+
+// The season exists and TMDB answered: an empty list is not a failure.
+#[test]
+fn an_empty_season_is_an_answer() {
+    let client = Client::new("KEY", &crate::NoopSink);
+    let server = serve_once(ok_response(r#"{"episodes":[]}"#));
+    assert!(client.season_episodes(7, 3).is_empty());
+    server.join().unwrap();
+    assert_eq!(client.problem(), None);
+}
+
+// A connection lost inside the body is the network's failure like one lost before the
+// headers: Offline, and no peeled query is tried after it.
+#[test]
+fn a_connection_lost_in_the_body_is_offline_and_stops_the_lookup() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let cut = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{".to_vec();
+    let (count, done, server) = serve_counting(vec![cut]);
+    let client = Client::new("KEY", &crate::NoopSink);
+    let found = client.lookup("HEAT_UE");
+    done.store(true, SeqCst);
+    server.join().unwrap();
+    assert!(matches!(found, Err(LookupFailed(None))));
+    assert_eq!(client.problem(), Some(Problem::Offline));
+    assert_eq!(count.load(SeqCst), 1);
+}
+
+// `poster` asks TMDB's image host only: a result naming another address is not fetched.
+#[test]
+fn a_poster_on_another_host_is_never_fetched() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let result = TmdbResult {
+        title: "Heat".into(),
+        year: 1995,
+        poster_url: format!("http://{}/t/p/w300/a.jpg", listener.local_addr().unwrap()),
+        overview: String::new(),
+        media_type: MediaKind::Movie,
+        tmdb_id: 1,
+    };
+    assert_eq!(poster(&result), None);
+    let asked = listener.accept().map(|_| ());
+    assert_eq!(asked.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}

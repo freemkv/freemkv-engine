@@ -77,6 +77,7 @@ fn the_public_guard_acquires_and_releases_without_an_os_lock_in_tests() {
 }
 
 // Every long-running entry point holds a guard; a refactor must not drop one silently.
+// The binding is named: `let _ =` would release the guard at once.
 #[test]
 fn every_long_running_entry_point_holds_a_guard() {
     for (file, src, entry) in [
@@ -124,7 +125,7 @@ fn every_long_running_entry_point_holds_a_guard() {
             .unwrap_or_else(|| panic!("{file}: {entry} body ends"))
             .0;
         assert!(
-            body.contains("KeepAwake::acquire()"),
+            body.contains("let _awake = crate::KeepAwake::acquire();"),
             "{file}: {entry} holds a KeepAwake"
         );
     }

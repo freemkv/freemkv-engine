@@ -273,21 +273,47 @@ fn the_halt_sink_forwards_log_title_and_completion_to_the_inner_sink() {
     assert_eq!(inner.completed.load(Ordering::SeqCst), 1);
 }
 
-// A watched sink stays a cancel input of `is_cancelled`, but `linked` hands out the op token
-// itself (no bridge thread): the run's watcher is what turns the sink's cancel into the token.
+// A watched sink needs no bridge thread: `linked` hands out the op token (or a legacy entry's
+// flag) itself, which the run's watcher cancels. The sink stays an input of `is_cancelled`.
 #[test]
 fn a_watched_sink_is_asked_but_never_bridged() {
     let op = Halt::new();
-    let sink = Cancels(AtomicBool::new(true));
+    let sink = Cancels(AtomicBool::new(false));
     let h = EngineHalt::new(&op, None).with_watched_sink(&sink);
-    assert!(h.is_cancelled(), "the sink is still asked");
-    h.linked(|lib| {
-        assert!(!lib.is_cancelled(), "no bridge mirrored the sink");
-        op.cancel();
-        assert!(lib.is_cancelled(), "the op token itself, not a child");
-    });
+    assert!(!h.is_cancelled());
+    h.linked(|lib| assert!(Arc::ptr_eq(lib.as_arc(), op.as_arc()), "not a child"));
     let flag = Arc::new(AtomicBool::new(false));
     let legacy = EngineHalt::legacy(Some(flag.clone())).with_watched_sink(&sink);
     legacy.linked(|lib| assert!(Arc::ptr_eq(lib.as_arc(), &flag)));
     assert!(legacy.is_wired());
+    sink.0.store(true, Ordering::SeqCst);
+    assert!(h.is_cancelled(), "the sink is still asked");
+}
+
+// A watched sink that says "stop" once may say it to `is_cancelled` rather than to the run's
+// watcher: the token the library was handed is cancelled all the same.
+#[test]
+fn a_cancel_seen_first_by_the_engine_reaches_the_linked_token() {
+    struct Once(AtomicBool);
+    impl Sink for Once {
+        fn should_cancel(&self) -> bool {
+            self.0.swap(false, Ordering::SeqCst)
+        }
+    }
+    let stops = || Once(AtomicBool::new(true));
+    let sink = stops();
+    let h = EngineHalt::new(&Halt::new(), None).with_watched_sink(&sink);
+    h.linked(|lib| {
+        assert!(!lib.is_cancelled(), "nobody asked the sink yet");
+        assert!(h.is_cancelled());
+        assert!(lib.is_cancelled(), "the op token missed the Stop");
+    });
+    let sink = stops();
+    let flag = Arc::new(AtomicBool::new(false));
+    let h = EngineHalt::legacy(Some(flag)).with_watched_sink(&sink);
+    h.linked(|lib| {
+        assert!(!lib.is_cancelled());
+        assert!(h.is_cancelled());
+        assert!(lib.is_cancelled(), "the legacy flag missed the Stop");
+    });
 }
