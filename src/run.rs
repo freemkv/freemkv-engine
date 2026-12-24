@@ -19,7 +19,8 @@ pub(crate) fn ctx(halt: &libfreemkv::Halt) -> libfreemkv::Ctx {
 
 /// Stack for the engine's small helper threads (cancel pollers, the staged copy): they run a
 /// Sink's `should_cancel` or a flat loop. The 2 MiB default is address space a 32-bit target
-/// (the armv7 server image) runs short of, most of all for workers a Stop leaves running.
+/// (the armv7 server image) runs short of, most of all for workers a Stop leaves running. Not
+/// for the mux watcher: it runs a Sink's `progress` and `event`, whose depth is the front end's.
 pub(crate) const SMALL_STACK: usize = 256 << 10;
 
 // A named scoped thread on a [`SMALL_STACK`]. Panics like `Scope::spawn` if the OS refuses.
@@ -127,7 +128,7 @@ impl libfreemkv::Events for ProgressBridge<'_> {
 impl ProgressBridge<'_> {
     // One pass tick at an injected `now`, so the speed derivation is testable.
     fn report_at(&self, now: std::time::Instant, p: &libfreemkv::progress::PassProgress) {
-        // Borrowed, not allocated: this runs once per batch.
+        // Borrowed, not allocated: this runs on every pass tick (about 4 a second).
         let pass: std::borrow::Cow<'static, str> = std::borrow::Cow::Borrowed(match p.kind {
             libfreemkv::progress::PassKind::Sweep => "sweep",
             libfreemkv::progress::PassKind::Scrape { .. } => "patch-scrape",

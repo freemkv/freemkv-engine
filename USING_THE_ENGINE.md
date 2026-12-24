@@ -413,10 +413,13 @@ The engine keeps the host from idle-sleeping while it works: `run`/`run_with`,
 hold a `KeepAwake` for their duration. Nothing to wire. To also cover the gaps
 between engine calls (scan, then rip, then remux), hold one yourself:
 `let _awake = freemkv_engine::KeepAwake::acquire();`. Guards are counted
-process-wide, so nesting is free. Only idle sleep is held off; the display may
-still turn off. Linux uses a logind inhibitor (`systemd-inhibit` or
-`elogind-inhibit`), macOS `caffeinate -i`, Windows `SetThreadExecutionState`;
-a host without one (e.g. a container) rips as before.
+process-wide, so nesting is free. The display may still turn off. Linux uses a
+logind inhibitor (`systemd-inhibit` or `elogind-inhibit`), macOS `caffeinate -i`,
+Windows `SetThreadExecutionState`; a host without one (e.g. a container) rips as
+before. macOS and Windows hold off idle sleep only. On Linux a suspend the user
+asks for is held off too while the engine works: desktops suspend on idle by
+asking for one, so the two cannot be told apart. Where logind allows only the idle
+lock (a session over SSH), only idle sleep is held off.
 
 ---
 

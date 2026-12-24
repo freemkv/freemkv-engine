@@ -1,23 +1,18 @@
 //! Keeps the host from idle-sleeping while the engine reads a disc or writes a rip
-//! (freemkv#115). A sleep mid-rip loses the drive session and ruins the output.
+//! (freemkv#115). A sleep mid-rip loses the drive session and ruins the output. Every
+//! long-running entry point holds a [`KeepAwake`] for its duration, and a front end may hold
+//! its own across several calls. Guards are counted process-wide: the first asks the OS, the
+//! last to drop releases it, and a crash releases it too. The display may still turn off.
 //!
-//! Every long-running engine entry point (`run`, recovery sweeps and patches,
-//! multipass, title muxes, remuxes) holds a [`KeepAwake`] for its duration, so every
-//! front end gets this for free, and may also hold its own guard across several calls.
+//! - Linux: a `systemd-inhibit` (or `elogind-inhibit`) `sleep:idle` block lock, held by a
+//!   child. Desktops suspend on idle by asking for a suspend, which an `idle` lock alone does
+//!   not hold off; so a suspend the user asks for is held off too. Where logind refuses the
+//!   pair (no active seat session, as over SSH), `idle` alone.
+//! - macOS: `caffeinate -i -w <pid>`. Windows: `SetThreadExecutionState(ES_CONTINUOUS |
+//!   ES_SYSTEM_REQUIRED)` on a thread kept for the guard's life. Both hold off idle sleep only.
 //!
-//! Guards are counted process-wide: the first one asks the OS to stay awake and the
-//! last one to drop releases it, so nested and concurrent guards cost nothing.
-//!
-//! Only idle sleep is held off; the display may still turn off. Per platform:
-//! - Linux: a `systemd-inhibit` (or `elogind-inhibit`) `sleep:idle` block lock. The
-//!   lock is held by a child that exits if this process dies, so a crash never leaves
-//!   the host unable to sleep. Hosts without logind (most containers) are unaffected.
-//! - macOS: `caffeinate -i -w <pid>`, which also exits if this process dies.
-//! - Windows: `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` on a thread
-//!   kept for the guard's life; Windows clears it if the process dies.
-//!
-//! It is best effort: if the OS mechanism is missing or refuses, the rip runs as
-//! before and a debug line is logged.
+//! It is best effort: if the OS mechanism is missing, refuses or does not answer in time, the
+//! rip runs as before and a debug line is logged.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -117,12 +112,13 @@ mod child {
     use std::process::{Child, Command, Stdio};
 
     /// A helper process that holds the OS lock until it is stopped.
-    pub(crate) struct Inhibitor(Child);
+    pub(crate) struct Inhibitor(pub(super) Child);
 
     impl Inhibitor {
-        pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        // The helper's output is `stdout`: what it says there, if anything, is read by `os`.
+        pub(crate) fn spawn(cmd: &mut Command, stdout: Stdio) -> std::io::Result<Self> {
             cmd.stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(stdout)
                 .stderr(Stdio::null())
                 .spawn()
                 .map(Inhibitor)
@@ -142,38 +138,73 @@ mod child {
 
 #[cfg(target_os = "linux")]
 mod os {
-    use std::process::Command;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     pub(super) use super::child::Inhibitor;
 
+    // How long a helper may take to get its lock: logind answers in milliseconds, and one that
+    // waits (for a password, say) must not hold up the rip.
+    const ANSWER: Duration = Duration::from_secs(1);
+
     pub(super) fn start() -> Option<Inhibitor> {
-        // `cat` reads the pipe this process holds: if the process dies, the pipe closes,
-        // `cat` exits and logind drops the lock.
         for tool in ["systemd-inhibit", "elogind-inhibit"] {
-            let mut cmd = Command::new(tool);
-            cmd.args([
-                "--what=sleep:idle",
-                "--who=freemkv",
-                "--why=Ripping a disc",
-                "--mode=block",
-                "cat",
-            ]);
-            match Inhibitor::spawn(&mut cmd) {
-                Ok(inhibitor) => return Some(inhibitor),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    tracing::debug!(target: "freemkv::power", "{tool}: {e}");
-                    return None;
+            // Without an active seat session (SSH, a service) polkit refuses the `sleep` lock,
+            // and with it the pair, but allows `idle` alone.
+            for what in ["sleep:idle", "idle"] {
+                match hold(tool, what) {
+                    Ok(inhibitor) => return Some(inhibitor),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        tracing::debug!(target: "freemkv::power", "{tool} --what={what}: {e}");
+                    }
                 }
             }
         }
         None
     }
+
+    // `tool` holding the `what` lock. It runs its command only once it has the lock, so the
+    // command's first output proves it; a refusal ends the output with nothing said.
+    fn hold(tool: &str, what: &str) -> std::io::Result<Inhibitor> {
+        let mut cmd = Command::new(tool);
+        cmd.arg(format!("--what={what}")).args([
+            "--who=freemkv",
+            "--why=Ripping a disc",
+            "--mode=block",
+            // `cat` reads the pipe this process holds: if the process dies, the pipe closes,
+            // `cat` exits and logind drops the lock.
+            "sh",
+            "-c",
+            "echo held; exec cat",
+        ]);
+        let mut inhibitor = Inhibitor::spawn(&mut cmd, Stdio::piped())?;
+        let mut out = inhibitor.0.stdout.take();
+        let (said, answer) = mpsc::channel();
+        // Not joined: it ends with the helper's output, at the latest when the helper is stopped.
+        std::thread::Builder::new()
+            .name("freemkv-keep-awake".into())
+            .stack_size(crate::run::SMALL_STACK)
+            .spawn(move || {
+                let held = out
+                    .as_mut()
+                    .is_some_and(|out| out.read_exact(&mut [0]).is_ok());
+                let _ = said.send(held);
+            })?;
+        match answer.recv_timeout(ANSWER) {
+            Ok(true) => Ok(inhibitor),
+            Ok(false) => Err(std::io::Error::other("the lock was refused")),
+            Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod os {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
 
     pub(super) use super::child::Inhibitor;
 
@@ -181,9 +212,21 @@ mod os {
         // `-w`: caffeinate exits by itself when this process does.
         let mut cmd = Command::new("/usr/bin/caffeinate");
         cmd.arg("-i").arg("-w").arg(std::process::id().to_string());
-        Inhibitor::spawn(&mut cmd)
+        hold(&mut cmd)
             .map_err(|e| tracing::debug!(target: "freemkv::power", "caffeinate: {e}"))
             .ok()
+    }
+
+    // caffeinate says nothing when it holds: one still running after a moment is taken to.
+    fn hold(cmd: &mut Command) -> std::io::Result<Inhibitor> {
+        let mut inhibitor = Inhibitor::spawn(cmd, Stdio::null())?;
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(10));
+            if let Some(status) = inhibitor.0.try_wait()? {
+                return Err(std::io::Error::other(format!("exited at once ({status})")));
+            }
+        }
+        Ok(inhibitor)
     }
 }
 

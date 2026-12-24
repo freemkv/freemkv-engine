@@ -527,3 +527,59 @@ fn a_poster_on_another_host_is_never_fetched() {
     let asked = listener.accept().map(|_| ());
     assert_eq!(asked.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }
+
+// What a failed body read says: the reply's own content is unreadable (another query may do
+// better), anything under it is the connection's failure.
+#[test]
+fn a_failed_body_read_is_the_connections_fault_unless_its_content_is() {
+    use std::io::{Error, ErrorKind};
+    let gzip = |kind: ErrorKind| Error::other(ureq::Error::Decompress("gzip", kind.into()));
+    for e in [
+        read_capped_bytes(&b"xx"[..], 1).unwrap_err(),
+        Error::new(
+            ErrorKind::InvalidData,
+            serde_json::from_slice::<serde_json::Value>(b"{").unwrap_err(),
+        ),
+        gzip(ErrorKind::InvalidInput),
+    ] {
+        assert!(is_unreadable(&e), "{e:?}");
+    }
+    for e in [
+        Error::from(ErrorKind::ConnectionReset),
+        Error::new(ErrorKind::UnexpectedEof, "Peer disconnected"),
+        Error::from_raw_os_error(5),
+        Error::other(ureq::Error::ConnectionFailed),
+        gzip(ErrorKind::UnexpectedEof),
+    ] {
+        assert!(!is_unreadable(&e), "{e:?}");
+    }
+}
+
+// The fetch behind `poster`: a JPEG comes back whole; another type, an error status and a body
+// over the cap give nothing.
+#[test]
+fn a_fetched_poster_is_an_image_within_the_cap() {
+    let fetch = |status: &str, body: &[u8]| {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        let (_, done, server) = serve_counting(vec![response]);
+        let got = fetch_poster(&format!("{}/a.jpg", api_base()));
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        got
+    };
+    let jpeg = |len: u64| {
+        let mut body = vec![0u8; len as usize];
+        body[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        body
+    };
+    assert_eq!(fetch("200 OK", &jpeg(64)), Some(jpeg(64)));
+    assert!(fetch("200 OK", &jpeg(MAX_POSTER_BYTES)).is_some());
+    assert!(fetch("200 OK", &jpeg(MAX_POSTER_BYTES + 1)).is_none());
+    assert!(fetch("200 OK", b"<html>login</html>").is_none());
+    assert!(fetch("404 Not Found", &jpeg(64)).is_none());
+}

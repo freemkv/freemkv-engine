@@ -1419,8 +1419,8 @@ fn patch_linked(
     let pool = super::BufPool::new(WRITE_THROUGH_DEPTH + 2, 0);
     sink.recycle_into(pool.returner());
     // WRITE_THROUGH_DEPTH (=1): patch reads one sector per recovery decision and
-    // checks consumer-published stats inline. Sweep's depth-4 default would let
-    // recovered sectors queue between decisions, breaking this per-sector lockstep.
+    // checks consumer-published stats inline. A deeper queue (sweep holds about 8 MiB) would
+    // let recovered sectors queue between decisions, breaking this per-sector lockstep.
     let pipe = Pipeline::<PatchItem, _>::spawn(WRITE_THROUGH_DEPTH, sink)?;
     // Halt token for the teardown below: the op's, as `run`'s `pass_halt`; with none wired,
     // a never-cancelled token leaves the join's no-progress window as its only bound (T7).

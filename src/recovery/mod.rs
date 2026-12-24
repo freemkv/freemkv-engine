@@ -432,7 +432,8 @@ pub(crate) fn sweep_batch_sectors(
 }
 
 /// Bytes the sweep queue holds between the drive and the image writer: about 0.15 s of a BD
-/// drive, so a slow fsync or writeback stall does not park the drive.
+/// drive, so a slow fsync or writeback stall does not park the drive. A Stop does not wait
+/// for all of it (`sweep::STOP_DRAIN`).
 const SWEEP_QUEUE_BYTES: usize = 8 << 20;
 
 // Sweep queue depth for batches of `batch_bytes`: about `SWEEP_QUEUE_BYTES`, never below
@@ -1157,9 +1158,12 @@ fn sweep_linked(
     // to stop an abandoned consumer writing a stale mapfile over a resumed pass.
     let map_disown = map.disown_handle();
     let (mut sink, prog_rx) = SweepSink::new(file, map, is_regular);
-    if fresh {
+    // An abandoned consumer of an earlier run may still write into this image, so a fill may
+    // not trust it to read zero.
+    if fresh && !abandoned_writer_alive(&mapfile_path) {
         sink.image_is_fresh();
     }
+    sink.stop_on(lib.clone());
     let depth = sweep_queue_depth(batch as usize * 2048);
     // Enough spares for every queued batch plus the two in hand; more are dropped.
     let pool = BufPool::new(depth + 2, batch as usize * 2048);
@@ -1537,6 +1541,8 @@ fn sweep_linked(
         return Err(pass_failure(e, summary, consumer_failed));
     }
     let summary = summary?;
+    // A Stop after the last read can still have left queued batches unwritten.
+    halt_requested |= summary.cut_short;
 
     let stats = summary.stats;
     tracing::debug!(

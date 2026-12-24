@@ -1083,9 +1083,9 @@ enum StagedDst {
     Writer(Box<dyn Write + Send>),
 }
 
-// Bytes per kernel copy call: progress and `quit` are checked between calls.
-#[cfg(target_os = "linux")]
-const KERNEL_COPY_CHUNK: u64 = 16 << 20;
+// Bytes per copy call: progress and `quit` are checked between calls. The stall watchdog sees
+// only that progress, so this over `copy_stall` is the slowest copy it lets live (17 KB/s).
+const COPY_CHUNK: usize = 1 << 20;
 
 // The copy worker; `copied` is its progress, `quit` set once the caller gave up.
 fn copy_all(
@@ -1117,7 +1117,7 @@ fn copy_kernel(
         if quit.load(Ordering::Relaxed) {
             return Err(libfreemkv::Error::Halted.into());
         }
-        let n = io::copy(&mut Read::take(&mut *src, KERNEL_COPY_CHUNK), &mut *dst)?;
+        let n = io::copy(&mut Read::take(&mut *src, COPY_CHUNK as u64), &mut *dst)?;
         if n == 0 {
             return Ok(done);
         }
@@ -1126,14 +1126,14 @@ fn copy_kernel(
     }
 }
 
-// The portable loop through a 1 MiB buffer.
+// The portable loop, through a buffer.
 fn copy_buffered(
     src: &mut std::fs::File,
     dst: &mut dyn Write,
     copied: &AtomicU64,
     quit: &AtomicBool,
 ) -> io::Result<u64> {
-    let mut buf = vec![0u8; 1024 * 1024];
+    let mut buf = vec![0u8; COPY_CHUNK];
     let mut done = 0u64;
     loop {
         if quit.load(Ordering::Relaxed) {

@@ -794,3 +794,114 @@ fn a_drain_keeps_the_newest_ranges_it_saw() {
     assert_eq!(try_recv_progress(&rx).unwrap().bad_ranges, ranges);
     assert!(try_recv_progress(&rx).is_none());
 }
+
+// An image on a slow output: every write takes `each`.
+struct SlowImage {
+    img: MemImage,
+    each: Duration,
+}
+
+impl std::io::Write for SlowImage {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::thread::sleep(self.each);
+        std::io::Write::write(&mut self.img, buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for SlowImage {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        std::io::Seek::seek(&mut self.img, to)
+    }
+}
+
+impl ImageFile for SlowImage {
+    fn sync_all(&mut self) -> std::io::Result<()> {
+        self.img.sync_all()
+    }
+}
+
+// A Stop with a full queue on a slow output (6 s of writes here) ends the pass as a Stop, not
+// a failure: inside the 5 s teardown grace, with a closed map that calls good exactly the
+// batches that were written and leaves the rest unread.
+#[test]
+fn a_stop_on_a_slow_output_closes_the_map_without_draining_the_queue() {
+    let dir = scratch("slow-stop");
+    let n = 120u64;
+    let img = MemImage::filled((n * B) as usize, 0);
+    let map = Mapfile::create(&dir.join("out.map"), n * B, "test").unwrap();
+    let disown = map.disown_handle();
+    let slow = SlowImage {
+        img: img.clone(),
+        each: Duration::from_millis(50),
+    };
+    let (mut sink, _rx) = SweepSink::new(slow, map, true);
+    let halt = Halt::new();
+    sink.stop_on(halt.clone());
+    let pipe = libfreemkv::io::Pipeline::spawn_named("test-sweep", n as usize, sink).unwrap();
+    for i in 0..n {
+        let item = WorkItem::Good {
+            pos: i * B,
+            buf: batch(i),
+        };
+        crate::recovery::send_bounded(&pipe, item, &halt).unwrap();
+    }
+    halt.cancel();
+    let summary = crate::recovery::finish_bounded_disowning(pipe, &halt, &disown)
+        .expect("a Stop is not a failure");
+    assert!(summary.cut_short);
+    let on_disk = Mapfile::load(&dir.join("out.map")).unwrap();
+    let good = summary.stats.bytes_good;
+    assert!(good > 0 && good < n * B, "{good} bytes good");
+    assert_eq!(
+        on_disk.ranges_with(&[SectorStatus::Finished]),
+        vec![(0, good)]
+    );
+    assert_eq!(on_disk.stats().bytes_nontried, n * B - good);
+    let written: Vec<u8> = (0..good / B).flat_map(batch).collect();
+    assert!(img.state().durable[..good as usize] == written);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Past its drain time a stopped consumer drops batches and fills alike, unrecorded; a stats
+// request alone loses nothing, and work queued before the Stop is seen is still taken.
+#[test]
+fn a_stopped_consumer_records_nothing_it_did_not_write() {
+    let dir = scratch("stop-drop");
+    let (mut sink, img) = mem_sink(&dir, 4 * B);
+    let halt = Halt::new();
+    sink.stop_on(halt.clone());
+    let good = |i: u64| WorkItem::Good {
+        pos: i * B,
+        buf: batch(i),
+    };
+    sink.apply(good(0)).unwrap();
+    halt.cancel();
+    sink.apply(good(1)).unwrap();
+    assert_eq!(sink.map.stats().bytes_good, 2 * B, "inside the drain time");
+    sink.stop_drain = Duration::ZERO;
+    sink.apply(WorkItem::StatsRequest).unwrap();
+    assert!(!sink.cut_short, "a stats request is not lost work");
+    sink.apply(good(2)).unwrap();
+    sink.apply(WorkItem::SkipFill { pos: 3 * B, len: B })
+        .unwrap();
+    let summary = sink.close().unwrap();
+    assert!(summary.cut_short);
+    assert_eq!(summary.stats.bytes_nontried, 2 * B);
+    assert!(
+        img.state().durable[2 * B as usize..]
+            .iter()
+            .all(|&b| b == 0xAA)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The sweep hands its consumer the stop token and reports a cut-short pass as halted.
+#[test]
+fn the_sweep_wires_the_stop_into_its_consumer() {
+    let src = include_str!("mod.rs");
+    assert!(src.contains("sink.stop_on(lib.clone());"));
+    assert!(src.contains("halt_requested |= summary.cut_short;"));
+}

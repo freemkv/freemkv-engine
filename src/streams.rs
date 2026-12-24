@@ -461,8 +461,6 @@ fn resolve_subtitles(
     ))
 }
 
-/// Normalize a language tag (a name, 639-1, 639-2/T, 639-2/B, or 639-3 code) to
-/// a language identity, case-insensitively. `None` if unrecognized.
 // A stream's language: an untagged one is `und` (undetermined), as the refusal reports it.
 pub(crate) fn stream_lang(tag: &str) -> Option<Language> {
     #[cfg(test)]
@@ -479,9 +477,10 @@ thread_local! {
     pub(crate) static LANG_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether selection understands `tag` as a language (an ISO 639 code or an English
-/// name). Front ends check a presentation language with this before accepting it, since
-/// title selection never reports one it cannot match.
+/// Whether selection understands `tag` as a language: an ISO 639 code, a BCP-47 locale
+/// ("pt-BR"), a withdrawn DVD-era code ("iw") or an English name. Front ends check a
+/// presentation language with this before accepting it, since title selection never reports one
+/// it cannot match. The tag need not be a code: [`canonical_language_code`] gives that.
 pub fn is_language_tag(tag: &str) -> bool {
     normalize_lang(tag).is_some()
 }
@@ -508,14 +507,27 @@ pub(crate) fn canonical_or_raw(tag: Option<&str>) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+/// Normalize a language tag to a language identity, case-insensitively: a 639-1, 639-2/T,
+/// 639-2/B, 639-3 or withdrawn DVD-era code, an English name, or a BCP-47 locale of such a
+/// code. `None` if unrecognized. The whole tag is looked up first: a name can start with
+/// another language's code ("Aka-Bea" is not Akan).
 pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
-    let t = tag.trim();
-    if t.is_empty() {
+    let lower = tag.trim().to_ascii_lowercase();
+    if lower.is_empty() {
         return None;
     }
-    let lower = t.to_ascii_lowercase();
-    let base = lower.split(['-', '_']).next().unwrap_or(&lower);
-    let iso1 = match base {
+    code_lang(&lower)
+        .or_else(|| Language::from_name_lowercase(&lower))
+        .or_else(|| {
+            let (base, rest) = lower.split_once(['-', '_'])?;
+            is_locale_suffix(rest).then(|| code_lang(base)).flatten()
+        })
+}
+
+// A lowercase code's language: 639-1 two-letter, then 639-3/639-2-T three-letter, then
+// 639-2/B bibliographic (fre, ger, dut, …) through its /T form.
+fn code_lang(code: &str) -> Option<Language> {
+    let iso1 = match code {
         "iw" => "he",
         "in" => "id",
         "ji" => "yi",
@@ -523,13 +535,28 @@ pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
         "mo" => "ro",
         other => other,
     };
-    // 639-1 two-letter, then 639-3/639-2-T three-letter.
     Language::from_639_1(iso1)
-        .or_else(|| Language::from_639_3(base))
-        // 639-2/B bibliographic (fre, ger, dut, …) → 639-3/T, then resolve.
-        .or_else(|| bib_to_terminologic(base).and_then(Language::from_639_3))
-        // Full English name, case-insensitive.
-        .or_else(|| Language::from_name_lowercase(&lower))
+        .or_else(|| Language::from_639_3(code))
+        .or_else(|| bib_to_terminologic(code).and_then(Language::from_639_3))
+}
+
+// Whether `rest` is what RFC 5646 §2.1 lets follow a language: a script, a region, then
+// variants. Only variants with a digit ("1996") count: a word of 5 to 8 letters is as well
+// formed, but far more likely a mistyped language ("en-frnch") than a registered variant.
+fn is_locale_suffix(rest: &str) -> bool {
+    let letters = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_alphabetic());
+    let digit = |b: u8| b.is_ascii_digit();
+    let mut subtags = rest.split(['-', '_']).peekable();
+    subtags.next_if(|s| letters(s, 4));
+    subtags.next_if(|s| letters(s, 2) || (s.len() == 3 && s.bytes().all(digit)));
+    subtags.all(|s| {
+        s.bytes().all(|b| b.is_ascii_alphanumeric())
+            && match s.len() {
+                4 => s.starts_with(|c: char| c.is_ascii_digit()),
+                5..=8 => s.bytes().any(digit),
+                _ => false,
+            }
+    })
 }
 
 /// The ISO 639-2/B (bibliographic) codes that differ from 639-2/T (=639-3),

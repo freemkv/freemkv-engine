@@ -20,8 +20,8 @@
 //!
 //! Status chars: `?` non-tried · `*` non-trimmed · `/` non-scraped · `-` unreadable · `+` finished.
 //!
-//! Persisted to disk in time-batched intervals; see [`FLUSH_INTERVAL`] and
-//! [`Mapfile`] for the flush policy.
+//! Persisted to disk in time-batched intervals: see [`Mapfile`] for the flush policy. Sweep and
+//! patch set their own, longer one (`IMAGE_PERSIST_INTERVAL` in `recovery/mod.rs`).
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -30,9 +30,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-// Minimum interval between mapfile persists (else on `flush()`/`Drop`).
-// Bounds atomic-rename RPC rate on NFS staging; worst-case crash loss is
-// one interval's worth of records.
+// Minimum interval between the timed persists of `record()` and `promote()`, bounding the
+// atomic-rename RPC rate on NFS staging. Not the sweep's or patch's: they persist every
+// `super::IMAGE_PERSIST_INTERVAL`, which is also what a crash can cost them.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(1000);
 
 // Load refuses a larger file (MapfileInvalid "too_large"): ~8M runs at ~32 bytes a line, far
@@ -211,11 +211,11 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Time-batched mapfile. `record()` keeps in-memory state up-to-date on
-/// every call; persists to disk at most once per `FLUSH_INTERVAL`.
-/// Explicit `flush()` and `Drop` guarantee state is on disk after a sweep
-/// or patch finishes. On hard crash the worst-case loss is one flush
-/// interval of records — the file's payload bytes are unaffected.
+/// Time-batched mapfile. `record()` keeps in-memory state up-to-date on every call and
+/// persists to disk at most once per second. Sweep and patch record without that timed
+/// persist: every 10 s they sync the image, then persist the map. Explicit `flush()` and `Drop`
+/// guarantee state is on disk after a pass finishes. On hard crash the worst-case loss is one
+/// such interval of records, which a resume reads again.
 pub struct Mapfile {
     path: PathBuf,
     /// The CANONICAL maximal-run partition of `[0, total_size)`: contiguous, gapless, and

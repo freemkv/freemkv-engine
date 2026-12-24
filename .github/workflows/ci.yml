@@ -274,11 +274,11 @@ jobs:
       - run: cargo check --all-targets --features gui
         working-directory: freemkv
 
-  # Coverage — additive, NON-REQUIRED (not wired into any release gate; failure
-  # here does not block a push or a release). Mirrors the `test` job's sibling
-  # checkout + path-patch layout so llvm-cov builds this branch's tip against the
-  # sibling tips, exactly like the real test build. Uploads to Codecov and never
-  # fails CI on upload error.
+  # Coverage: not wired into the release gate, but a red result is a real one: a
+  # failing test fails this job, and codecov.yml requires 90% of the project and of
+  # each patch. Mirrors the `test` job's sibling checkout + path-patch layout so
+  # llvm-cov builds this branch's tip against the sibling tips, exactly like the real
+  # test build. Only a failed upload to Codecov is ignored.
   coverage:
     needs: resolve-msrv
     runs-on: ubuntu-latest

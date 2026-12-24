@@ -8,8 +8,10 @@
 
 use std::io::SeekFrom;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::time::{Duration, Instant};
 
 use libfreemkv::error::Error;
+use libfreemkv::halt::Halt;
 use libfreemkv::io::{Flow, Sink};
 
 use super::ImageFile;
@@ -17,6 +19,11 @@ use super::mapfile::{MapStats, Mapfile, SectorStatus};
 
 /// Reusable zero buffer for SkipFill / GapFill writes.
 const ZERO_CHUNK: usize = 64 * 1024;
+
+/// How long the consumer goes on with queued work after a Stop. A normal output takes all of
+/// it; a slow one still reaches `close` inside the teardown's 5 s grace, and what is left over
+/// stays NonTried for the resume.
+const STOP_DRAIN: Duration = Duration::from_secs(1);
 
 /// Producer → Consumer messages. The consumer applies these in FIFO
 /// order; ordering of file writes and mapfile records across items is
@@ -60,6 +67,8 @@ pub(super) struct ProgressSnapshot {
 /// `Pipeline::finish`.
 pub(super) struct ConsumerSummary {
     pub stats: MapStats,
+    /// A Stop left queued work unwritten and unrecorded ([`STOP_DRAIN`]).
+    pub cut_short: bool,
 }
 
 /// Drain any pending progress snapshots from the consumer. Returns
@@ -95,7 +104,7 @@ pub(super) struct SweepSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     /// so each apply call doesn't reallocate.
     zero: Box<[u8; ZERO_CHUNK]>,
     /// Sync-and-persist cadence ([`super::IMAGE_PERSIST_INTERVAL`]; tests shorten it).
-    persist_every: std::time::Duration,
+    persist_every: Duration,
     /// Where a written `Good` buffer goes back to the producer for its next read.
     recycle: super::BufReturn,
     /// This pass created the image empty (truncated, then sized), so a byte no write of
@@ -103,6 +112,12 @@ pub(super) struct SweepSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     fresh_image: bool,
     /// The map's damage epoch when damage ranges last reached the producer.
     sent_epoch: Option<u64>,
+    /// The pass's stop token, when the consumer first saw it cancelled, how long it then goes
+    /// on ([`STOP_DRAIN`]; tests shorten it), and whether it dropped anything after that.
+    stop: Halt,
+    stop_seen: Option<Instant>,
+    stop_drain: Duration,
+    cut_short: bool,
 }
 
 impl<F: ImageFile> SweepSink<F> {
@@ -115,6 +130,21 @@ impl<F: ImageFile> SweepSink<F> {
     /// written since): fills over still-NonTried ranges then only record.
     pub(super) fn image_is_fresh(&mut self) {
         self.fresh_image = true;
+    }
+
+    /// Follow `stop`: once it is cancelled, queued work is taken for [`STOP_DRAIN`] at most.
+    pub(super) fn stop_on(&mut self, stop: Halt) {
+        self.stop = stop;
+    }
+
+    // Whether a Stop is older than the drain time: work still queued is then dropped, neither
+    // written nor recorded, so the map never calls it good.
+    fn past_stop(&mut self) -> bool {
+        if !self.stop.is_cancelled() {
+            return false;
+        }
+        let seen = *self.stop_seen.get_or_insert_with(Instant::now);
+        seen.elapsed() >= self.stop_drain
     }
 
     // Every record goes through here, a fill's included: whichever record persists the map
@@ -143,6 +173,10 @@ impl<F: ImageFile> SweepSink<F> {
             recycle: super::BufReturn::default(),
             fresh_image: false,
             sent_epoch: None,
+            stop: Halt::new(),
+            stop_seen: None,
+            stop_drain: STOP_DRAIN,
+            cut_short: false,
         };
         (sink, prog_rx)
     }
@@ -158,6 +192,10 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
         // Abandoned by teardown: a resumed pass owns the image now.
         if self.map.is_disowned() {
             return Ok(Flow::Stop);
+        }
+        if !matches!(item, WorkItem::StatsRequest) && self.past_stop() {
+            self.cut_short = true;
+            return Ok(Flow::Continue);
         }
         match item {
             WorkItem::Good { pos, buf } => {
@@ -185,9 +223,13 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
                 // seek-elision keeps them on the writeback pipeline path.
                 let mut filled = 0u64;
                 while filled < len {
-                    // A fill can run GBs; stop mid-way if teardown abandons us.
+                    // A fill can run GBs; stop mid-way if teardown abandons us or a Stop is due.
                     if self.map.is_disowned() {
                         return Ok(Flow::Stop);
+                    }
+                    if self.past_stop() {
+                        self.cut_short = true;
+                        return Ok(Flow::Continue);
                     }
                     let chunk = (len - filled).min(self.zero.len() as u64) as usize;
                     self.file
@@ -238,6 +280,7 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
 
         Ok(ConsumerSummary {
             stats: self.map.stats(),
+            cut_short: self.cut_short,
         })
     }
 }

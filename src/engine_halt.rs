@@ -23,7 +23,8 @@ pub struct EngineHalt<'a> {
     extra: Option<Arc<AtomicBool>>,
     // §4.2: "The sink probe is an internal `pub(crate)` field of `EngineHalt`".
     pub(crate) sink: Option<&'a dyn Sink>,
-    // A run watcher already mirrors `sink` into `op` or `extra`, so `linked` needs no bridge.
+    // A run watcher already mirrors `sink` into `op` or `extra`, so `linked` needs no bridge
+    // (a cancel `is_cancelled` sees first is passed on by `cancel_unbridged`).
     sink_watched: bool,
     // A cancel once observed stays observed: a non-sticky `should_cancel` stays a Stop.
     seen: AtomicBool,
@@ -114,8 +115,23 @@ impl<'a> EngineHalt<'a> {
             || self.sink.is_some_and(|s| s.should_cancel());
         if now {
             self.seen.store(true, Ordering::Release);
+            self.cancel_unbridged();
         }
         now
+    }
+
+    // A cancel first seen here may be news to the run watcher of a watched sink, which polls
+    // on its own and would miss a `should_cancel` that is true once: cancel the token `linked`
+    // handed out without a bridge. A bridge reads `seen` itself.
+    fn cancel_unbridged(&self) {
+        if !self.sink_watched {
+            return;
+        }
+        match &self.extra {
+            None => self.op.cancel(),
+            Some(extra) if self.op_private => extra.store(true, Ordering::Release),
+            Some(_) => {}
+        }
     }
 
     pub(crate) fn mark_wedged(&self) {

@@ -34,7 +34,7 @@ pub enum Problem {
     Busy,
     /// Any other HTTP error status.
     Http(u16),
-    /// No answer at all: offline, DNS, firewall, TLS or a timeout.
+    /// No whole answer: offline, DNS, firewall, TLS, a timeout or a lost connection.
     Offline,
     /// An answer that is not what TMDB sends.
     Unreadable,
@@ -68,7 +68,8 @@ impl<'a> Client<'a> {
             api_base(),
             urlencoded(self.api_key)
         );
-        let _ = fetch_url(&url, "configuration", self);
+        let reply = fetch_url_checked(&url, "configuration", self);
+        let _ = shaped(reply, self, |json| json["images"].is_object());
         self.problem().map_or(Ok(()), Err)
     }
     /// Why a request of the last call failed; `None` when TMDB answered them all, so an
@@ -99,7 +100,12 @@ fn is_image(bytes: &[u8]) -> bool {
 /// A result's poster as a small JPEG or PNG file, or `None` when it has none or it could not
 /// be fetched. Posters are public: no key is sent.
 pub fn poster(result: &TmdbResult) -> Option<Vec<u8>> {
-    let resp = AGENT.get(thumbnail_url(&result.poster_url)?).call().ok()?;
+    fetch_poster(&thumbnail_url(&result.poster_url)?)
+}
+
+// The image at `url`, or `None` for anything else: an error, an oversized body, another type.
+fn fetch_poster(url: &str) -> Option<Vec<u8>> {
+    let resp = AGENT.get(url).call().ok()?;
     let bytes = read_capped_bytes(resp.into_body().into_reader(), MAX_POSTER_BYTES).ok()?;
     is_image(&bytes).then_some(bytes)
 }
@@ -170,6 +176,18 @@ fn search_multi_url(query: &str, api_key: &str) -> String {
 // broken endpoint from streaming an unbounded body into memory (DoS).
 const MAX_TMDB_BYTES: u64 = 2 * 1024 * 1024;
 
+/// The error of a body over its cap.
+#[derive(Debug)]
+struct OverCap;
+
+impl std::fmt::Display for OverCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("tmdb response exceeded size cap")
+    }
+}
+
+impl std::error::Error for OverCap {}
+
 // Read at most `cap` bytes, rejecting anything over: an oversized body reads `cap+1` bytes
 // successfully then fails the boundary check below, rather than being silently truncated.
 fn read_capped_bytes(reader: impl std::io::Read, cap: u64) -> std::io::Result<Vec<u8>> {
@@ -179,7 +197,7 @@ fn read_capped_bytes(reader: impl std::io::Read, cap: u64) -> std::io::Result<Ve
     if buf.len() as u64 > cap {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "tmdb response exceeded size cap",
+            OverCap,
         ));
     }
     Ok(buf)
@@ -194,11 +212,28 @@ fn read_capped_json(resp: ureq::http::Response<ureq::Body>) -> std::io::Result<s
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+// Whether a [`read_capped_json`] failure is the reply's content (over the cap, not JSON, broken
+// framing or compression) rather than the connection under it (reset, cut off, timed out).
+fn is_unreadable(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, InvalidInput};
+    let Some(cause) = e.get_ref() else {
+        return false;
+    };
+    match cause.downcast_ref::<ureq::Error>() {
+        Some(ureq::Error::Protocol(_)) => true,
+        // The decoder also wraps a read error of the connection it decodes.
+        Some(ureq::Error::Decompress(_, e)) => matches!(e.kind(), InvalidData | InvalidInput),
+        Some(_) => false,
+        None => cause.is::<OverCap>() || cause.is::<serde_json::Error>(),
+    }
+}
+
 // Run a `search/multi` request via the shared timeout-bounded AGENT. Splits
 // out 401 (bad key, throttled warning) from other status/transport errors
 // instead of collapsing every failure to "no results", hiding the cause.
 fn fetch_multi(query: &str, client: &Client) -> Fetched {
-    fetch_url_checked(&search_multi_url(query, client.api_key), query, client)
+    let reply = fetch_url_checked(&search_multi_url(query, client.api_key), query, client);
+    shaped(reply, client, |json| json["results"].is_array())
 }
 
 /// Why a fetch failed, as far as the query-variant loop cares.
@@ -220,8 +255,20 @@ fn status_failure(code: u16) -> Failure {
     }
 }
 
-fn fetch_url(url: &str, query: &str, client: &Client) -> Option<serde_json::Value> {
-    fetch_url_checked(url, query, client).ok()
+// `reply` when it `is_tmdbs`, else a failure with its cause kept: a captive portal or proxy
+// can answer any request with JSON of its own.
+fn shaped(
+    reply: Fetched,
+    client: &Client,
+    is_tmdbs: impl FnOnce(&serde_json::Value) -> bool,
+) -> Fetched {
+    let json = reply?;
+    if is_tmdbs(&json) {
+        return Ok(json);
+    }
+    tracing::warn!("tmdb: the response is JSON, but not a TMDB answer");
+    client.problem.set(Some(Problem::Unreadable));
+    Err(Failure::Next)
 }
 
 // One request; a failure's cause is kept on `client` for [`Client::problem`].
@@ -231,9 +278,22 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
         client.problem.set(Some(problem));
         Err(failure)
     };
+    // Do NOT log `e` directly: the URL has the api_key in its query string, and `BadUri`'s
+    // Display still prints the rejected URI, so masking stays even though ureq 3 is URL-free
+    // elsewhere.
+    let offline = |e: &ureq::Error, what: &str| {
+        let error_kind = super::transport_error_kind(e);
+        tracing::warn!(query = %query, error_kind = %error_kind, "tmdb: {what} (network/transport)");
+        sink.log(
+            crate::Level::Warn,
+            &format!("TMDB: {what} (network/transport: {error_kind})"),
+        );
+        failed(Problem::Offline, Failure::Stop)
+    };
     match AGENT.get(url).call() {
         Ok(resp) => match read_capped_json(resp) {
             Ok(json) => Ok(json),
+            Err(e) if !is_unreadable(&e) => offline(&e.into(), "response could not be read"),
             Err(e) => {
                 tracing::warn!(query = %query, error = %e, "tmdb: response was not valid JSON");
                 sink.log(
@@ -259,18 +319,7 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
             };
             failed(problem, status_failure(code))
         }
-        Err(e) => {
-            // Do NOT log `e` directly: the URL has the api_key in its query
-            // string, and `BadUri`'s Display still prints the rejected URI,
-            // so masking stays even though ureq 3 is URL-free elsewhere.
-            let error_kind = super::transport_error_kind(&e);
-            tracing::warn!(query = %query, error_kind = %error_kind, "tmdb: request failed (network/transport)");
-            sink.log(
-                crate::Level::Warn,
-                &format!("TMDB: request failed (network/transport: {error_kind})"),
-            );
-            failed(Problem::Offline, Failure::Stop)
-        }
+        Err(e) => offline(&e, "request failed"),
     }
 }
 
@@ -450,7 +499,6 @@ fn search_with(query: &str, limit: usize, client: &Client) -> Vec<TmdbResult> {
         return Vec::new();
     };
     let Some(results) = json["results"].as_array() else {
-        client.problem.set(Some(Problem::Unreadable));
         return Vec::new();
     };
     rank_search_results(query, results, limit)
@@ -944,7 +992,8 @@ fn season_episodes_with(tv_id: u64, season: u16, client: &Client) -> Vec<Episode
         api_base(),
         urlencoded(client.api_key)
     );
-    fetch_url(&url, &format!("TV {tv_id} season {season}"), client)
+    let reply = fetch_url_checked(&url, &format!("TV {tv_id} season {season}"), client);
+    shaped(reply, client, |json| json["episodes"].is_array())
         .map(|json| parse_episodes(&json))
         .unwrap_or_default()
 }
