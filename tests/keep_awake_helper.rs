@@ -34,6 +34,7 @@ fn stand_in_that_asks(dir: &Path, name: &str, takes: &str, hangs: &str, asks: &s
         r#"#!/bin/sh
 if [ "$1" = --help ]; then
     [ -e '{at}/slow-help' ] && exec sleep 30
+    [ -e '{at}/late-help' ] && sleep 0.6
     [ '{asks}' = none ] || echo '     --no-ask-password    Do not attempt interactive authorization'
     exit 0
 fi
@@ -228,6 +229,24 @@ fn a_slow_help_does_not_cost_the_full_lock() {
     let full = "--what=sleep:idle";
     stand_in_that_asks(dir.path(), "systemd-inhibit", "--what=*", "none", full);
     std::fs::write(dir.path().join("slow-help"), b"").unwrap();
+    let calls = run_case(NAME, dir.path());
+    assert_eq!(calls, ["systemd-inhibit --what=sleep:idle"]);
+}
+
+// An older tool, whose first start takes a while on a slow disk, does not know the option that
+// keeps newer ones from asking. It is still waited for and asked for the full lock without it.
+#[test]
+fn an_older_tool_that_answers_late_gives_the_full_lock() {
+    const NAME: &str = "an_older_tool_that_answers_late_gives_the_full_lock";
+    if let Some(dir) = std::env::var_os(CASE) {
+        let _guard = guard_at_once();
+        held_pid(Path::new(&dir)).expect("a helper holds the lock");
+        return;
+    }
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    stand_in(dir.path(), "systemd-inhibit", "--what=*", "none");
+    std::fs::write(dir.path().join("late-help"), b"").unwrap();
     let calls = run_case(NAME, dir.path());
     assert_eq!(calls, ["systemd-inhibit --what=sleep:idle"]);
 }
