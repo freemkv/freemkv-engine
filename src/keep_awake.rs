@@ -174,9 +174,10 @@ mod os {
 
     pub(super) use super::child::Inhibitor;
 
-    // How long the helpers together may take: logind answers in milliseconds, and one that
-    // waits is not left running.
-    const ANSWER: Duration = Duration::from_secs(1);
+    // How long the helpers together may take: logind answers in milliseconds, but the first start
+    // of a tool from a slow disk takes longer. One that waits is not left running. Nothing waits
+    // for this: it runs on a thread of its own.
+    const ANSWER: Duration = Duration::from_secs(3);
 
     // From systemd 257 on, polkit answers a `sleep` request over SSH with a password prompt, not
     // a refusal, unless the tool gets this option. Older tools neither ask nor know it.
