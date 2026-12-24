@@ -792,3 +792,73 @@ fn indices_refuse_partial_matches_and_empty_classes() {
         })
     );
 }
+
+// Well-formed locales keep the language 1.8.12 gave them, wherever a saved setting or a
+// command line flag brings them in; a mistyped tag is refused at each of those places.
+#[test]
+fn well_formed_locales_work_from_settings_and_the_command_line() {
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.streams = vec![audio(1, "jpn"), audio(2, "zho"), audio(3, "cat")];
+    let langs = |tag: &str| StreamFilter::Langs(vec![tag.to_string()]);
+    for (tag, code, pids) in [
+        // Extended language subtags.
+        ("zh-yue", "zho", vec![2]),
+        ("zh-cmn-Hans", "zho", vec![2]),
+        ("zh-yue-HK", "zho", vec![2]),
+        ("ar-arz", "ara", vec![]),
+        // Registered variants, and any variant once a script or region came first.
+        ("ca-valencia", "cat", vec![3]),
+        ("ca-ES-valencia", "cat", vec![3]),
+        ("sl-rozaj", "slv", vec![]),
+        ("sl-rozaj-biske", "slv", vec![]),
+        ("be-tarask", "bel", vec![]),
+        // Extensions and private use.
+        ("en-US-u-hc-h12", "eng", vec![]),
+        ("zh-u-co-pinyin", "zho", vec![2]),
+        ("de-DE-x-foo", "deu", vec![]),
+        // POSIX locales with an encoding or a modifier.
+        ("en_US.UTF-8", "eng", vec![]),
+        ("ca_ES.ISO-8859-15@euro", "cat", vec![3]),
+        ("de_DE@euro", "deu", vec![]),
+        ("sr_RS@latin", "srp", vec![]),
+        ("ca_ES.UTF-8@valencia", "cat", vec![3]),
+    ] {
+        // The settings' check and stored form, and the default track's.
+        assert!(is_language_tag(tag), "{tag}");
+        assert_eq!(canonical_language_code(tag).as_deref(), Some(code), "{tag}");
+        assert_eq!(canonical_or_raw(Some(tag)).as_deref(), Some(code), "{tag}");
+        // A saved presentation language still picks the cut in that language.
+        let preferred = AudioPreference::new(&langs(tag));
+        assert_eq!(preferred.score_languages(&[normalize_lang(code)]), 1);
+        // `-a <tag>`: the filter a command line builds.
+        let choice = StreamChoice {
+            audio: langs(tag),
+            ..StreamChoice::default()
+        };
+        assert!(choice.unknown_language_tags().is_empty(), "{tag}");
+        let picked = resolve_stream_selection(&title, &choice.audio, &StreamFilter::All);
+        assert_eq!(picked.unwrap().audio, PidFilter::Only(pids), "{tag}");
+    }
+    for tag in [
+        "en-frnch",
+        "en-frnch.UTF-8",
+        "de-fre",
+        "en-yue",
+        "zh-yue-yue-yue",
+        "en-US-Latn",
+        "en-",
+        "en-US-",
+        "en--US",
+        "en-US-u",
+        "en-US-x-",
+        "en-US-toolongvariant",
+        "xx_US.UTF-8",
+    ] {
+        assert!(!is_language_tag(tag), "{tag}");
+        assert_eq!(canonical_language_code(tag), None, "{tag}");
+        assert_eq!(
+            resolve_stream_selection(&title, &langs(tag), &StreamFilter::All),
+            Err(StreamSelError::UnknownLanguage { tag: tag.into() })
+        );
+    }
+}

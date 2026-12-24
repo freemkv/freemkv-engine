@@ -37,7 +37,7 @@ fn reader(sectors: u32, fail: impl FnMut(u32) -> Option<Error> + Send + 'static)
     }
 }
 
-fn disc(sectors: u32) -> Disc {
+pub(super) fn disc(sectors: u32) -> Disc {
     Disc {
         volume_id: "SWEEPCONTRACT".into(),
         meta_title: None,
@@ -427,5 +427,67 @@ fn a_fresh_sweep_zeroes_damage_an_abandoned_writer_wrote_over() {
         f.write_all(&[0x77u8; 32 * 2048]).unwrap();
     });
     drop(writer);
+    assert!(past.iter().all(|&b| b == 0), "the old disc's bytes stayed");
+}
+
+// Runs `then` inside the first log event emitted once the image is `len` bytes long: the
+// writeback setup logs one on Linux, right after a fresh sweep sized the image it emptied.
+struct OnceSized<F> {
+    image: std::path::PathBuf,
+    len: u64,
+    then: std::sync::Mutex<Option<F>>,
+}
+
+impl<S, F> tracing_subscriber::Layer<S> for OnceSized<F>
+where
+    S: tracing::Subscriber,
+    F: FnOnce() + Send + 'static,
+{
+    fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if std::fs::metadata(&self.image).is_ok_and(|m| m.len() == self.len) {
+            let then = self.then.lock().unwrap().take();
+            if let Some(then) = then {
+                then();
+            }
+        }
+    }
+}
+
+// The mount comes back as the fresh sweep empties the image: the abandoned writer's last
+// write lands in it and the writer is gone, all before the sweep starts reading. The image is
+// still not one that reads zero.
+#[test]
+fn a_fresh_sweep_does_not_trust_an_image_a_writer_left_after_it_was_emptied() {
+    use std::io::{Seek, SeekFrom, Write};
+    use tracing_subscriber::layer::SubscriberExt as _;
+    // A second live dispatcher, or a parallel test's cached "no interest" drops the event.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("writer-left.iso");
+    let total = 64 * 2048u64;
+    let map = disc(64).mapfile_for(&iso);
+    let writer = mapfile::Mapfile::create(&map, total, "earlier run").unwrap();
+    writer.disown_handle().disown();
+    let image = iso.clone();
+    let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gone = left.clone();
+    let layer = OnceSized {
+        image: iso.clone(),
+        len: total,
+        then: std::sync::Mutex::new(Some(move || {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&image)
+                .unwrap();
+            f.seek(SeekFrom::Start(32 * 2048)).unwrap();
+            f.write_all(&[0x77u8; 32 * 2048]).unwrap();
+            drop(writer);
+            gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        })),
+    };
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let past =
+        tracing::subscriber::with_default(subscriber, || image_past_the_damage(&iso, false, || {}));
+    assert!(left.load(std::sync::atomic::Ordering::SeqCst));
     assert!(past.iter().all(|&b| b == 0), "the old disc's bytes stayed");
 }

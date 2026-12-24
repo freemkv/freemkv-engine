@@ -167,3 +167,137 @@ fn a_failed_write_does_not_orphan_the_tmp_file() {
         "a partially-written tmp was left behind at {tmp:?}"
     );
 }
+
+// Holds the next save of the mapfile at `path` (a slow or hung share) until the returned
+// sender is dropped.
+fn stall_the_next_save(path: &Path) -> std::sync::mpsc::Sender<()> {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let hold: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let _ = wait.recv();
+    });
+    let hook = (path.to_path_buf(), HookAt::TmpBuffered, hold);
+    WRITE_HOOKS.lock().unwrap().push(hook);
+    go
+}
+
+// Lets the abandoned consumer finish before its folder goes.
+fn release(go: std::sync::mpsc::Sender<()>, map: &Path) {
+    drop(go);
+    let t0 = std::time::Instant::now();
+    while abandoned_writer_alive(map) && t0.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+const SECTOR: u64 = 2048;
+
+// A 64-sector image and its saved mapfile: `rest` over `bad`, Finished elsewhere.
+fn saved_image(iso: &Path, bad: &[(u64, u64)], rest: SectorStatus) -> PathBuf {
+    std::fs::write(iso, vec![0u8; 64 * SECTOR as usize]).unwrap();
+    let path = mapfile_path_for(iso);
+    let mut map = Mapfile::create(&path, 64 * SECTOR, "t").unwrap();
+    map.record(0, 64 * SECTOR, SectorStatus::Finished).unwrap();
+    for &(at, n) in bad {
+        map.record(at * SECTOR, n * SECTOR, rest).unwrap();
+    }
+    map.flush().unwrap();
+    path
+}
+
+// Serves every read after `each`, running `on_read` first.
+struct Clean<F> {
+    each: std::time::Duration,
+    on_read: F,
+}
+
+impl<F: FnMut() + Send> libfreemkv::SectorSource for Clean<F> {
+    fn read_sectors(
+        &mut self,
+        _lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> libfreemkv::Result<usize> {
+        std::thread::sleep(self.each);
+        (self.on_read)();
+        let n = count as usize * SECTOR as usize;
+        buf[..n].fill(0x5A);
+        Ok(n)
+    }
+    fn capacity_sectors(&self) -> u32 {
+        64
+    }
+}
+
+// A Stop whose consumer cannot save inside the teardown grace is still a Stop, with the counts
+// of the map on disk: what was read since is read again, so it is not reported.
+#[test]
+fn a_stopped_sweep_that_cannot_save_in_time_reports_the_saved_counts() {
+    let td = tempfile::tempdir().unwrap();
+    let iso = td.path().join("slow-save.iso");
+    let map = saved_image(&iso, &[(32, 32)], SectorStatus::NonTried);
+    let flag = Arc::new(AtomicBool::new(false));
+    let (stop, stalled) = (flag.clone(), map.clone());
+    let mut go = None;
+    let mut reader = Clean {
+        each: Duration::ZERO,
+        on_read: || {
+            go.get_or_insert_with(|| stall_the_next_save(&stalled));
+            stop.store(true, Ordering::SeqCst);
+        },
+    };
+    let opts = crate::SweepOptions {
+        resume: true,
+        skip_on_error: true,
+        batch_sectors: Some(32),
+        halt: Some(flag),
+        ..Default::default()
+    };
+    let disc = crate::recovery::sweep_contract_tests::disc(64);
+    let r = crate::recovery::sweep(&disc, &mut reader, &iso, &opts);
+    let saved = Mapfile::load(&map).unwrap().stats();
+    release(go.expect("one read"), &map);
+    let r = r.expect("a Stop is not a failure");
+    assert!(r.halted && !r.complete, "{r:?}");
+    assert_eq!(saved.bytes_good, 32 * SECTOR);
+    assert_eq!(r.bytes_good, saved.bytes_good);
+    assert_eq!(r.bytes_pending, saved.bytes_pending);
+}
+
+// The same for a patch pass: what it recovered since the last save is not reported.
+#[test]
+fn a_stopped_patch_that_cannot_save_in_time_reports_the_saved_counts() {
+    let td = tempfile::tempdir().unwrap();
+    let iso = td.path().join("slow-save-patch.iso");
+    let bad: Vec<(u64, u64)> = (0..32).map(|i| (i * 2, 1)).collect();
+    let map = saved_image(&iso, &bad, SectorStatus::NonTrimmed);
+    let flag = Arc::new(AtomicBool::new(false));
+    let (stop, stalled) = (flag.clone(), map.clone());
+    let go = Mutex::new(None);
+    // Stops once a recovered sector has reached the consumer's map.
+    let events = |e: &libfreemkv::Event<'_>| {
+        if let libfreemkv::Event::Pass(p) = e
+            && p.bytes_good_total > 32 * SECTOR
+        {
+            let mut go = go.lock().unwrap();
+            go.get_or_insert_with(|| stall_the_next_save(&stalled));
+            stop.store(true, Ordering::SeqCst);
+        }
+    };
+    let mut reader = Clean {
+        each: Duration::from_millis(40),
+        on_read: || {},
+    };
+    let opts = crate::PatchOptions::for_patch_pass(false, Some(&events), Some(flag));
+    let disc = crate::recovery::sweep_contract_tests::disc(64);
+    let r = crate::recovery::patch(&disc, &mut reader, &iso, &opts);
+    let saved = Mapfile::load(&map).unwrap().stats();
+    let go = go.lock().unwrap().take();
+    release(go.expect("a tick after the first recovery"), &map);
+    let r = r.expect("a Stop is not a failure");
+    assert!(r.halted, "{r:?}");
+    assert_eq!(saved.bytes_good, 32 * SECTOR);
+    assert_eq!(r.bytes_good, saved.bytes_good);
+    assert_eq!(r.bytes_pending, saved.bytes_pending);
+    assert_eq!(r.bytes_recovered_this_pass, 0);
+}

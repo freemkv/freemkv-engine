@@ -482,6 +482,8 @@ fn patch_stop_mid_read() {
             after.store(true, Ordering::SeqCst);
         }
     });
+    // Held across the pass, so the clock never counts the start of an OS helper.
+    let _awake = freemkv_engine::KeepAwake::acquire();
     let t0 = Instant::now();
     let out = freemkv_engine::patch_with(&op, &disc(256), &mut reader, &iso, &patch_opts());
     assert!(t0.elapsed() < STOP_LATENCY, "{:?}", t0.elapsed());
@@ -593,6 +595,8 @@ fn patch_latch_is_exempt() {
     };
     let opts = PatchOptions::for_patch_pass(false, Some(&stop), Some(flag));
     let op = Halt::new();
+    // Held across the pass, so the clock never counts the start of an OS helper.
+    let _awake = freemkv_engine::KeepAwake::acquire();
     let t0 = Instant::now();
     let out = freemkv_engine::patch_with(&op, &disc(256), &mut reader, &iso, &opts);
     assert!(t0.elapsed() < STOP_LATENCY, "{:?}", t0.elapsed());

@@ -17,9 +17,9 @@ const CASE: &str = "FREEMKV_TEST_KEEP_AWAKE";
 // busy" for a moment.
 static ONE: Mutex<()> = Mutex::new(());
 
-// A stand-in for the inhibit tool `name`. It logs its name and first argument, then does as
-// logind answers: takes the lock for a `--what=` in `takes` (runs the command it was given,
-// under the pid it writes to `held`), never answers for one in `hangs`, else refuses.
+// A stand-in for the inhibit tool `name`: logs its name and first argument, then for a `--what=`
+// in `takes` runs its command (pid in `held`), as the tool does once logind gives the lock; for
+// one in `hangs` never answers (pid in `hung`); else refuses.
 fn stand_in(dir: &Path, name: &str, takes: &str, hangs: &str) {
     let at = dir.display();
     let script = format!(
@@ -27,7 +27,7 @@ fn stand_in(dir: &Path, name: &str, takes: &str, hangs: &str) {
 echo "{name} $1" >> '{at}/calls'
 case "$1" in
 {takes}) ;;
-{hangs}) exec sleep 30 ;;
+{hangs}) echo $$ > '{at}/hung'; exec sleep 30 ;;
 *) exit 1 ;;
 esac
 while case "$1" in --*) true ;; *) false ;; esac; do shift; done
@@ -60,11 +60,11 @@ fn run_case(name: &str, dir: &Path) -> Vec<String> {
     calls.lines().map(str::to_string).collect()
 }
 
-// The pid of the helper holding the lock, once it has written it.
-fn holder(dir: &Path) -> Option<u32> {
+// The pid a stand-in wrote to `file` ("held" or "hung"), once it has.
+fn pid_in(dir: &Path, file: &str) -> Option<u32> {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(5) {
-        if let Ok(held) = std::fs::read_to_string(dir.join("held"))
+        if let Ok(held) = std::fs::read_to_string(dir.join(file))
             && let Ok(pid) = held.trim().parse()
         {
             return Some(pid);
@@ -78,16 +78,40 @@ fn alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
+// Whether `done` comes true within 5 s.
+fn soon(done: impl Fn() -> bool) -> bool {
+    let t0 = Instant::now();
+    while !done() {
+        if t0.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+// A guard, which must not have waited for the helper: the rip starts at once, and the caller
+// is back where it sees a Stop.
+fn guard_at_once() -> KeepAwake {
+    let t0 = Instant::now();
+    let guard = KeepAwake::acquire();
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "it held up the rip"
+    );
+    guard
+}
+
 #[test]
 fn the_lock_lives_until_the_last_guard_drops() {
     if let Some(dir) = std::env::var_os(CASE) {
-        let first = KeepAwake::acquire();
-        let pid = holder(Path::new(&dir)).expect("the helper runs");
-        let second = KeepAwake::acquire();
+        let first = guard_at_once();
+        let pid = pid_in(Path::new(&dir), "held").expect("the helper runs");
+        let second = guard_at_once();
         drop(first);
         assert!(alive(pid), "released while a guard lives");
         drop(second);
-        assert!(!alive(pid), "the last guard left its helper running");
+        assert!(soon(|| !alive(pid)), "the last guard left its helper");
         return;
     }
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -98,66 +122,67 @@ fn the_lock_lives_until_the_last_guard_drops() {
 }
 
 // A helper that starts and then exits holds nothing: the weaker lock is asked next, then the
-// other tool. The first that really holds it is kept, and a helper that never answers does
-// not hold up the rip.
+// other tool. The first that really holds it is kept.
 #[test]
 fn a_helper_that_does_not_hold_the_lock_is_passed_over() {
-    if let Some(dir) = std::env::var_os(CASE) {
-        let dir = Path::new(&dir);
-        let t0 = Instant::now();
-        let guard = KeepAwake::acquire();
-        assert!(t0.elapsed() < Duration::from_secs(10), "it held up the rip");
-        if dir.join("refused").exists() {
-            return;
-        }
-        let pid = holder(dir).expect("a helper holds the lock");
-        assert!(alive(pid));
-        drop(guard);
-        assert!(!alive(pid));
-        return;
-    }
-    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let both = [
+    const NAME: &str = "a_helper_that_does_not_hold_the_lock_is_passed_over";
+    let all = [
         "systemd-inhibit --what=sleep:idle",
         "systemd-inhibit --what=idle",
-    ];
-    let all = [
-        both[0],
-        both[1],
         "elogind-inhibit --what=sleep:idle",
         "elogind-inhibit --what=idle",
     ];
+    if let Some(dir) = std::env::var_os(CASE) {
+        let dir = Path::new(&dir);
+        let guard = guard_at_once();
+        if dir.join("refused").exists() {
+            let calls = || std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+            assert!(soon(|| calls().lines().count() == all.len()));
+            return;
+        }
+        let pid = pid_in(dir, "held").expect("a helper holds the lock");
+        assert!(alive(pid));
+        drop(guard);
+        assert!(soon(|| !alive(pid)));
+        return;
+    }
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     for (case, systemd, elogind, want) in [
-        (
-            "idle only",
-            ("--what=idle", "none"),
-            ("--what=*", "none"),
-            &both[..],
-        ),
-        (
-            "next tool",
-            ("none", "none"),
-            ("--what=*", "none"),
-            &all[..3],
-        ),
-        (
-            "no answer",
-            ("none", "--what=*"),
-            ("--what=*", "none"),
-            &all[..3],
-        ),
-        ("all refuse", ("none", "none"), ("none", "none"), &all[..]),
+        ("idle only", "--what=idle", "--what=*", &all[..2]),
+        ("next tool", "none", "--what=*", &all[..3]),
+        ("all refuse", "none", "none", &all[..]),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        stand_in(dir.path(), "systemd-inhibit", systemd.0, systemd.1);
-        stand_in(dir.path(), "elogind-inhibit", elogind.0, elogind.1);
+        stand_in(dir.path(), "systemd-inhibit", systemd, "none");
+        stand_in(dir.path(), "elogind-inhibit", elogind, "none");
         if case == "all refuse" {
             std::fs::write(dir.path().join("refused"), b"").unwrap();
         }
-        let calls = run_case(
-            "a_helper_that_does_not_hold_the_lock_is_passed_over",
-            dir.path(),
-        );
-        assert_eq!(calls, want, "{case}");
+        assert_eq!(run_case(NAME, dir.path()), want, "{case}");
     }
+}
+
+// A helper that never answers holds up nobody, neither this guard nor another rip's, and is
+// given up as a whole after about a second: no second try with it, nothing left running.
+#[test]
+fn a_helper_that_never_answers_is_given_up() {
+    if let Some(dir) = std::env::var_os(CASE) {
+        let dir = Path::new(&dir);
+        let guard = guard_at_once();
+        let t0 = Instant::now();
+        drop(guard_at_once());
+        assert!(t0.elapsed() < Duration::from_millis(500), "a drop waited");
+        let pid = pid_in(dir, "hung").expect("the helper hangs");
+        assert!(soon(|| !alive(pid)), "the hung helper was left running");
+        // Time for a further call, if one were made.
+        std::thread::sleep(Duration::from_millis(300));
+        drop(guard);
+        return;
+    }
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    stand_in(dir.path(), "systemd-inhibit", "none", "--what=*");
+    stand_in(dir.path(), "elogind-inhibit", "none", "--what=*");
+    let calls = run_case("a_helper_that_never_answers_is_given_up", dir.path());
+    assert_eq!(calls, ["systemd-inhibit --what=sleep:idle"]);
 }
