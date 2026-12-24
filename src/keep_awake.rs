@@ -197,14 +197,13 @@ mod os {
                 }
             };
             // Without an active seat session (SSH, a service) polkit refuses the `sleep` lock,
-            // and with it the pair, but allows `idle` alone. That one never needs a password,
-            // so it is all a tool that may prompt is asked for.
-            let locks: &[(&str, u32)] = match no_prompt {
-                Some(_) => &[("sleep:idle", 2), ("idle", 1)],
-                None => &[("idle", 1)],
-            };
-            for &(what, asks) in locks {
-                match hold(tool, what, no_prompt == Some(true), share(asks)) {
+            // and with it the pair, but allows `idle` alone, which never needs a password. A
+            // tool that did not answer in time is asked for the pair in the way that cannot
+            // prompt; one that does not know the option refuses at once.
+            let quiet_full = no_prompt != Some(false);
+            let quiet_idle = no_prompt == Some(true);
+            for (what, quiet, asks) in [("sleep:idle", quiet_full, 2), ("idle", quiet_idle, 1)] {
+                match hold(tool, what, quiet, share(asks)) {
                     Ok(inhibitor) => return Some(inhibitor),
                     Err(e) => {
                         tracing::debug!(target: "freemkv::power", "{tool} --what={what}: {e}");

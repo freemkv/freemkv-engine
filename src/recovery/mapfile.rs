@@ -664,10 +664,12 @@ impl Mapfile {
         }
     }
 
-    /// Whether the image holds raw sectors, as they are on the disc (`Some(true)`: still encrypted
-    /// if the disc is), or was written by a decrypting run (`Some(false)`). `None`: the mapfile
-    /// does not say, as older ones do not; take the image for neither. The mode is that of the
-    /// last sweep: one that resumed an image from before the stamp records its own.
+    /// The mode recorded for the image: `Some(true)` raw, as on the disc (encrypted only if the
+    /// disc is), `Some(false)` written by a decrypting run, `None` not recorded; take that for
+    /// neither. Not proof for every sector: a sweep that resumes an image with no recorded mode
+    /// records its own, whatever is already there, and [`crate::patch`] neither checks nor
+    /// changes it. Nor does it say which disc this is, or that the image exists or is complete:
+    /// see [`Self::disc_hash`], [`Self::stats`] and [`Self::scope`].
     pub fn is_raw(&self) -> Option<bool> {
         self.raw
     }
