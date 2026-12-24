@@ -2298,10 +2298,10 @@ fn the_raw_mode_stamp_round_trips_and_a_bad_one_is_refused() {
     let (_dir, iso) = scratch_iso("raw-stamp");
     let path = crate::mapfile_path_for(&iso);
     let mut map = Mapfile::create(&path, 4096, "t").unwrap();
-    assert_eq!(map.raw(), None);
+    assert_eq!(map.is_raw(), None);
     map.set_raw(true);
     map.flush().unwrap();
-    assert_eq!(Mapfile::load(&path).unwrap().raw(), Some(true));
+    assert_eq!(Mapfile::load(&path).unwrap().is_raw(), Some(true));
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, text.replace("freemkv-raw: 1", "freemkv-raw: yes")).unwrap();
     assert!(Mapfile::load(&path).is_err());
@@ -2714,7 +2714,7 @@ fn a_decrypting_multipass_job_runs() {
     // The passes ran decrypting: the map says so (an AACS image's plaintext is pinned by
     // the KU gate tests).
     let map = Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
-    assert_eq!(map.raw(), Some(false), "a decrypting run's image");
+    assert_eq!(map.is_raw(), Some(false), "a decrypting run's image");
 }
 
 // engine_halt.rs: every production cancellation read goes through `EngineHalt::is_cancelled`.

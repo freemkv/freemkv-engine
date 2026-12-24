@@ -9,6 +9,7 @@ project follows semantic versioning.
 ### Added
 
 - TMDB: `Client::problem` says why TMDB did not answer (key rejected, too many requests, another HTTP status, offline, unreadable), `Client::check_key` tests an API key, and `tmdb::poster` fetches a result's poster at thumbnail size, from TMDB's image host only.
+- `Mapfile::is_raw`: whether the image a mapfile describes holds raw (still encrypted) or decrypted sectors, or `None` where an older mapfile does not say.
 
 ### Fixed
 

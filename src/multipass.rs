@@ -923,7 +923,7 @@ pub(crate) fn recover(
         }
         Err(e) => return Err(libfreemkv::Error::from(e)),
     };
-    let map_mode = prior.as_ref().and_then(|m| m.raw());
+    let map_mode = prior.as_ref().and_then(|m| m.is_raw());
     if map_mode.is_some_and(|r| r != job.raw) {
         sink.log(
             Level::Warn,

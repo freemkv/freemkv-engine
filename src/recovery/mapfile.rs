@@ -664,8 +664,11 @@ impl Mapfile {
         }
     }
 
-    /// Raw (`true`) or decrypted (`false`) image; `None` if the mapfile does not say.
-    pub(crate) fn raw(&self) -> Option<bool> {
+    /// Whether the image holds raw sectors, as they are on the disc (`Some(true)`: still encrypted
+    /// if the disc is), or was written by a decrypting run (`Some(false)`). `None`: the mapfile
+    /// does not say, as older ones do not; take the image for neither. The mode is that of the
+    /// last sweep: one that resumed an image from before the stamp records its own.
+    pub fn is_raw(&self) -> Option<bool> {
         self.raw
     }
 

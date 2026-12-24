@@ -196,7 +196,7 @@ pub(crate) fn copy_titled(
         // disc whose predecessor finished would otherwise report the job done
         // having never touched the disc actually in the drive.
         mapfile::check_mapfile_identity(&map, disc, opts.keys.as_ref()).map_err(Error::from)?;
-        if map.raw().is_some_and(|raw| raw == opts.decrypt) {
+        if map.is_raw().is_some_and(|raw| raw == opts.decrypt) {
             // An image of the other raw/decrypt mode: resuming or patching it would mix the two.
             tracing::warn!("copy dispatch: image is in the other raw/decrypt mode; overwriting it");
             return sweep_internal(disc, reader, path, opts, false, halt, main_title);
@@ -1025,7 +1025,7 @@ fn sweep_linked(
                         "sweep: another disc's mapfile has no image; forcing fresh sweep"
                     );
                     resume = false;
-                } else if existing.raw().is_some_and(|raw| raw == opts.decrypt) {
+                } else if existing.is_raw().is_some_and(|raw| raw == opts.decrypt) {
                     // Raw and decrypted sectors must never share one image.
                     tracing::warn!("sweep: image is in the other raw/decrypt mode; overwriting it");
                     resume = false;

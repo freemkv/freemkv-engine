@@ -65,7 +65,7 @@ fn finish_with(path: &Path, aacs: bool, hook: Hook<'_>) -> Option<DecryptedNames
         return kept(NamesKept::Unexpected);
     }
     let map = Mapfile::load(&mapfile::mapfile_path_for(path)).ok()?;
-    match (map.raw(), map.scope()) {
+    match (map.is_raw(), map.scope()) {
         (Some(false), None) => {}
         // A map that does not say decrypted can't vouch for the image's sectors.
         (None, None) => {

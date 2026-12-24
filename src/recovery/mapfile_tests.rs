@@ -268,9 +268,28 @@ fn the_raw_stamp_survives_promote_and_a_strict_reload() {
         let back = Mapfile::load(&p).map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&p);
         let back = back.unwrap();
-        assert_eq!(back.raw(), Some(raw));
+        assert_eq!(back.is_raw(), Some(raw));
         assert_eq!(back.entries(), mf.entries());
     }
+}
+
+// Read from the file text, as another crate meets it: an old mapfile has no stamp.
+#[test]
+fn is_raw_says_what_the_image_holds_and_nothing_for_an_old_mapfile() {
+    let p = tmpfile("is_raw");
+    Mapfile::create(&p, 8 * 2048, "test").unwrap();
+    let old = std::fs::read_to_string(&p).unwrap();
+    assert!(!old.contains("freemkv-raw"), "{old}");
+    for (stamp, want) in [
+        ("# freemkv-raw: 1\n", Some(true)),
+        ("# freemkv-raw: 0\n", Some(false)),
+        ("", None),
+    ] {
+        std::fs::write(&p, format!("{stamp}{old}")).unwrap();
+        let map = Mapfile::load(&p).unwrap();
+        assert_eq!(map.is_raw(), want, "{stamp:?}");
+    }
+    let _ = std::fs::remove_file(&p);
 }
 
 // P6: `promote()` is the per-range `record()` loop in one pass: same entries, same stats.

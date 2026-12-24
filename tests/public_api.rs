@@ -54,6 +54,12 @@ fn documented_free_functions_are_callable() {
         freemkv_engine::resolve_stream_selection;
 }
 
+/// A front end asks a mapfile whether its image is raw before it reuses or replaces the image.
+#[test]
+fn a_mapfile_tells_a_front_end_whether_its_image_is_raw() {
+    let _: fn(&freemkv_engine::Mapfile) -> Option<bool> = freemkv_engine::Mapfile::is_raw;
+}
+
 // Forced subtitles are selectable independently of normal ones. `SubtitleFilter`
 // lives in a private module, so without its re-export it would be bindable by
 // inference but unwritable in a signature — the failure this file exists to catch.
