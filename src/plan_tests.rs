@@ -737,6 +737,101 @@ fn a_stop_around_the_image_scan_halts_the_title_run() {
     }
 }
 
+// Once a title's mux runs, only the run's own watcher asks the Sink for a Stop. It must reach
+// the token the mux reads under, whether the front end brought one or not.
+#[test]
+fn a_stop_from_the_sink_during_the_mux_halts_the_title_run() {
+    use libfreemkv::SectorSource;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    // Answers a Stop from the moment the mux starts, past every earlier check.
+    struct StopInMux(Arc<AtomicBool>);
+    impl crate::Sink for StopInMux {
+        fn log(&self, _: crate::Level, msg: &str) {
+            if msg.starts_with("mux: ") {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        fn should_cancel(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    // The title's reader, whose first read after the Stop lasts until the watcher has seen it:
+    // `halt` cancelled (5 s at most), or without one ten times the watcher's 100 ms poll.
+    struct Slow {
+        inner: libfreemkv::test_util::MemSource,
+        stop: Arc<AtomicBool>,
+        halt: Option<libfreemkv::Halt>,
+        waited: bool,
+    }
+    impl SectorSource for Slow {
+        fn capacity_sectors(&self) -> u32 {
+            self.inner.capacity_sectors()
+        }
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            recovery: bool,
+        ) -> Result<usize, libfreemkv::Error> {
+            if self.stop.load(Ordering::SeqCst) && !self.waited {
+                self.waited = true;
+                match &self.halt {
+                    Some(halt) => {
+                        let t0 = Instant::now();
+                        while !halt.is_cancelled() && t0.elapsed() < Duration::from_secs(5) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    None => std::thread::sleep(Duration::from_secs(1)),
+                }
+            }
+            self.inner.read_sectors(lba, count, buf, recovery)
+        }
+    }
+
+    let fx = bd_image(&[Some(K1)], 1);
+    let keydb = [(Answer::Keydb, &[K1][..])];
+    let scope = libfreemkv::keys::KeyScope::Titles(vec![0]);
+    let keys = crate::test_fixtures::resolve(&fx, scope, &keydb, &Calls::default()).unwrap();
+    let scanned = libfreemkv::ScannedTitle::of(&fx.disc, 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for halt in [Some(libfreemkv::Halt::new()), None] {
+        let own = halt.is_some();
+        let out = dir.path().join(format!("{own}.mkv"));
+        let p = plan("disc://", &format!("mkv://{}", out.display()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let with = RunWith {
+            keys: Some(keys.clone()),
+            held: Some(Held::Title {
+                reader: Box::new(Slow {
+                    inner: fx.source(),
+                    stop: stop.clone(),
+                    halt: halt.clone(),
+                    waited: false,
+                }),
+                title: Box::new(scanned.clone()),
+            }),
+            title: TitleOptions {
+                batch_sectors: 60,
+                ..TitleOptions::default()
+            },
+            halt,
+            ..RunWith::default()
+        };
+        let r = run_with(&p, with, &StopInMux(stop.clone()));
+        assert!(stop.load(Ordering::SeqCst), "own token {own}: no mux ran");
+        assert!(
+            matches!(&r, Ok(Report::Title { outcome }) if outcome.halted && !outcome.completed),
+            "own token {own}: the mux ran on: {r:?}"
+        );
+    }
+}
+
 // An HD DVD-shaped disc folder under `root`: `/HVDVD_TS/FEATURE.EVO` (a clear head pack
 // with H.264 video and DD+ audio, then scrambled packs) and an `/AACS` directory whose
 // only unit-key file is `VTKF000.AACS`, so the disc hash comes from it.

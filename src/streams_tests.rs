@@ -793,6 +793,25 @@ fn indices_refuse_partial_matches_and_empty_classes() {
     );
 }
 
+// A POSIX locale is `language[_territory][.codeset][@modifier]`: one without a territory is
+// still its language, and one without a known language is still refused.
+#[test]
+fn a_posix_locale_without_a_territory_is_its_language() {
+    for (tag, code) in [
+        ("eo.UTF-8", "epo"),
+        ("sr@latin", "srp"),
+        ("ca.UTF-8@valencia", "cat"),
+        ("ger.ISO-8859-1", "deu"),
+    ] {
+        assert!(is_language_tag(tag), "{tag}");
+        assert_eq!(canonical_language_code(tag).as_deref(), Some(code), "{tag}");
+        assert_eq!(canonical_or_raw(Some(tag)).as_deref(), Some(code), "{tag}");
+    }
+    for tag in ["C.UTF-8", "xx.UTF-8", "frnch@euro", ".UTF-8", "@latin"] {
+        assert!(!is_language_tag(tag), "{tag}");
+    }
+}
+
 // Well-formed locales keep the language 1.8.12 gave them, wherever a saved setting or a
 // command line flag brings them in; a mistyped tag is refused at each of those places.
 #[test]

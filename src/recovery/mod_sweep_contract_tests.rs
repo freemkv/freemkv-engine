@@ -239,6 +239,49 @@ fn a_sweep_reports_progress_at_a_tick_not_per_batch() {
     );
 }
 
+// The consumer sends the damage ranges only when they changed: a reply without them means
+// "as before", so the damage in the film stays on every tick to the end of the sweep. The
+// damage is an earlier run's, since a sweep that finds its own cools the drive down for 30 s.
+#[test]
+fn a_sweep_keeps_the_main_title_s_damage_while_it_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("damaged.iso");
+    let sectors = 32 * 600;
+    let total = sectors as u64 * 2048;
+    let bad = 32 * 2048u64;
+    let mut d = disc(sectors);
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.extents = vec![libfreemkv::disc::Extent {
+        start_lba: 0,
+        sector_count: sectors,
+    }];
+    d.titles = vec![title];
+    std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+    {
+        let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), total, "t").unwrap();
+        m.record(bad, bad, mapfile::SectorStatus::NonTrimmed)
+            .unwrap();
+        m.flush().unwrap();
+    }
+    let ticks = Ticks::default();
+    let mut o = opts(true, true);
+    o.progress = Some(&ticks);
+    o.batch_sectors = Some(32);
+    // Slow enough for the consumer to answer the request sent every 100 batches.
+    let mut r = reader(sectors, |_| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        None
+    });
+    sweep(&d, &mut r, &iso, &o).unwrap();
+    let t = ticks.0.lock().unwrap();
+    assert!(t.len() >= 2, "{} ticks", t.len());
+    assert_eq!(t.last().unwrap().work_done, total, "swept to the end");
+    for (i, p) in t.iter().enumerate() {
+        assert_eq!(p.bytes_bad_in_main_title, bad, "tick {i} of {}", t.len());
+        assert_eq!(p.located.num_ranges, 1, "tick {i} of {}", t.len());
+    }
+}
+
 // R5: a staged image passes only when its title sectors were read. A staging sweep
 // stopped part-way leaves them NonTried (zeros from `set_len`): refused like out-of-scope
 // ones. Damage (read and failed) still passes: blank + warn + count, never fatal.
