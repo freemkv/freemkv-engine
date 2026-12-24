@@ -477,15 +477,15 @@ thread_local! {
     pub(crate) static LANG_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether selection understands `tag` as a language: an ISO 639 code, a BCP-47 locale
-/// ("pt-BR"), a withdrawn DVD-era code ("iw") or an English name. Front ends check a
-/// presentation language with this before accepting it, since title selection never reports one
-/// it cannot match. The tag need not be a code: [`canonical_language_code`] gives that.
+/// Whether selection understands `tag` as a language: an ISO 639 code, a BCP-47 or POSIX
+/// locale ("pt-BR", "en_US.UTF-8"), a withdrawn DVD-era code ("iw") or an English name. Front
+/// ends check a presentation language with this before accepting it, since title selection never
+/// reports one it cannot match. [`canonical_language_code`] gives the code of an accepted tag.
 pub fn is_language_tag(tag: &str) -> bool {
     normalize_lang(tag).is_some()
 }
 
-/// Resolve `tag` (an ISO 639 code, BCP-47 locale, withdrawn DVD-era code, or English
+/// Resolve `tag` (an ISO 639 code, BCP-47 or POSIX locale, withdrawn DVD-era code, or English
 /// name) to its canonical 3-letter ISO 639-3 / 639-2/T code. Returns `None` for empty,
 /// unrecognized, or undetermined (`"und"`) tags.
 pub fn canonical_language_code(tag: &str) -> Option<String> {
@@ -508,8 +508,8 @@ pub(crate) fn canonical_or_raw(tag: Option<&str>) -> Option<String> {
 }
 
 /// Normalize a language tag to a language identity, case-insensitively: a 639-1, 639-2/T,
-/// 639-2/B, 639-3 or withdrawn DVD-era code, an English name, or a BCP-47 locale of such a
-/// code. `None` if unrecognized. The whole tag is looked up first: a name can start with
+/// 639-2/B, 639-3 or withdrawn DVD-era code, an English name, or a BCP-47 or POSIX locale of
+/// such a code. `None` if unrecognized. The whole tag is looked up first: a name can start with
 /// another language's code ("Aka-Bea" is not Akan).
 pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
     let lower = tag.trim().to_ascii_lowercase();
@@ -519,8 +519,11 @@ pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
     code_lang(&lower)
         .or_else(|| Language::from_name_lowercase(&lower))
         .or_else(|| {
-            let (base, rest) = lower.split_once(['-', '_'])?;
-            is_locale_suffix(rest).then(|| code_lang(base)).flatten()
+            // A POSIX locale's encoding and modifier ("en_US.UTF-8", "sr_RS@latin") say nothing
+            // about the language.
+            let locale = lower.split(['.', '@']).next()?;
+            let (base, rest) = locale.split_once(['-', '_'])?;
+            code_lang(base).filter(|&language| is_locale_suffix(language, rest))
         })
 }
 
@@ -540,22 +543,45 @@ fn code_lang(code: &str) -> Option<Language> {
         .or_else(|| bib_to_terminologic(code).and_then(Language::from_639_3))
 }
 
-// Whether `rest` is what RFC 5646 §2.1 lets follow a language: a script, a region, then
-// variants. Only variants with a digit ("1996") count: a word of 5 to 8 letters is as well
-// formed, but far more likely a mistyped language ("en-frnch") than a registered variant.
-fn is_locale_suffix(rest: &str) -> bool {
+// The registered variants accepted right after a language (IANA subtag registry; one with a
+// digit always is). Any other word there is more likely a mistyped language ("en-frnch").
+const LANGUAGE_VARIANTS: [&str; 13] = [
+    "arevela", "arevmda", "boont", "fonipa", "hognorsk", "monoton", "nedis", "oxendict", "polyton",
+    "rozaj", "scouse", "tarask", "valencia",
+];
+
+// The languages whose tag an extended language subtag may follow ("zh-yue"), as ISO 639-3.
+const EXTLANG_PREFIXES: [&str; 7] = ["ara", "kok", "lav", "msa", "swa", "uzb", "zho"];
+
+// Whether `rest` is what RFC 5646 §2.1 lets follow `language`: an extended language, a script,
+// a region, variants, then an extension or private use part after a one-character subtag.
+fn is_locale_suffix(language: Language, rest: &str) -> bool {
+    let subtags: Vec<&str> = rest.split(['-', '_']).collect();
+    let well_formed =
+        |s: &&str| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !subtags.iter().all(well_formed) {
+        return false;
+    }
+    let extension = subtags.iter().position(|s| s.len() == 1);
+    if extension == Some(subtags.len() - 1) {
+        return false;
+    }
     let letters = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_alphabetic());
-    let digit = |b: u8| b.is_ascii_digit();
-    let mut subtags = rest.split(['-', '_']).peekable();
-    subtags.next_if(|s| letters(s, 4));
-    subtags.next_if(|s| letters(s, 2) || (s.len() == 3 && s.bytes().all(digit)));
+    let has_digit = |s: &str| s.bytes().any(|b| b.is_ascii_digit());
+    let mut subtags = subtags[..extension.unwrap_or(subtags.len())]
+        .iter()
+        .copied()
+        .peekable();
+    if EXTLANG_PREFIXES.contains(&language.to_639_3()) {
+        subtags.next_if(|s| letters(s, 3));
+    }
+    let script = subtags.next_if(|s| letters(s, 4)).is_some();
+    let region = subtags
+        .next_if(|s| letters(s, 2) || (s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())));
+    let mut anchored = script || region.is_some();
     subtags.all(|s| {
-        s.bytes().all(|b| b.is_ascii_alphanumeric())
-            && match s.len() {
-                4 => s.starts_with(|c: char| c.is_ascii_digit()),
-                5..=8 => s.bytes().any(digit),
-                _ => false,
-            }
+        anchored |= has_digit(s) || LANGUAGE_VARIANTS.contains(&s);
+        anchored && (s.len() >= 5 || (s.len() == 4 && s.starts_with(|c: char| c.is_ascii_digit())))
     })
 }
 

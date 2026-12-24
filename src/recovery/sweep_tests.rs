@@ -795,10 +795,11 @@ fn a_drain_keeps_the_newest_ranges_it_saw() {
     assert!(try_recv_progress(&rx).is_none());
 }
 
-// An image on a slow output: every write takes `each`.
+// An image on a slow output: every write takes `each`, and a sync `sync`.
 struct SlowImage {
     img: MemImage,
     each: Duration,
+    sync: Duration,
 }
 
 impl std::io::Write for SlowImage {
@@ -819,50 +820,65 @@ impl std::io::Seek for SlowImage {
 
 impl ImageFile for SlowImage {
     fn sync_all(&mut self) -> std::io::Result<()> {
+        std::thread::sleep(self.sync);
         self.img.sync_all()
     }
 }
 
 // A Stop with a full queue on a slow output (6 s of writes here) ends the pass as a Stop, not
-// a failure: inside the 5 s teardown grace, with a closed map that calls good exactly the
-// batches that were written and leaves the rest unread.
+// a failure, and reports what the map on disk holds: exactly the batches written when the last
+// sync fits the teardown's grace, else the map as it was last saved.
 #[test]
-fn a_stop_on_a_slow_output_closes_the_map_without_draining_the_queue() {
-    let dir = scratch("slow-stop");
-    let n = 120u64;
-    let img = MemImage::filled((n * B) as usize, 0);
-    let map = Mapfile::create(&dir.join("out.map"), n * B, "test").unwrap();
-    let disown = map.disown_handle();
-    let slow = SlowImage {
-        img: img.clone(),
-        each: Duration::from_millis(50),
-    };
-    let (mut sink, _rx) = SweepSink::new(slow, map, true);
-    let halt = Halt::new();
-    sink.stop_on(halt.clone());
-    let pipe = libfreemkv::io::Pipeline::spawn_named("test-sweep", n as usize, sink).unwrap();
-    for i in 0..n {
-        let item = WorkItem::Good {
-            pos: i * B,
-            buf: batch(i),
+fn a_stop_on_a_slow_output_reports_what_the_saved_map_holds() {
+    for (sync_secs, closes) in [(1, true), (12, false)] {
+        let dir = scratch(&format!("slow-stop-{sync_secs}"));
+        let n = 120u64;
+        let img = MemImage::filled((n * B) as usize, 0);
+        let mut map = Mapfile::create(&dir.join("out.map"), n * B, "test").unwrap();
+        map.record(0, B, SectorStatus::Finished).unwrap();
+        map.flush().unwrap();
+        let disown = map.disown_handle();
+        let slow = SlowImage {
+            img: img.clone(),
+            each: Duration::from_millis(50),
+            sync: Duration::from_secs(sync_secs),
         };
-        crate::recovery::send_bounded(&pipe, item, &halt).unwrap();
+        let (mut sink, _rx) = SweepSink::new(slow, map, true);
+        let halt = Halt::new();
+        sink.stop_on(halt.clone());
+        let pipe = libfreemkv::io::Pipeline::spawn_named("test-sweep", n as usize, sink).unwrap();
+        for i in 1..n {
+            let item = WorkItem::Good {
+                pos: i * B,
+                buf: batch(i),
+            };
+            crate::recovery::send_bounded(&pipe, item, &halt).unwrap();
+        }
+        halt.cancel();
+        let finished = crate::recovery::finish_bounded_disowning(pipe, &halt, &disown);
+        let saved = crate::recovery::saved_at_stop(&finished, &halt, &disown);
+        assert_eq!(saved.is_none(), closes, "sync {sync_secs} s");
+        let stats = saved.unwrap_or_else(|| {
+            let summary = finished.expect("a Stop is not a failure");
+            assert!(summary.cut_short);
+            summary.stats
+        });
+        let on_disk = Mapfile::load(&dir.join("out.map")).unwrap();
+        assert_eq!(on_disk.stats(), stats);
+        let good = stats.bytes_good;
+        assert_eq!(
+            on_disk.ranges_with(&[SectorStatus::Finished]),
+            vec![(0, good)]
+        );
+        if closes {
+            assert!(good > B && good < n * B, "{good} bytes good");
+            let written: Vec<u8> = (1..good / B).flat_map(batch).collect();
+            assert!(img.state().durable[B as usize..good as usize] == written);
+        } else {
+            assert_eq!(good, B, "only what was saved before the pass");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    halt.cancel();
-    let summary = crate::recovery::finish_bounded_disowning(pipe, &halt, &disown)
-        .expect("a Stop is not a failure");
-    assert!(summary.cut_short);
-    let on_disk = Mapfile::load(&dir.join("out.map")).unwrap();
-    let good = summary.stats.bytes_good;
-    assert!(good > 0 && good < n * B, "{good} bytes good");
-    assert_eq!(
-        on_disk.ranges_with(&[SectorStatus::Finished]),
-        vec![(0, good)]
-    );
-    assert_eq!(on_disk.stats().bytes_nontried, n * B - good);
-    let written: Vec<u8> = (0..good / B).flat_map(batch).collect();
-    assert!(img.state().durable[..good as usize] == written);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // Past its drain time a stopped consumer drops batches and fills alike, unrecorded; a stats

@@ -541,7 +541,10 @@ pub(super) fn build_outcome(
 ) -> PatchOutcome {
     let stats = summary.stats;
 
-    if let Ok(metadata) = std::fs::metadata(path) {
+    // Not after a Stop: asking a hung output for its size would hold it up.
+    if !state.halted
+        && let Ok(metadata) = std::fs::metadata(path)
+    {
         tracing::info!(
             target: "freemkv::disc",
             phase = "patch.iso_size.end",
@@ -1490,13 +1493,17 @@ fn patch_linked(
     // skipped it, leaving the on-disk damage record unflushed on error paths.
     let run_result = ctx.run(&bad_ranges);
     ctx.scoreboard.log();
-    let PatchCtx { state, .. } = ctx;
+    let PatchCtx { mut state, .. } = ctx;
 
     // Drain the consumer unconditionally: drop tx, wait for `close`, take final
     // stats. Bounded by the SAME Stop bit `run`'s sends use — a plain
     // `Pipeline::finish` once hung joining a wedged consumer and swallowed a halt.
     let consumer_failed = pipe.consumer_failed();
-    let finish_result = super::finish_bounded_disowning(pipe, &finish_halt, &map_disown);
+    let mut finish_result = super::finish_bounded_disowning(pipe, &finish_halt, &map_disown);
+    if let Some(stats) = super::saved_at_stop(&finish_result, &finish_halt, &map_disown) {
+        finish_result = Ok(PatchSummary { stats });
+        state.halted = true;
+    }
     let summary = settle(run_result, finish_result, consumer_failed)?;
 
     let outcome = build_outcome(

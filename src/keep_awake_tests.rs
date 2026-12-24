@@ -23,14 +23,16 @@ fn the_first_guard_starts_the_lock_and_the_last_releases_it() {
     let live = Rc::new(Cell::new(0));
     let starts = Cell::new(0);
     let mut holds = Holds::new();
-    let start = || {
-        starts.set(starts.get() + 1);
-        Fake::new(&live)
+    let enter = |holds: &mut Holds<Fake>| {
+        if let Some(turn) = holds.enter() {
+            starts.set(starts.get() + 1);
+            assert!(holds.started(turn, Fake::new(&live)).is_none(), "kept");
+        }
     };
 
-    holds.enter(start);
-    holds.enter(start);
-    holds.enter(start);
+    enter(&mut holds);
+    enter(&mut holds);
+    enter(&mut holds);
     assert_eq!(starts.get(), 1, "nested guards share one OS lock");
     assert_eq!(live.get(), 1);
 
@@ -43,8 +45,30 @@ fn the_first_guard_starts_the_lock_and_the_last_releases_it() {
     assert_eq!(live.get(), 0, "the last guard releases it");
     assert!(!holds.holding());
 
-    holds.enter(start);
+    enter(&mut holds);
     assert_eq!(starts.get(), 2, "a later guard starts a fresh lock");
+    drop(holds.exit());
+    assert_eq!(live.get(), 0);
+}
+
+// The lock is started in the background: one that arrives after its guards left is handed back
+// to be released, also when a later guard is waiting for its own.
+#[test]
+fn a_lock_that_arrives_late_is_not_kept() {
+    let live = Rc::new(Cell::new(0));
+    let mut holds = Holds::new();
+    let first = holds.enter().unwrap();
+    assert!(holds.exit().is_none(), "nothing arrived yet");
+    drop(holds.started(first, Fake::new(&live)));
+    assert_eq!(live.get(), 0);
+
+    let gone = holds.enter().unwrap();
+    assert!(holds.exit().is_none());
+    let waiting = holds.enter().unwrap();
+    drop(holds.started(gone, Fake::new(&live)));
+    assert!(!holds.holding(), "the earlier guard's lock");
+    assert!(holds.started(waiting, Fake::new(&live)).is_none());
+    assert!(holds.holding());
     drop(holds.exit());
     assert_eq!(live.get(), 0);
 }
@@ -52,8 +76,9 @@ fn the_first_guard_starts_the_lock_and_the_last_releases_it() {
 #[test]
 fn a_refused_lock_still_counts_guards() {
     let mut holds: Holds<Fake> = Holds::new();
-    holds.enter(|| None);
-    holds.enter(|| unreachable!("only the first guard starts the lock"));
+    let turn = holds.enter().expect("the first guard starts the lock");
+    assert!(holds.started(turn, None).is_none());
+    assert_eq!(holds.enter(), None, "only the first guard starts the lock");
     assert_eq!(holds.holders(), 2);
     assert!(holds.exit().is_none());
     assert!(holds.exit().is_none());

@@ -12,12 +12,12 @@ project follows semantic versioning.
 
 ### Fixed
 
-- Stop on a sweep to a slow output ends as a Stop with its byte counts and a saved mapfile, instead of failing while about 8 MiB of queued data is still written. What was not written is read again on resume.
+- Stop during a sweep or patch pass to a slow output always ends as a Stop, instead of failing when the data still on its way cannot be saved in time. The byte counts are then those of the last saved mapfile, and what came after it is read again on resume.
 - A staged remux on Linux to a very slow destination (under about 280 KB/s) is no longer ended as stalled while it is still writing.
 - A fresh sweep over an image that an abandoned earlier run may still be writing writes its zeros again, so the old bytes cannot stay in a damaged area.
 - A Stop that a front end reports only once always reaches the drive reads in progress.
-- Linux: the sleep lock is checked. Where the full lock is refused (over SSH, in a service), the idle lock is taken instead, then the next tool is tried, and the log says when none is held. A suspend you ask for during a rip is also held off; the docs now say so.
-- Language tags: a name such as `Aka-Bea` or `War-Jaintia` is no longer taken for the language its first part is a code of, and a mistyped tag such as `en-frnch` is refused again.
+- Linux: the sleep lock is checked. Where the full lock is refused (over SSH, in a service), the idle lock is taken instead, then the next tool is tried, and the log says when none is held. The rip does not wait for the answer. A suspend you ask for during a rip is also held off; the docs now say so.
+- Language tags: a name such as `Aka-Bea` or `War-Jaintia` is no longer taken for the language its first part is a code of, and a mistyped tag such as `en-frnch` is refused again. Locales such as `pt-BR`, `zh-yue`, `ca-valencia` and `en_US.UTF-8` are still accepted.
 - A TMDB lookup whose reply stalls or is cut off stops there, instead of waiting again for every shorter form of the title.
 
 ## [1.8.12] — 2026-12-18

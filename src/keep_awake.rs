@@ -11,8 +11,8 @@
 //! - macOS: `caffeinate -i -w <pid>`. Windows: `SetThreadExecutionState(ES_CONTINUOUS |
 //!   ES_SYSTEM_REQUIRED)` on a thread kept for the guard's life. Both hold off idle sleep only.
 //!
-//! It is best effort: if the OS mechanism is missing, refuses or does not answer in time, the
-//! rip runs as before and a debug line is logged.
+//! It is best effort, and asked for in the background so the rip never waits: if the OS
+//! mechanism is missing, refuses or does not answer in time, a debug line is logged.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -23,7 +23,10 @@ pub struct KeepAwake(());
 impl KeepAwake {
     /// Hold off idle sleep until the returned guard (and every other live guard) drops.
     pub fn acquire() -> Self {
-        lock().enter(start);
+        let turn = lock().enter();
+        if let Some(turn) = turn {
+            start(turn);
+        }
         KeepAwake(())
     }
 }
@@ -50,23 +53,36 @@ fn lock() -> std::sync::MutexGuard<'static, Holds<os::Inhibitor>> {
     HOLDS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn start() -> Option<os::Inhibitor> {
+// Asks the OS for the lock of `turn` on a thread of its own: a helper can be slow to answer,
+// and neither the rip, a Stop nor another guard may wait for it.
+fn start(turn: u64) {
     // Tests stay hermetic: no child processes or OS power requests from the suite.
     if cfg!(test) {
-        return None;
+        return;
     }
-    let inhibitor = os::start();
-    if inhibitor.is_some() {
-        tracing::debug!(target: "freemkv::power", "holding off idle sleep");
-    } else {
-        tracing::debug!(target: "freemkv::power", "could not hold off idle sleep on this host");
+    let asked = std::thread::Builder::new()
+        .name("freemkv-keep-awake-start".into())
+        .spawn(move || {
+            let inhibitor = os::start();
+            let line = match inhibitor.is_some() {
+                true => "holding off idle sleep",
+                false => "could not hold off idle sleep on this host",
+            };
+            tracing::debug!(target: "freemkv::power", "{line}");
+            // Dropped here, outside the mutex, when its guards are already gone.
+            let late = lock().started(turn, inhibitor);
+            drop(late);
+        });
+    if let Err(e) = asked {
+        tracing::debug!(target: "freemkv::power", "keep-awake start: {e}");
     }
-    inhibitor
 }
 
 /// The guard count and the OS lock it owns while the count is above zero.
 pub(crate) struct Holds<I> {
     holders: usize,
+    // How often the count has left zero: which guards a started lock was asked for.
+    turn: u64,
     inhibitor: Option<I>,
 }
 
@@ -74,16 +90,29 @@ impl<I> Holds<I> {
     pub(crate) const fn new() -> Self {
         Holds {
             holders: 0,
+            turn: 0,
             inhibitor: None,
         }
     }
 
-    /// One more guard; the first starts the OS lock.
-    pub(crate) fn enter(&mut self, start: impl FnOnce() -> Option<I>) {
-        if self.holders == 0 {
-            self.inhibitor = start();
-        }
+    /// One more guard. The first gets a turn: the caller starts the OS lock and hands it to
+    /// [`Holds::started`].
+    pub(crate) fn enter(&mut self) -> Option<u64> {
         self.holders += 1;
+        (self.holders == 1).then(|| {
+            self.turn = self.turn.wrapping_add(1);
+            self.turn
+        })
+    }
+
+    /// The OS lock started for `turn`, kept while that turn's guards live; else handed back for
+    /// the caller to drop.
+    pub(crate) fn started(&mut self, turn: u64, inhibitor: Option<I>) -> Option<I> {
+        if self.holders == 0 || self.turn != turn {
+            return inhibitor;
+        }
+        self.inhibitor = inhibitor;
+        None
     }
 
     /// One guard fewer; the last hands back the OS lock for the caller to drop.
@@ -141,24 +170,28 @@ mod os {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     pub(super) use super::child::Inhibitor;
 
-    // How long a helper may take to get its lock: logind answers in milliseconds, and one that
-    // waits (for a password, say) must not hold up the rip.
+    // How long the helpers together may take: logind answers in milliseconds, and one that
+    // waits (for a password, say) is not left running.
     const ANSWER: Duration = Duration::from_secs(1);
 
     pub(super) fn start() -> Option<Inhibitor> {
+        let deadline = Instant::now() + ANSWER;
         for tool in ["systemd-inhibit", "elogind-inhibit"] {
             // Without an active seat session (SSH, a service) polkit refuses the `sleep` lock,
             // and with it the pair, but allows `idle` alone.
             for what in ["sleep:idle", "idle"] {
-                match hold(tool, what) {
+                match hold(tool, what, deadline) {
                     Ok(inhibitor) => return Some(inhibitor),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                     Err(e) => {
                         tracing::debug!(target: "freemkv::power", "{tool} --what={what}: {e}");
+                        if e.kind() == std::io::ErrorKind::TimedOut {
+                            return None;
+                        }
                     }
                 }
             }
@@ -168,7 +201,7 @@ mod os {
 
     // `tool` holding the `what` lock. It runs its command only once it has the lock, so the
     // command's first output proves it; a refusal ends the output with nothing said.
-    fn hold(tool: &str, what: &str) -> std::io::Result<Inhibitor> {
+    fn hold(tool: &str, what: &str, deadline: Instant) -> std::io::Result<Inhibitor> {
         let mut cmd = Command::new(tool);
         cmd.arg(format!("--what={what}")).args([
             "--who=freemkv",
@@ -193,7 +226,7 @@ mod os {
                     .is_some_and(|out| out.read_exact(&mut [0]).is_ok());
                 let _ = said.send(held);
             })?;
-        match answer.recv_timeout(ANSWER) {
+        match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(true) => Ok(inhibitor),
             Ok(false) => Err(std::io::Error::other("the lock was refused")),
             Err(_) => Err(std::io::ErrorKind::TimedOut.into()),

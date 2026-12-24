@@ -180,7 +180,7 @@ pub struct MapStats {
 // Revokes a `Mapfile`'s right to write its path, so an ABANDONED writer thread (see
 // `super::finish_bounded`) can't rewrite the file from a stale snapshot after a resume.
 #[derive(Clone)]
-pub(crate) struct MapfileDisown(Arc<AtomicBool>, PathBuf);
+pub(crate) struct MapfileDisown(Arc<AtomicBool>, PathBuf, Arc<Mutex<MapStats>>);
 
 impl MapfileDisown {
     /// Revoke the mapfile's right to write. Idempotent, and safe to call
@@ -191,6 +191,11 @@ impl MapfileDisown {
         let mut live = ABANDONED.lock().unwrap_or_else(PoisonError::into_inner);
         live.retain(|(_, w)| w.strong_count() > 0);
         live.push((canonical(&self.1), Arc::downgrade(&self.0)));
+    }
+
+    /// The counts of the map as its file last held them, never more than the file holds.
+    pub(crate) fn saved_stats(&self) -> MapStats {
+        *self.2.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -255,6 +260,8 @@ pub struct Mapfile {
     /// has been abandoned; once set, no further write reaches the path. See
     /// [`MapfileDisown`].
     disowned: Arc<AtomicBool>,
+    /// `stats()` as of the last save (or the load): what [`MapfileDisown::saved_stats`] gives.
+    saved: Arc<Mutex<MapStats>>,
     /// See [`Mapfile::damage_epoch`].
     damage_epoch: u64,
     /// How many times this mapfile reached disk (tests and benches count persists).
@@ -304,6 +311,7 @@ impl Mapfile {
             scope: None,
             raw: None,
             disowned: Arc::new(AtomicBool::new(false)),
+            saved: Arc::default(),
             damage_epoch: 0,
             #[cfg(test)]
             persists: 0,
@@ -443,7 +451,7 @@ impl Mapfile {
             .map(|e| e.pos.saturating_add(e.size))
             .unwrap_or(0);
         let stats = Self::compute_stats(&entries, total_size);
-        Ok(Self {
+        let map = Self {
             path: path.to_path_buf(),
             entries,
             total_size,
@@ -457,10 +465,13 @@ impl Mapfile {
             scope,
             raw,
             disowned: Arc::new(AtomicBool::new(false)),
+            saved: Arc::default(),
             damage_epoch: 0,
             #[cfg(test)]
             persists: 0,
-        })
+        };
+        map.note_saved();
+        Ok(map)
     }
 
     /// Load if the file exists, otherwise create a fresh mapfile.
@@ -578,7 +589,11 @@ impl Mapfile {
     /// one BEFORE the mapfile moves into a consumer thread; see
     /// [`MapfileDisown`] and [`super::finish_bounded_disowning`].
     pub(crate) fn disown_handle(&self) -> MapfileDisown {
-        MapfileDisown(Arc::clone(&self.disowned), self.path.clone())
+        MapfileDisown(
+            Arc::clone(&self.disowned),
+            self.path.clone(),
+            Arc::clone(&self.saved),
+        )
     }
 
     /// Whether a [`MapfileDisown`] handle has revoked this mapfile: its owner was
@@ -855,6 +870,11 @@ impl Mapfile {
         s
     }
 
+    // The file now holds exactly this map.
+    fn note_saved(&self) {
+        *self.saved.lock().unwrap_or_else(PoisonError::into_inner) = self.stats();
+    }
+
     fn write_to_disk(&self) -> io::Result<()> {
         with_commit_lock(&self.path, || self.write_locked())
     }
@@ -957,6 +977,7 @@ impl Mapfile {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
+        self.note_saved();
         // fsync the parent directory so the rename itself is durable — syncing the
         // tmp file's bytes alone isn't enough, since the new dirent lives only in the
         // page cache until synced. Best-effort: unsupported dirs aren't a failure.

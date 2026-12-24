@@ -678,6 +678,18 @@ pub(crate) fn finish_bounded_disowning<I: Send + 'static, R: Send + 'static>(
     result
 }
 
+// The counts of a pass whose consumer could not save within the grace of a Stop (a slow or hung
+// output), else `None`: those of the last map it did save, where a resume starts. They come
+// from memory, as reading the file back could hang on the same output.
+pub(crate) fn saved_at_stop<R>(
+    finished: &Result<R>,
+    halt: &libfreemkv::halt::Halt,
+    map: &mapfile::MapfileDisown,
+) -> Option<mapfile::MapStats> {
+    let abandoned = matches!(finished, Err(Error::Halted)) && halt.is_cancelled();
+    abandoned.then(|| map.saved_stats())
+}
+
 fn sweep_internal(
     disc: &libfreemkv::Disc,
     reader: &mut dyn SectorSource,
@@ -1087,6 +1099,10 @@ fn sweep_linked(
         IsoLen::Missing => None,
         IsoLen::Len(n) => Some(n),
     };
+    // Asked before the image is emptied: a writer an earlier run abandoned that is gone by now
+    // cannot write into it, while one still alive may at any moment, so the pass never trusts
+    // the image to read zero.
+    let late_writer = abandoned_writer_alive(&mapfile_path);
     // `fresh`: a regular image this pass truncated and sized, so it reads zero until written.
     let (file, is_regular, fresh) = if resume && existing_len.is_some_and(|len| len > 0) {
         let f = std::fs::OpenOptions::new()
@@ -1101,7 +1117,7 @@ fn sweep_linked(
         if reg {
             f.set_len(total_bytes).map_err(Error::from)?;
         }
-        (f, reg, reg)
+        (f, reg, reg && !late_writer)
     };
 
     // Wrap the raw `File` in our bounded-cache `WritebackFile` (drains dirty
@@ -1158,9 +1174,7 @@ fn sweep_linked(
     // to stop an abandoned consumer writing a stale mapfile over a resumed pass.
     let map_disown = map.disown_handle();
     let (mut sink, prog_rx) = SweepSink::new(file, map, is_regular);
-    // An abandoned consumer of an earlier run may still write into this image, so a fill may
-    // not trust it to read zero.
-    if fresh && !abandoned_writer_alive(&mapfile_path) {
+    if fresh {
         sink.image_is_fresh();
     }
     sink.stop_on(lib.clone());
@@ -1540,7 +1554,13 @@ fn sweep_linked(
         }
         return Err(pass_failure(e, summary, consumer_failed));
     }
-    let summary = summary?;
+    let summary = match saved_at_stop(&summary, &send_halt, &map_disown) {
+        Some(stats) => sweep::ConsumerSummary {
+            stats,
+            cut_short: true,
+        },
+        None => summary?,
+    };
     // A Stop after the last read can still have left queued batches unwritten.
     halt_requested |= summary.cut_short;
 
