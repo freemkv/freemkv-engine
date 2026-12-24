@@ -197,10 +197,9 @@ mod os {
                     None
                 }
             };
-            // Without an active seat session (SSH, a service) polkit refuses the `sleep` lock,
-            // and with it the pair, but allows `idle` alone, which never needs a password. A
-            // tool that did not answer in time is asked for the pair in the way that cannot
-            // prompt; one that does not know the option refuses at once.
+            // Without an active seat session (SSH, a service) polkit refuses `sleep`, and with it the
+            // pair, but allows `idle` alone, which never needs a password. A tool that did not answer
+            // in time is asked in the way that cannot prompt; one without the option just refuses.
             let quiet_full = no_prompt != Some(false);
             let quiet_idle = no_prompt == Some(true);
             for (what, quiet, asks) in [("sleep:idle", quiet_full, 2), ("idle", quiet_idle, 1)] {
