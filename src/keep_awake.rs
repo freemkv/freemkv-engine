@@ -7,7 +7,7 @@
 //! - Linux: a `systemd-inhibit` (or `elogind-inhibit`) `sleep:idle` block lock, held by a
 //!   child. Desktops suspend on idle by asking for a suspend, which an `idle` lock alone does
 //!   not hold off; so a suspend the user asks for is held off too. Where logind refuses the
-//!   pair (no active seat session, as over SSH), `idle` alone.
+//!   pair (no active seat session, as over SSH), `idle` alone, and never a password prompt.
 //! - macOS: `caffeinate -i -w <pid>`. Windows: `SetThreadExecutionState(ES_CONTINUOUS |
 //!   ES_SYSTEM_REQUIRED)` on a thread kept for the guard's life. Both hold off idle sleep only.
 //!
@@ -167,43 +167,77 @@ mod child {
 
 #[cfg(target_os = "linux")]
 mod os {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::io::{ErrorKind, Read};
+    use std::process::{ChildStdout, Command, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     pub(super) use super::child::Inhibitor;
 
     // How long the helpers together may take: logind answers in milliseconds, and one that
-    // waits (for a password, say) is not left running.
+    // waits is not left running.
     const ANSWER: Duration = Duration::from_secs(1);
+
+    // From systemd 257 on, polkit answers a `sleep` request over SSH with a password prompt, not
+    // a refusal, unless the tool gets this option. Older tools neither ask nor know it.
+    const NO_PROMPT: &str = "--no-ask-password";
 
     pub(super) fn start() -> Option<Inhibitor> {
         let deadline = Instant::now() + ANSWER;
+        // An even share of the time left for each of the `asks` requests to come, so one that
+        // is left waiting does not use up the time of the next.
+        let share = |asks: u32| deadline.saturating_duration_since(Instant::now()) / asks;
         for tool in ["systemd-inhibit", "elogind-inhibit"] {
+            let no_prompt = match knows_no_prompt(tool, share(3)) {
+                Ok(knows) => Some(knows),
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    tracing::debug!(target: "freemkv::power", "{tool} --help: {e}");
+                    None
+                }
+            };
             // Without an active seat session (SSH, a service) polkit refuses the `sleep` lock,
-            // and with it the pair, but allows `idle` alone.
-            for what in ["sleep:idle", "idle"] {
-                match hold(tool, what, deadline) {
+            // and with it the pair, but allows `idle` alone. That one never needs a password,
+            // so it is all a tool that may prompt is asked for.
+            let locks: &[(&str, u32)] = match no_prompt {
+                Some(_) => &[("sleep:idle", 2), ("idle", 1)],
+                None => &[("idle", 1)],
+            };
+            for &(what, asks) in locks {
+                match hold(tool, what, no_prompt == Some(true), share(asks)) {
                     Ok(inhibitor) => return Some(inhibitor),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                     Err(e) => {
                         tracing::debug!(target: "freemkv::power", "{tool} --what={what}: {e}");
-                        if e.kind() == std::io::ErrorKind::TimedOut {
-                            return None;
-                        }
                     }
+                }
+                if share(1).is_zero() {
+                    return None;
                 }
             }
         }
         None
     }
 
+    // Whether `tool` lists [`NO_PROMPT`] in its help.
+    fn knows_no_prompt(tool: &str, wait: Duration) -> std::io::Result<bool> {
+        let (_, knows) = ask(Command::new(tool).arg("--help"), wait, |out| {
+            let mut help = Vec::new();
+            // What could be read decides: a tool with no help is an old one.
+            let _ = out.take(64 << 10).read_to_end(&mut help);
+            String::from_utf8_lossy(&help).contains(NO_PROMPT)
+        })?;
+        Ok(knows)
+    }
+
     // `tool` holding the `what` lock. It runs its command only once it has the lock, so the
     // command's first output proves it; a refusal ends the output with nothing said.
-    fn hold(tool: &str, what: &str, deadline: Instant) -> std::io::Result<Inhibitor> {
+    fn hold(tool: &str, what: &str, no_prompt: bool, wait: Duration) -> std::io::Result<Inhibitor> {
         let mut cmd = Command::new(tool);
-        cmd.arg(format!("--what={what}")).args([
+        cmd.arg(format!("--what={what}"));
+        if no_prompt {
+            cmd.arg(NO_PROMPT);
+        }
+        cmd.args([
             "--who=freemkv",
             "--why=Ripping a disc",
             "--mode=block",
@@ -213,23 +247,31 @@ mod os {
             "-c",
             "echo held; exec cat",
         ]);
-        let mut inhibitor = Inhibitor::spawn(&mut cmd, Stdio::piped())?;
-        let mut out = inhibitor.0.stdout.take();
+        match ask(&mut cmd, wait, |mut out| out.read_exact(&mut [0]).is_ok())? {
+            (inhibitor, true) => Ok(inhibitor),
+            (_, false) => Err(std::io::Error::other("the lock was refused")),
+        }
+    }
+
+    // `cmd` started, and what `read` makes of its output, if that comes within `wait`.
+    fn ask<T: Send + 'static>(
+        cmd: &mut Command,
+        wait: Duration,
+        read: impl FnOnce(ChildStdout) -> T + Send + 'static,
+    ) -> std::io::Result<(Inhibitor, T)> {
+        let mut inhibitor = Inhibitor::spawn(cmd, Stdio::piped())?;
+        let out = inhibitor.0.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
         let (said, answer) = mpsc::channel();
         // Not joined: it ends with the helper's output, at the latest when the helper is stopped.
         std::thread::Builder::new()
             .name("freemkv-keep-awake".into())
             .stack_size(crate::run::SMALL_STACK)
             .spawn(move || {
-                let held = out
-                    .as_mut()
-                    .is_some_and(|out| out.read_exact(&mut [0]).is_ok());
-                let _ = said.send(held);
+                let _ = said.send(read(out));
             })?;
-        match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(true) => Ok(inhibitor),
-            Ok(false) => Err(std::io::Error::other("the lock was refused")),
-            Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+        match answer.recv_timeout(wait) {
+            Ok(answer) => Ok((inhibitor, answer)),
+            Err(_) => Err(ErrorKind::TimedOut.into()),
         }
     }
 }

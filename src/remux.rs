@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 /// Sectors per image mux read: 3 MiB, a whole number of 3-sector AACS units. libfreemkv keeps
 /// three batches in flight, so this sets the mux's read-buffer RAM (about 9 MiB; 16 MiB
 /// batches held 48 MiB). A sequential file read gets OS readahead, so larger gains nothing.
-pub const DEFAULT_MUX_BATCH_SECTORS: u16 = 1536;
+/// It is libfreemkv's own batch, which an `iso://` title run always reads with.
+pub const DEFAULT_MUX_BATCH_SECTORS: u16 = libfreemkv::mux::resolve::ISO_MUX_BATCH_SECTORS;
 
 /// The mux options every front-end rips with; `raw` passes ciphertext through.
 pub fn mux_options(raw: bool) -> libfreemkv::MuxOptions {

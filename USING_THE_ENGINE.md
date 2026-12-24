@@ -22,16 +22,18 @@ than pinning a hardcoded version, and lints on stable). It is
 [dependencies]
 freemkv-engine = "1.8"
 
-# REQUIRED. freemkv-engine, libfreemkv and freemkv-keysources are NOT published
-# on crates.io — they are consumed by git tag. This block must live in YOUR OWN
-# workspace-root manifest: Cargo only honours [patch] in the root of the crate
-# being built, so the engine's own patch table redirects nothing for you. Use
-# the tag of the engine version you pin (v1.8.4 here) for every entry; add
-# freemkv-i18n at the same tag if you depend on it.
+# REQUIRED. freemkv-engine, libfreemkv, freemkv-keysources and freemkv-unlock
+# (which libfreemkv depends on) are NOT published on crates.io — they are
+# consumed by git tag. This block must live in YOUR OWN workspace-root manifest:
+# Cargo only honours [patch] in the root of the crate being built, so the
+# engine's own patch table redirects nothing for you. Replace v1.8.X with the
+# tag of the engine version you pin, the same for every entry; add freemkv-i18n
+# at that tag if you depend on it.
 [patch.crates-io]
-libfreemkv         = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.8.4" }
-freemkv-engine     = { git = "https://github.com/freemkv/freemkv-engine",     tag = "v1.8.4" }
-freemkv-keysources = { git = "https://github.com/freemkv/freemkv-keysources", tag = "v1.8.4" }
+libfreemkv         = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.8.X" }
+freemkv-engine     = { git = "https://github.com/freemkv/freemkv-engine",     tag = "v1.8.X" }
+freemkv-keysources = { git = "https://github.com/freemkv/freemkv-keysources", tag = "v1.8.X" }
+freemkv-unlock     = { git = "https://github.com/freemkv/freemkv-unlock",     tag = "v1.8.X" }
 ```
 
 > **Heads-up on the `libfreemkv` name:** an old `libfreemkv` **1.1.0** still sits

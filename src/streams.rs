@@ -522,8 +522,13 @@ pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
             // A POSIX locale's encoding and modifier ("en_US.UTF-8", "sr_RS@latin") say nothing
             // about the language.
             let locale = lower.split(['.', '@']).next()?;
-            let (base, rest) = locale.split_once(['-', '_'])?;
-            code_lang(base).filter(|&language| is_locale_suffix(language, rest))
+            match locale.split_once(['-', '_']) {
+                Some((base, rest)) => {
+                    code_lang(base).filter(|&language| is_locale_suffix(language, rest))
+                }
+                // No territory: "eo.UTF-8", "sr@latin".
+                None => code_lang(locale),
+            }
         })
 }
 

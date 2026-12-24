@@ -215,9 +215,9 @@ pub(crate) fn abandoned_writer_alive(path: &Path) -> bool {
     live.iter().any(|(p, _)| *p == path)
 }
 
-// The key a mapfile is listed under, the same whenever it is asked for: the folder resolved,
-// plus the name as given, since the file may not exist and each save replaces it. Case is
-// folded: many volumes do, and a false match only makes a later run more careful.
+// A mapfile's key: its folder resolved, plus its name as given (each save replaces the file), case
+// folded: a false match only makes a later run more careful. Accepted gap: a name spelled another
+// way (composed or decomposed accents, an 8.3 name) is not seen as the same file.
 fn canonical(path: &Path) -> PathBuf {
     let folder = parent_dir(path).and_then(|dir| std::fs::canonicalize(dir).ok());
     let full = match (folder, path.file_name()) {
