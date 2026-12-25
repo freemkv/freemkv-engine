@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "freemkv-engine"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "anyhow",
  "freemkv-keysources",
@@ -319,8 +319,8 @@ dependencies = [
 
 [[package]]
 name = "freemkv-keysources"
-version = "1.8.12"
-source = "git+https://github.com/freemkv/freemkv-keysources?tag=v1.8.12#8a06302e9bf5a27f86f39b9c81fe43793e77babf"
+version = "1.8.13"
+source = "git+https://github.com/freemkv/freemkv-keysources?tag=v1.8.13#b4c821da74223d971f078bb39b890f81e865fcc3"
 dependencies = [
  "base64",
  "flate2",
@@ -333,8 +333,8 @@ dependencies = [
 
 [[package]]
 name = "freemkv-unlock"
-version = "1.8.12"
-source = "git+https://github.com/freemkv/freemkv-unlock?tag=v1.8.12#4ad0f41a2ef3823875609458ac8b8fb3340b42ba"
+version = "1.8.13"
+source = "git+https://github.com/freemkv/freemkv-unlock?tag=v1.8.13#96ef950efddd502ce576faf0fbe29f2233d584b3"
 dependencies = [
  "aes",
  "anyhow",
@@ -576,8 +576,8 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "libfreemkv"
-version = "1.8.12"
-source = "git+https://github.com/freemkv/libfreemkv?tag=v1.8.12#6ee5b5f08b1840db16027378fe93565fa55940ab"
+version = "1.8.13"
+source = "git+https://github.com/freemkv/libfreemkv?tag=v1.8.13#1eff9b45d1f0ad9a9c887d73a12859a9bc4eeed1"
 dependencies = [
  "aes",
  "base64",
