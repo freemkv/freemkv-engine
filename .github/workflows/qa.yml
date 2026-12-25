@@ -136,7 +136,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ['macos-latest', 'windows-latest']
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',cross-lint,') && matrix.os == 'macos-latest' && '["self-hosted","native","macOS","ARM64"]' || toJSON(matrix.os)) }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',cross-lint,') && matrix.os == 'macos-latest' && '["self-hosted","native","macOS","ARM64"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',cross-lint-windows,') && matrix.os == 'windows-latest' && '["self-hosted","native","macOS","ARM64"]' || toJSON(matrix.os)) }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -154,10 +154,16 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+      # Our Macs have cargo-xwin and Microsoft's SDK.
+      - if: runner.os == 'macOS' && matrix.os == 'windows-latest'
+        run: |
+          rustup target add x86_64-pc-windows-msvc --toolchain stable
+          { echo XWIN=xwin; echo "WIN_FLAGS=--target x86_64-pc-windows-msvc"; } >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: freemkv-engine
-      - run: cargo +stable clippy --all-targets -- -D warnings
+      - run: cargo +stable ${XWIN:-} clippy --all-targets ${WIN_FLAGS:-} -- -D warnings
+        shell: bash
         working-directory: freemkv-engine
 
   # Windows compiles the tests but does not run them, matching the policy
