@@ -422,10 +422,9 @@ fn cancel_is_honoured_during_a_damage_cooldown() {
         }
     }
 
-    // NOT always-cancelled (pre-start check halts before the first read,
-    // cooldown unreachable) nor flip-on-2nd-ask (watcher's first poll
-    // usually wins). Wall-clock gating gives a real window to the cooldown. The clock starts at
-    // the first read: getting there can take a busy machine longer than the delay.
+    // NOT always-cancelled (halts before the first read) nor flip-on-2nd-ask (watcher's first
+    // poll usually wins): 500 ms of wall clock, from the first read on, since getting there can
+    // take a busy machine longer than that.
     struct DelayedCancelSink {
         first_read: FirstRead,
     }
