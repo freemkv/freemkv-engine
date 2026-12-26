@@ -391,9 +391,11 @@ fn a_panic_inside_the_watched_call_propagates_instead_of_hanging() {
 // wall-clock.
 #[test]
 fn cancel_is_honoured_during_a_damage_cooldown() {
+    type FirstRead = std::sync::Arc<std::sync::OnceLock<std::time::Instant>>;
     struct NotReadyReader {
         capacity: u32,
         reads: usize,
+        first_read: FirstRead,
     }
     impl libfreemkv::SectorSource for NotReadyReader {
         fn read_sectors(
@@ -404,6 +406,7 @@ fn cancel_is_honoured_during_a_damage_cooldown() {
             _recovery: bool,
         ) -> libfreemkv::Result<usize> {
             self.reads += 1;
+            self.first_read.get_or_init(std::time::Instant::now);
             Err(libfreemkv::error::Error::ScsiError {
                 opcode: libfreemkv::scsi::SCSI_READ_10,
                 status: libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION,
@@ -421,22 +424,27 @@ fn cancel_is_honoured_during_a_damage_cooldown() {
 
     // NOT always-cancelled (pre-start check halts before the first read,
     // cooldown unreachable) nor flip-on-2nd-ask (watcher's first poll
-    // usually wins). Wall-clock gating gives a real window to the cooldown.
+    // usually wins). Wall-clock gating gives a real window to the cooldown. The clock starts at
+    // the first read: getting there can take a busy machine longer than the delay.
     struct DelayedCancelSink {
-        start: std::time::Instant,
+        first_read: FirstRead,
     }
     impl Sink for DelayedCancelSink {
         fn should_cancel(&self) -> bool {
-            self.start.elapsed() > std::time::Duration::from_millis(500)
+            self.first_read
+                .get()
+                .is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(500))
         }
     }
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("cd.iso");
     let sectors = 4096u32;
     let disc = clean_disc(sectors);
+    let first_read = FirstRead::default();
     let mut reader = NotReadyReader {
         capacity: sectors,
         reads: 0,
+        first_read: first_read.clone(),
     };
     let mut job = Job::new("disc:///dev/null", iso.to_string_lossy());
     // Multipass, so the sweep skips on error and reaches the cooldown
@@ -445,11 +453,15 @@ fn cancel_is_honoured_during_a_damage_cooldown() {
     job.raw = true;
 
     // ONE origin for the sink's cancel-delay and the measurement below.
-    let start = std::time::Instant::now();
-    let sink = DelayedCancelSink { start };
+    let sink = DelayedCancelSink {
+        first_read: first_read.clone(),
+    };
     let r = recover_to_iso(&disc, &mut reader, &iso, &job, &sink)
         .expect("a cancelled rip halts, it does not error");
-    let elapsed = start.elapsed();
+    let elapsed = first_read
+        .get()
+        .expect("the reader was never asked")
+        .elapsed();
 
     // The sink cancels only after 500 ms, far longer than this disc takes to sweep with no
     // pause and far shorter than the 3 s NOT_READY cooldown: being still alive to halt, after
