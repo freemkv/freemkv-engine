@@ -369,3 +369,21 @@ fn combined_preset_uses_authored_episodes_and_never_guesses_from_duration() {
         SelectionReviewReason::IncompleteEpisodeRoster
     );
 }
+
+/// freemkv#127: two versions of one episode list each other's tracks, so both hold German.
+/// A German request still takes the version made for German.
+#[test]
+fn a_version_is_judged_by_its_own_tracks_not_the_unlisted_ones() {
+    let mut titles = vec![title(0, "a", 2700.0, "eng"), title(1, "a", 2700.0, "deu")];
+    let first_audio = |t: &DiscTitle| t.streams[0].clone();
+    let others = [first_audio(&titles[1]), first_audio(&titles[0])];
+    for (title, mut other) in titles.iter_mut().zip(others) {
+        if let libfreemkv::Stream::Audio(audio) = &mut other {
+            audio.pid = 0x1101;
+        }
+        title.streams.push(other);
+        title.selection_evidence.unlisted = vec![0x1101];
+    }
+    roster(&mut titles, &[0, 1]);
+    assert_eq!(select(&titles), Ok(vec![1]));
+}
