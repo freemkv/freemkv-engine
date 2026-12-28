@@ -14,6 +14,7 @@ project follows semantic versioning.
 
 ### Fixed
 
+- A title is picked for a language by its own audio tracks, not by those another version of the same DVD episode lists (freemkv#127).
 - A Stop ends the wait for host certificates from a keydb on a pipe.
 
 ## [1.8.14] — 2026-12-28

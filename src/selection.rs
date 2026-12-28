@@ -142,6 +142,7 @@ impl<'a> SelectionModel<'a> {
                     presentation: crate::presentation::identity(title),
                     audio_tags: title
                         .audio_streams()
+                        .filter(|a| !title.selection_evidence.unlisted.contains(&a.pid))
                         .map(|audio| Cow::Borrowed(audio.language.as_str()))
                         .collect(),
                     evidence: Cow::Borrowed(&title.selection_evidence),
