@@ -241,7 +241,7 @@ let sources = key_source_factory(&KeyParams { keydb_path, key_url, ..Default::de
 let scope = rip_scope(&disc, &titles, RipOutput::Streams);  // or DecryptedImage / RawImage
 let set = resolve_for_rip(&disc, &mut *reader, scope, &sources, None, Some(&halt))?;
 // Err refuses the rip before any output: map its code (E7022/E7032 no key,
-// E7026 forensic keys pending, E7028–30 the key service, E7013, Halted).
+// E7026 forensic keys pending, E7028–30 and E7035–41 the key service, E7013, Halted).
 let status = key_status(&disc, &set);  // libfreemkv DecryptStatus: Ready | AacsKeysMissing | ForensicPending | …
 ```
 

@@ -541,3 +541,24 @@ fn a_disc_folder_missing_its_playlists_looks_up_nothing() {
     let (set, _) = resolve_loose_clip(&clip, &f, None);
     assert!(matches!(set, Ok(None)), "{set:?}");
 }
+
+/// A URL pasted with stray characters is still the fallback after the keydb: the static
+/// check reads it as the source does, without them.
+#[test]
+fn a_pasted_key_url_stays_the_fallback() {
+    for url in [
+        "https://keys.example.test/k\n",
+        " https://keys.example.test/k\r\n",
+        "\u{feff}https://keys.example.test/k\u{200b}",
+    ] {
+        let p = KeyParams {
+            keydb_path: Some("keydb.cfg".into()),
+            key_url: Some(url.into()),
+            key_auth: Some("tok\n".into()),
+            online_only: false,
+        };
+        assert!(key_url_rejection(&p).is_none(), "{url:?}");
+        let labels: Vec<&str> = key_source_factory(&p)().iter().map(|s| s.label()).collect();
+        assert_eq!(labels, ["keydb", "online"], "{url:?}");
+    }
+}
