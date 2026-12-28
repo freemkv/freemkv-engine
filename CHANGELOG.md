@@ -6,9 +6,12 @@ project follows semantic versioning.
 
 ## [1.8.14] — UNRELEASED
 
-### Changed
+### Fixed
 
-- Carry the 1.8.14 unified release version; no code changes.
+- A second rip from the same opened image reports the key service's own error (E7035 to E7041), not an I/O error.
+- A `.m2ts` opened through a symbolic link gets the key of the clip the link points to.
+- A disc folder that changes while a clip's key is looked up is reported, not treated as "no key".
+- `won_source` names the last source that gave keys, not the first, whose keys may not have opened the disc.
 
 ## [1.8.13] — 2026-12-25
 
