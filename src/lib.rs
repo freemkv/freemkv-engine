@@ -7,7 +7,7 @@
 
 // App-layer (unlike libfreemkv): may carry English diagnostic text; front-ends localize via the
 // message + code carried on events.
-// `deny`, not `forbid`: the one Windows power call in `keep_awake` is the only FFI.
+// `deny`, not `forbid`: the Windows calls in `keep_awake` and `image_scan` are the only FFI.
 #![deny(unsafe_code)]
 
 pub mod drive;

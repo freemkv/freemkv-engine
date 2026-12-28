@@ -18,3 +18,13 @@ pub fn open_session(
 ) -> crate::Result<libfreemkv::DiscSession> {
     libfreemkv::DiscSession::open(target, spec)
 }
+
+/// [`open_session`] under the caller's Stop token: a Stop ends the bring-up, and the drive
+/// checks `halt` on every command from then on.
+pub fn open_session_with(
+    target: libfreemkv::DeviceTarget,
+    spec: libfreemkv::KeySpec,
+    halt: &libfreemkv::Halt,
+) -> crate::Result<libfreemkv::DiscSession> {
+    libfreemkv::DiscSession::open_with(target, spec, halt)
+}

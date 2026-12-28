@@ -8,8 +8,9 @@ project follows semantic versioning.
 
 ### Added
 
-- `ImageScan`: an image's scan an app keeps from its open for the rip. The image is scanned again whenever the file may have changed, and always for a folder and on Windows.
+- `ImageScan`: an image's scan an app keeps from its open for the rip. The image is scanned again whenever the file may have changed, and always for a folder.
 - `keys::drive_credentials_with`: the drive's host certificates from the keydb, read under a Stop.
+- `drive::open_session_with`: a drive session under the caller's Stop.
 
 ### Fixed
 

@@ -8,8 +8,8 @@ use std::time::SystemTime;
 /// A scan of an image and the state of the file it was made from. Made only here, so it has the
 /// options every image open scans with.
 ///
-/// Kept scans are for `iso://` files on Unix, whose change time no program can set back. A
-/// `dir://` folder has no one file to check, and Windows gives no change time: both are always
+/// Kept scans are for `iso://` files on a file system that keeps a change time and a file ID
+/// (not FAT or exFAT on Windows). A `dir://` folder has no one file to check: it is always
 /// scanned again.
 pub struct ImageScan {
     source: ImageSource,
@@ -84,24 +84,21 @@ impl ImageScan {
 
 /// What tells one state of a file from another: any write, and any other file put in its place,
 /// changes it. Times are seconds and nanoseconds since the epoch.
-#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
     dev: u64,
-    ino: u64,
+    ino: u128,
     len: u64,
     modified: (i64, i64),
     changed: (i64, i64),
 }
 
-#[cfg(unix)]
 impl FileStamp {
     // A file this freshly written may be written again within one tick of its file system's
     // clock (2 s on FAT) and look the same.
     const SETTLE_SECS: i64 = 3;
 
     fn of(source: &ImageSource) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
         let ImageSource::Iso(path) = source else {
             return None;
         };
@@ -110,13 +107,72 @@ impl FileStamp {
             return None;
         }
         // Through a new handle: a network file system may answer for a path from its cache.
-        let m = std::fs::File::open(path).ok()?.metadata().ok()?;
-        m.is_file().then(|| FileStamp {
+        let file = std::fs::File::open(path).ok()?;
+        let m = file.metadata().ok()?;
+        if !m.is_file() {
+            return None;
+        }
+        Self::of_file(&file, &m)
+    }
+
+    #[cfg(unix)]
+    fn of_file(_file: &std::fs::File, m: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileStamp {
             dev: m.dev(),
-            ino: m.ino(),
+            ino: m.ino().into(),
             len: m.len(),
             modified: (m.mtime(), m.mtime_nsec()),
             changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+
+    // `None` where the file system keeps no change time (FAT, exFAT) or gives no file ID.
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn of_file(file: &std::fs::File, m: &std::fs::Metadata) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+
+        const FILE_BASIC_INFO: i32 = 0;
+        const FILE_ID_INFO: i32 = 18;
+        unsafe extern "system" {
+            fn GetFileInformationByHandleEx(
+                file: *mut std::ffi::c_void,
+                class: i32,
+                info: *mut std::ffi::c_void,
+                size: u32,
+            ) -> i32;
+        }
+        let read = |class: i32, info: &mut [u64]| {
+            // SAFETY: a valid handle, and a live, aligned buffer of the size passed.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle().cast(),
+                    class,
+                    info.as_mut_ptr().cast(),
+                    std::mem::size_of_val(info) as u32,
+                )
+            };
+            ok != 0
+        };
+        // Created, accessed, written, changed; then the attributes.
+        let mut basic = [0u64; 5];
+        // The volume's serial number, then the file's 128-bit ID.
+        let mut id = [0u64; 3];
+        if !read(FILE_BASIC_INFO, &mut basic) || !read(FILE_ID_INFO, &mut id) || basic[3] == 0 {
+            return None;
+        }
+        // 100 ns units since 1601.
+        let since_epoch = |t: u64| {
+            let t = t as i64 - 116_444_736_000_000_000;
+            (t.div_euclid(10_000_000), t.rem_euclid(10_000_000) * 100)
+        };
+        Some(FileStamp {
+            dev: id[0],
+            ino: u128::from(id[2]) << 64 | u128::from(id[1]),
+            len: m.len(),
+            modified: since_epoch(basic[2]),
+            changed: since_epoch(basic[3]),
         })
     }
 
@@ -128,22 +184,6 @@ impl FileStamp {
         [self.modified.0, self.changed.0]
             .iter()
             .all(|t| now.saturating_sub(*t) > Self::SETTLE_SECS)
-    }
-}
-
-/// No state of a file is known well enough here: every image is scanned again.
-#[cfg(not(unix))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileStamp {}
-
-#[cfg(not(unix))]
-impl FileStamp {
-    fn of(_source: &ImageSource) -> Option<Self> {
-        None
-    }
-
-    fn settled(&self, _now: SystemTime) -> bool {
-        match *self {}
     }
 }
 

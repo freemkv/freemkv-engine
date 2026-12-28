@@ -47,7 +47,7 @@ fn extents(disc: &libfreemkv::Disc) -> Vec<Vec<(u32, u32)>> {
 }
 
 // An unchanged file is not scanned again, and opens as a fresh scan of it does: the same titles
-// and keys. Windows gives no change time, so there it is scanned.
+// and keys.
 #[test]
 fn a_kept_scan_of_an_unchanged_image_opens_without_a_scan() {
     let fx = bd_image(&[Some(K1), Some(K1)], 1);
@@ -57,9 +57,8 @@ fn a_kept_scan_of_an_unchanged_image_opens_without_a_scan() {
     let scan = settled_scan(&src);
     let ((opened, _), scans) = counting(|| scan.refreshed(None).unwrap().open(options(&[K1])));
     let opened = opened.unwrap();
-    // Elsewhere: once refreshed, once opened.
-    assert_eq!(scans, if cfg!(unix) { 0 } else { 2 });
-    assert_eq!(opened.prescanned, scans == 0);
+    assert_eq!(scans, 0);
+    assert!(opened.prescanned);
     assert_eq!(extents(&opened.disc), extents(&fresh.disc));
     assert_eq!(opened.disc.media_id(), fresh.disc.media_id());
     assert!(opened.keys.covers(&KeyScope::Titles(vec![0])));
