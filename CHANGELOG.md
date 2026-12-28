@@ -4,6 +4,17 @@ All notable changes to `freemkv-engine` are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the
 project follows semantic versioning.
 
+## [1.8.15] — UNRELEASED
+
+### Added
+
+- `ImageScan`: an image's scan an app keeps from its open for the rip. The image is scanned again whenever the file may have changed, and always for a folder and on Windows.
+- `keys::drive_credentials_with`: the drive's host certificates from the keydb, read under a Stop.
+
+### Fixed
+
+- A Stop ends the wait for host certificates from a keydb on a pipe.
+
 ## [1.8.14] — 2026-12-28
 
 ### Fixed
