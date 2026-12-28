@@ -628,3 +628,19 @@ fn a_loose_clip_surfaces_a_read_error_from_its_disc_folder() {
         "{set:?}"
     );
 }
+
+#[test]
+fn a_file_changed_under_the_scan_is_not_a_clip_with_no_key() {
+    use libfreemkv::Error as E;
+    let changed = E::DirImageFileChanged {
+        path: "BDMV/index.bdmv".into(),
+    };
+    assert!(scan_error_surfaces(&changed));
+    assert!(scan_error_surfaces(&E::Halted));
+    let io = |kind| E::from(std::io::Error::from(kind));
+    assert!(scan_error_surfaces(&io(
+        std::io::ErrorKind::PermissionDenied
+    )));
+    assert!(!scan_error_surfaces(&io(std::io::ErrorKind::NotFound)));
+    assert!(!scan_error_surfaces(&E::DirImageUnsupportedTree));
+}

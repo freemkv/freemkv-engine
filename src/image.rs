@@ -491,6 +491,8 @@ impl TopUp {
 struct Remembered {
     code: u16,
     data: String,
+    // A key-service failure as itself (they carry no data).
+    service: Option<Error>,
     // An OS error's kind and errno: its `E5000: <errno|kind>` text alone rebuilds `Other`.
     io: Option<(std::io::ErrorKind, Option<i32>)>,
 }
@@ -512,6 +514,7 @@ impl Remembered {
             _ => None,
         };
         Some(Remembered {
+            service: e.key_service_failure(),
             code: e.code(),
             data,
             io,
@@ -529,11 +532,11 @@ impl Remembered {
             );
             return Error::from(os);
         }
+        if let Some(e) = self.service.as_ref().and_then(Error::key_service_failure) {
+            return e;
+        }
         let d = self.data.clone();
         match self.code {
-            c::E_KEY_SERVICE_UNAVAILABLE => Error::KeyServiceUnavailable,
-            c::E_KEY_SERVICE_UNAUTHORIZED => Error::KeyServiceUnauthorized,
-            c::E_KEY_SERVICE_RATE_LIMITED => Error::KeyServiceRateLimited,
             c::E_AACS_VID_NEEDS_DISC => Error::AacsVidNeedsDisc,
             c::E_FMTS_KEY_MISSING => Error::FmtsKeyMissing,
             c::E_DECRYPT_FAILED => Error::DecryptFailed,

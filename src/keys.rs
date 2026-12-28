@@ -2,7 +2,8 @@
 //!
 //! Both the CLI and the desktop UI build the SAME local-first ordered
 //! [`freemkv_keysources::KeySource`] list ([`key_source_factory`]) and resolve a rip's keys
-//! through ONE call, [`resolve_for_rip`], before any output (keys-upfront design, KU §2.1):
+//! through one acquisition ([`resolve_for_rip`] and its `_traced` and `_observed` forms, or
+//! `open_image` for an image) before any output (keys-upfront design, KU §2.1):
 //! the resulting [`KeyRing`] lives in memory only and is handed to every pass and
 //! mux of the rip, which never ask a source again.
 //!
@@ -37,9 +38,9 @@ pub struct KeyParams {
 /// tracing warning and [`key_url_rejection`]'s typed verdict.
 ///
 /// KU J10: no DNS lookup here (a factory build has no Stop). The host is looked up at the
-/// first query, which is not yet Stop-aware (ST-K1b wires `ctx.halt()` into it); `resolve`'s
-/// own retry waits are. A lookup with no answer is retried up front until 60 s pass with no
-/// answer (J13); one that finds a non-public address is refused.
+/// first query, on the source's own worker, where the run's Stop (`ctx.halt()`) ends the wait.
+/// A lookup with no answer is retried up front until 60 s pass with no answer (J13); one that
+/// finds a non-public address is refused.
 pub fn key_sources(p: &KeyParams) -> Vec<Box<dyn freemkv_keysources::KeySource>> {
     warn_dropped_url(p);
     sources_quiet(p)
@@ -126,9 +127,9 @@ pub(crate) fn main_scope(disc: &libfreemkv::Disc) -> Vec<usize> {
     (!disc.titles.is_empty()).then_some(0).into_iter().collect()
 }
 
-/// Resolve a rip's keys ONCE, before any output (KU §2.1, §2.3): the one engine call every
-/// front-end makes. `seed` is a set the rip already holds (its keys join the pool first);
-/// `halt` stops the resolve and its retry waits. The factory is dropped by the resolve, so
+/// Resolve a rip's keys ONCE, before any output (KU §2.1, §2.3). `seed` is a set the rip
+/// already holds (its keys join the pool first); [`resolve_for_rip_traced`] also returns the
+/// walk. `halt` stops the resolve and its retry waits. The factory is dropped by the resolve, so
 /// nothing can ask a source after this returns; the set is memory-only.
 ///
 /// `Err` refuses the rip before any output (E7022/E7032 Missing, E7013, E7026, E7028–30 or
@@ -173,6 +174,17 @@ pub fn resolve_for_rip_traced(
     resolve_traced(disc, reader, scope, sources, seed, halt, None)
 }
 
+// A disc-folder scan failure the caller must see (a Stop, a file changed under the read, an
+// OS read error), as opposed to a folder that is not a readable disc.
+fn scan_error_surfaces(e: &libfreemkv::Error) -> bool {
+    use libfreemkv::Error as E;
+    match e {
+        E::Halted | E::DirImageFileChanged { .. } => true,
+        E::IoError { .. } => !is_not_found(e),
+        _ => false,
+    }
+}
+
 // An OS "not found": a folder that is not a disc, never a read failure.
 fn is_not_found(e: &libfreemkv::Error) -> bool {
     matches!(*e, libfreemkv::Error::IoError { source: ref s } if s.kind() == std::io::ErrorKind::NotFound)
@@ -192,8 +204,8 @@ pub fn resolve_loose_clip(
         return (Ok(None), ResolutionTrace::new());
     };
     // A folder that is not a readable disc looks up nothing: a clear clip still opens, an
-    // encrypted one refuses E7022 in `input()`. An OS read error (EIO, EACCES) surfaces, as
-    // does a Stop: the scan runs under the run's halt.
+    // encrypted one refuses E7022 in `input()`. An OS read error (EIO, EACCES), a file changed
+    // under the scan and a Stop surface: the scan runs under the run's halt.
     let src = crate::ImageSource::Dir(root.clone());
     let scanned = match crate::image::scan_image_halted(&src, halt) {
         Ok((disc, _)) if !disc.needs_key_lookup() => return (Ok(None), ResolutionTrace::new()),
@@ -201,16 +213,15 @@ pub fn resolve_loose_clip(
     };
     let (disc, mut reader) = match scanned {
         Ok(d) => d,
-        Err(e @ libfreemkv::Error::Halted) => return (Err(e), ResolutionTrace::new()),
-        Err(e @ libfreemkv::Error::IoError { .. }) if !is_not_found(&e) => {
-            return (Err(e), ResolutionTrace::new());
-        }
+        Err(e) if scan_error_surfaces(&e) => return (Err(e), ResolutionTrace::new()),
         Err(e) => {
             tracing::warn!(target: "freemkv::keys", error = %e, "loose clip: disc folder unreadable");
             return (Ok(None), ResolutionTrace::new());
         }
     };
-    let stem = clip
+    // The file the path leads to, as `disc_root_of` reads it: a link names no clip.
+    let target = std::fs::canonicalize(clip).unwrap_or_else(|_| clip.to_path_buf());
+    let stem = target
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
@@ -337,14 +348,15 @@ pub fn drive_credentials(path: &std::path::Path) -> Option<libfreemkv::DriveCred
     (!host_certs.is_empty()).then_some(libfreemkv::DriveCredentials { host_certs })
 }
 
-/// Which key source won, from a resolution trace: the first
-/// [`libfreemkv::aacs::trace::KeyOutcome::Resolved`] step's source label, or
-/// `None` if nothing resolved.
+/// Which key source won, from a resolution trace: the source of the last
+/// [`libfreemkv::aacs::trace::KeyOutcome::Resolved`] step, or `None` if nothing resolved. A
+/// step resolves when a source returns keys, before they are proven, and a later source is
+/// asked only when the earlier keys did not open something.
 pub fn won_source(trace: &libfreemkv::aacs::trace::ResolutionTrace) -> Option<String> {
     trace
         .keys
         .iter()
-        .find(|step| step.outcome == libfreemkv::aacs::trace::KeyOutcome::Resolved)
+        .rfind(|step| step.outcome == libfreemkv::aacs::trace::KeyOutcome::Resolved)
         .map(|step| step.who.clone())
 }
 
