@@ -3,6 +3,7 @@
 //! front, into the rip's in-memory key set (keys-upfront design, KU §3.2, §4.2); no mux
 //! of it ever asks a key source.
 
+use crate::image_scan::ImageScan;
 use crate::keys::{KeyParams, covers_scope, key_source_factory, log_status, scope_keyed};
 use crate::recovery::mapfile::{DiscIdentity, Mapfile, check_identity, vid_fingerprint};
 use libfreemkv::keys::{KeyRing, KeyScope};
@@ -123,7 +124,7 @@ impl OpenImageOptions {
 /// An opened image with the rip's key set, ready to mux titles from.
 pub struct OpenedImage {
     pub source: ImageSource,
-    /// The disc: the image's scan, or the caller's pre-scanned disc (`prescanned`).
+    /// The disc: the image's scan, or the caller's scan (`prescanned`).
     pub disc: libfreemkv::Disc,
     /// A raw reader over the image (still open; e.g. for a whole-image copy).
     pub reader: Box<dyn libfreemkv::SectorSource>,
@@ -132,7 +133,8 @@ pub struct OpenedImage {
     /// The sources, kept only for [`crate::mux_image_titles`]' one scope top-up before its
     /// first output byte; `None` for [`KeyInput::Known`].
     pub sources: Option<KeySourceFactory>,
-    /// The disc came from the caller; the image was not scanned.
+    /// The disc came from the caller, given or in an unchanged image's [`crate::ImageScan`];
+    /// the image was not scanned.
     pub prescanned: bool,
     /// Per-source walk of the key resolution, for a front-end to render.
     pub trace: libfreemkv::aacs::trace::ResolutionTrace,
@@ -270,7 +272,19 @@ pub fn open_image_with_traced(
     crate::Result<OpenedImage>,
     libfreemkv::aacs::trace::ResolutionTrace,
 ) {
-    traced(|walk| key(probe(src, opts)?, walk))
+    open_scanned(src, opts, None)
+}
+
+// [`open_image_with_traced`], with a scan the caller kept of `src` ([`crate::ImageScan::open`]).
+pub(crate) fn open_scanned(
+    src: &ImageSource,
+    opts: OpenImageOptions,
+    scan: Option<ImageScan>,
+) -> (
+    crate::Result<OpenedImage>,
+    libfreemkv::aacs::trace::ResolutionTrace,
+) {
+    traced(|walk| key(probe(src, opts, scan)?, walk))
 }
 
 // Run an open with a fresh walk; a refusal is logged with the walk so far.
@@ -296,7 +310,7 @@ fn traced(
 /// the caller's checked, J14) and its identity checked, before any key is asked.
 /// [`Probed::key_traced`] finishes the same open; `opts.scope` is unused.
 pub(crate) fn probe_image(src: &ImageSource, opts: OpenImageOptions) -> crate::Result<Probed> {
-    let r = probe(src, opts);
+    let r = probe(src, opts, None);
     if let Err(e) = &r {
         tracing::info!(target: "freemkv::keys", error = %e, "image open refused");
     }
@@ -340,7 +354,11 @@ impl Probed {
     }
 }
 
-fn probe(src: &ImageSource, opts: OpenImageOptions) -> crate::Result<Probed> {
+fn probe(
+    src: &ImageSource,
+    opts: OpenImageOptions,
+    scan: Option<ImageScan>,
+) -> crate::Result<Probed> {
     let OpenImageOptions {
         keys,
         disc,
@@ -351,8 +369,7 @@ fn probe(src: &ImageSource, opts: OpenImageOptions) -> crate::Result<Probed> {
     // One rule whether the disc is scanned here or given: a raised halt does no open work.
     halt.as_ref().map_or(Ok(()), libfreemkv::Halt::check)?;
     let sidecar = load_sidecar(src)?;
-    let prescanned = disc.is_some();
-    let (disc, reader) = match disc {
+    let ((disc, reader), prescanned) = match disc {
         Some(_) if matches!(src, ImageSource::Dir(_)) => {
             // J14 holds for `iso://` only: a folder muxes through `input()`, which scans it.
             tracing::error!(
@@ -370,9 +387,12 @@ fn probe(src: &ImageSource, opts: OpenImageOptions) -> crate::Result<Probed> {
                 .unwrap_or_default();
             let map = sidecar.as_ref();
             check_prescanned(&disc, reader.as_mut(), map, in_hand, &proven)?;
-            (disc, reader)
+            ((disc, reader), true)
         }
-        None => scan_image_halted(src, halt.as_ref())?,
+        None => match scan.and_then(ImageScan::reopened) {
+            Some(unchanged) => (unchanged, true),
+            None => (scan_image_halted(src, halt.as_ref())?, false),
+        },
     };
     let vid_in_hand = in_hand_vid_fingerprint(&disc, vid, keys.held());
     if let Some(map) = &sidecar {
@@ -662,7 +682,7 @@ impl OpenedImage {
 }
 
 // A raw reader over the image, for a caller-scanned disc (no scan).
-fn raw_reader(src: &ImageSource) -> crate::Result<Box<dyn libfreemkv::SectorSource>> {
+pub(crate) fn raw_reader(src: &ImageSource) -> crate::Result<Box<dyn libfreemkv::SectorSource>> {
     Ok(match src {
         ImageSource::Iso(p) => Box::new(libfreemkv::FileSectorSource::open(p)?),
         ImageSource::Dir(p) => Box::new(libfreemkv::DirImage::open(p)?),

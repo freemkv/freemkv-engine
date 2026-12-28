@@ -167,6 +167,11 @@ fn image_front_door_is_nameable() {
     fn _fields(o: &OpenedImage) -> (&KeyRing, Option<&libfreemkv::KeySourceFactory>, bool) {
         (&o.keys, o.sources.as_ref(), o.prescanned)
     }
+    // A scan an app keeps from its open for the rip.
+    let _: fn(
+        &ImageSource,
+        Option<&libfreemkv::Halt>,
+    ) -> Result<freemkv_engine::ImageScan, libfreemkv::Error> = freemkv_engine::ImageScan::scan;
 }
 
 /// KU §4.1: a consumer computes and verifies a mapfile `vidfp` with the engine's one

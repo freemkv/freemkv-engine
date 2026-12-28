@@ -15,6 +15,7 @@ pub mod drive_info;
 mod engine_halt;
 mod extract;
 mod image;
+mod image_scan;
 mod job;
 mod keep_awake;
 pub use keep_awake::KeepAwake;
@@ -62,6 +63,7 @@ pub use image::{
     ImageSource, KeyInput, OpenImageOptions, OpenedImage, error_code, open_image, open_image_with,
     open_image_with_traced, parse_error_code, scan_image, stream_info,
 };
+pub use image_scan::ImageScan;
 pub use job::{Job, RipMode, Selection, StreamChoice, StreamFilter};
 pub use keys::{KeyParams, key_source_factory, key_sources, resolve_loose_clip, won_source};
 pub use multipass::{
