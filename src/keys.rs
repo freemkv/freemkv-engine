@@ -344,7 +344,19 @@ pub(crate) fn scope_keyed(set: &KeyRing, disc: &libfreemkv::Disc, scope: &KeySco
 /// The drive handshake's host certificates from the keydb at `path`; `None` when it
 /// yields none (missing, unreadable, or certificate-free).
 pub fn drive_credentials(path: &std::path::Path) -> Option<libfreemkv::DriveCredentials> {
-    let host_certs = freemkv_keysources::KeydbSource::shared(path).host_certs();
+    drive_credentials_with(path, &libfreemkv::Halt::new())
+}
+
+/// [`drive_credentials`] under a Stop, which ends the wait for a keydb on a pipe. A stopped
+/// read is `None`: the scan the caller starts next, under the same `halt`, ends `Halted`.
+pub fn drive_credentials_with(
+    path: &std::path::Path,
+    halt: &libfreemkv::Halt,
+) -> Option<libfreemkv::DriveCredentials> {
+    use freemkv_keysources::KeySource as _;
+    let keydb = freemkv_keysources::KeydbSource::shared(path);
+    // Only a Stop is an error here; an unusable keydb is an empty list.
+    let host_certs = keydb.host_certs_with_halt(None, Some(halt)).ok()?;
     (!host_certs.is_empty()).then_some(libfreemkv::DriveCredentials { host_certs })
 }
 

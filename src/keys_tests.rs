@@ -449,6 +449,27 @@ fn drive_credentials_reads_the_keydb_host_certificate() {
     assert_eq!(creds.host_certs.len(), 1);
 }
 
+// A Stop ends the read of a keydb pipe nothing writes to; the caller's scan then ends `Halted`.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_the_host_certificate_read_of_a_pipe_keydb() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keydb.cfg");
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.expect("mkfifo").success());
+    let halt = libfreemkv::Halt::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (read, under) = (path.clone(), halt.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(drive_credentials_with(&read, &under).is_none());
+    });
+    let waited = rx.recv_timeout(std::time::Duration::from_millis(100));
+    assert!(waited.is_err(), "the read waits for the pipe's writer");
+    halt.cancel();
+    let none = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(none, Ok(true), "the Stop ends the read");
+}
+
 // A loose clip's disc-folder scan runs under the run's Stop: a Stop raised before it scans
 // nothing and ends `Halted`, never "no keys" (which would read the clip keyless).
 #[test]

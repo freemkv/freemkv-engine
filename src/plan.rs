@@ -81,10 +81,10 @@ impl KeyParamsData {
     }
 
     // The drive handshake's host certificates, from `cert_keydb`.
-    fn credentials(&self) -> Option<libfreemkv::DriveCredentials> {
+    fn credentials(&self, halt: &libfreemkv::Halt) -> Option<libfreemkv::DriveCredentials> {
         let path = self.cert_keydb.as_ref()?;
-        let credentials = crate::keys::drive_credentials(std::path::Path::new(path));
-        if credentials.is_none() {
+        let credentials = crate::keys::drive_credentials_with(std::path::Path::new(path), halt);
+        if credentials.is_none() && !halt.is_cancelled() {
             tracing::warn!(target: "freemkv::engine", "cert keydb {path}: no host certificate read");
         }
         credentials
@@ -380,7 +380,13 @@ fn open_drive(
         libfreemkv::DeviceTarget::Path,
     );
     let progress = libfreemkv::halt::Liveness::new();
-    crate::mux::open_scan_with(target, plan.keys.credentials(), plan.raw, halt, &progress)
+    crate::mux::open_scan_with(
+        target,
+        plan.keys.credentials(halt),
+        plan.raw,
+        halt,
+        &progress,
+    )
 }
 
 // What the run reads for an image or tree: what the front end holds, or what `open` opened.

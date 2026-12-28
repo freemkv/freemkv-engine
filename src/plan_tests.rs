@@ -1133,7 +1133,10 @@ fn key_params_data_round_trips_its_fields_and_reads_cert_credentials() {
     assert_eq!(p.key_url.as_deref(), Some("https://keys.example.test/k"));
     assert_eq!(p.key_auth.as_deref(), Some("token"));
     assert!(p.online_only);
-    assert!(data.credentials().is_none(), "no cert keydb named");
+    assert!(
+        data.credentials(&libfreemkv::Halt::new()).is_none(),
+        "no cert keydb named"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keydb.cfg");
@@ -1141,14 +1144,23 @@ fn key_params_data_round_trips_its_fields_and_reads_cert_credentials() {
         cert_keydb: Some(p.display().to_string()),
         ..KeyParamsData::default()
     };
-    assert!(with_cert(&path).credentials().is_none(), "unreadable keydb");
+    assert!(
+        with_cert(&path)
+            .credentials(&libfreemkv::Halt::new())
+            .is_none(),
+        "unreadable keydb"
+    );
     let hc = format!(
         "| HC | HOST_PRIV_KEY 0x{} | HOST_CERT 0x{}\n",
         "00".repeat(20),
         "00".repeat(92)
     );
     std::fs::write(&path, hc).unwrap();
-    assert!(with_cert(&path).credentials().is_some());
+    assert!(
+        with_cert(&path)
+            .credentials(&libfreemkv::Halt::new())
+            .is_some()
+    );
 }
 
 #[test]
