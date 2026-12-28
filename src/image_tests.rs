@@ -293,3 +293,28 @@ fn an_unparseable_sidecar_is_a_mapfile_error_not_an_io_error() {
     std::fs::remove_file(crate::mapfile_path_for(&iso)).unwrap();
     assert!(load_sidecar(&ImageSource::Iso(iso)).unwrap().is_none());
 }
+
+// Every key-service failure a top-up keeps comes back as itself, never as an I/O error.
+#[test]
+fn every_kept_key_service_failure_rebuilds_as_itself() {
+    let all = [
+        Error::KeyServiceUnavailable,
+        Error::KeyServiceUnauthorized,
+        Error::KeyServiceRateLimited,
+        Error::KeyServiceUrlInvalid,
+        Error::KeyServiceTokenInvalid,
+        Error::KeyServiceHostNotFound,
+        Error::KeyServiceTls,
+        Error::KeyServiceTimeout,
+        Error::KeyServiceServerError,
+        Error::KeyServiceBadReply,
+    ];
+    assert_eq!(
+        all.each_ref().map(Error::code),
+        libfreemkv::error::KEY_SERVICE_FAILURES
+    );
+    for e in all {
+        let back = Remembered::of(&e).expect("kept").rebuild();
+        assert_eq!(back.key_service_failure().map(|k| k.code()), Some(e.code()));
+    }
+}

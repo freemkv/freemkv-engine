@@ -562,3 +562,69 @@ fn a_pasted_key_url_stays_the_fallback() {
         assert_eq!(labels, ["keydb", "online"], "{url:?}");
     }
 }
+
+// A source that answered with a wrong key is followed by the one whose key opened the disc.
+#[test]
+fn won_source_is_the_last_source_that_returned_keys() {
+    use libfreemkv::aacs::trace::{KeyNode, KeyOutcome, KeyStep, ResolutionTrace};
+
+    let step = |who: &str| KeyStep {
+        who: who.to_string(),
+        path: vec![KeyNode::FoundUnitKeys],
+        outcome: KeyOutcome::Resolved,
+        matched_entry: None,
+        store_entries: None,
+    };
+    let trace = ResolutionTrace {
+        unlock: Vec::new(),
+        keys: vec![step("keydb"), step("online")],
+    };
+    assert_eq!(won_source(&trace), Some("online".to_string()));
+}
+
+// Only the titles that play the clip are keyed: another title's missing key does not refuse
+// it, and a clip whose own title has no key is refused.
+#[test]
+fn a_loose_clip_is_keyed_by_the_titles_that_play_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = bd_image(&[Some(K1), Some(K2)], 2).write_folder(&dir.path().join("enc"));
+    let second = first.with_file_name("00001.m2ts");
+    let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+    let (set, _) = resolve_loose_clip(&first, &f, None);
+    assert!(set.as_ref().is_ok_and(Option::is_some), "{set:?}");
+    let (set, _) = resolve_loose_clip(&second, &f, None);
+    assert!(set.is_err(), "{set:?}");
+}
+
+// A symlinked clip is the clip it points to, not one named after the link.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_loose_clip_is_keyed_as_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = bd_image(&[Some(K1), Some(K2)], 2).write_folder(&dir.path().join("enc"));
+    let link = dir.path().join("movie.m2ts");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+    let (set, _) = resolve_loose_clip(&link, &f, None);
+    assert!(set.as_ref().is_ok_and(Option::is_some), "{set:?}");
+}
+
+// A disc folder the OS will not read is that error, not a clip with no key.
+#[cfg(unix)]
+#[test]
+fn a_loose_clip_surfaces_a_read_error_from_its_disc_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let clip = bd_image(&[Some(K1)], 1).write_folder(&dir.path().join("enc"));
+    let locked = dir.path().join("enc/BDMV/PLAYLIST");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it anyway: nothing to test then.
+    let readable = std::fs::read_dir(&locked).is_ok();
+    let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+    let (set, _) = resolve_loose_clip(&clip, &f, None);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        readable || matches!(set, Err(libfreemkv::Error::IoError { .. })),
+        "{set:?}"
+    );
+}
