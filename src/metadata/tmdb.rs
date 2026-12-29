@@ -79,7 +79,7 @@ impl<'a> Client<'a> {
     }
 }
 
-/// Where TMDB serves posters from: the only origin [`poster`] fetches.
+/// Where TMDB serves posters from: every `poster_url` starts so, and [`poster`] fetches no other.
 const POSTER_BASE: &str = "https://image.tmdb.org/t/p/";
 
 // Largest poster kept; a w154 JPEG is about 10 KB.
@@ -610,7 +610,7 @@ fn parse_result(v: &serde_json::Value) -> Option<(TmdbResult, f64)> {
     let poster = v["poster_path"]
         .as_str()
         .filter(|p| p.starts_with('/'))
-        .map(|p| format!("https://image.tmdb.org/t/p/w300{p}"))
+        .map(|p| format!("{POSTER_BASE}w300{p}"))
         .unwrap_or_default();
     let overview = v["overview"].as_str().unwrap_or("").to_string();
     let tmdb_id = v["id"].as_u64().unwrap_or(0);
