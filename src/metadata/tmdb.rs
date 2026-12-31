@@ -1071,8 +1071,8 @@ const ALIGN_MIN_GAIN_MIN: f64 = 1.0;
 /// Choose the starting episode number for a disc by aligning its title runtimes against the
 /// TMDB season's episode runtimes (instead of counting an offset), so a disc with any
 /// distinctively-timed episode is pinned to its true position regardless of how earlier discs
-/// split. Returns `fallback` on any absence of signal (no episodes/runtimes, a disc that can't
-/// fit, a tie, or no offset clearly better than the fallback).
+/// split. Returns `fallback` on any absence of signal (no episodes/runtimes, none known at the
+/// fallback, a disc that can't fit, a tie, or no offset clearly better than the fallback).
 pub fn align_disc_offset(title_secs: &[f64], episodes: &[Episode], fallback: u16) -> u16 {
     let count = title_secs.len();
     if count == 0 || episodes.is_empty() {
@@ -1104,12 +1104,8 @@ pub fn align_disc_offset(title_secs: &[f64], episodes: &[Episode], fallback: u16
         runtimes.get(&number).copied()
     };
 
-    // Require a unique minimum over comparable pairs; unknown runtimes add no signal.
-    let mut best_start = fallback;
-    let mut best_avg = f64::INFINITY;
-    let mut best_signal = 0u32;
-    let mut best_tied = false;
-    let mut fallback_avg: Option<f64> = None;
+    // Every offset with comparable pairs: start, average distance, number of pairs.
+    let mut fits: Vec<(u16, f64, u32)> = Vec::new();
     for start in min_ep..=last_start {
         let mut dist = 0.0f64;
         let mut signal = 0u32;
@@ -1125,29 +1121,38 @@ pub fn align_disc_offset(title_secs: &[f64], episodes: &[Episode], fallback: u16
                 signal += 1;
             }
         }
-        if signal == 0 {
-            continue;
-        }
-        let avg = dist / signal as f64;
-        if start == fallback {
-            fallback_avg = Some(avg);
-        }
-        if best_signal == 0 || avg < best_avg - 1e-9 {
-            best_start = start;
-            best_avg = avg;
-            best_signal = signal;
-            best_tied = false;
-        } else if (avg - best_avg).abs() <= 1e-9 {
-            best_tied = true;
+        if signal > 0 {
+            fits.push((start, dist / f64::from(signal), signal));
         }
     }
-    if best_signal == 0 || best_tied {
+    let fallback_avg = fits.iter().find(|fit| fit.0 == fallback).map(|fit| fit.1);
+    // The disc fits at the fallback but no runtime is known there: nothing speaks against it.
+    if fallback_avg.is_none() && (min_ep..=last_start).contains(&fallback) {
         return fallback;
     }
-    if fallback_avg.is_some_and(|fa| fa - best_avg < ALIGN_MIN_GAIN_MIN) {
-        return fallback;
+    // One lucky pair is no alignment: an offset needs more than half the pairs of the best
+    // covered one. Of those, require a unique minimum.
+    let most = fits.iter().map(|fit| fit.2).max().unwrap_or(0);
+    let mut best: Option<(u16, f64)> = None;
+    let mut tied = false;
+    for &(start, avg, _) in fits.iter().filter(|fit| fit.2 * 2 > most) {
+        match best {
+            Some((_, least)) if (avg - least).abs() <= 1e-9 => tied = true,
+            Some((_, least)) if avg > least => {}
+            _ => {
+                best = Some((start, avg));
+                tied = false;
+            }
+        }
     }
-    best_start
+    match best {
+        Some((start, avg))
+            if !tied && fallback_avg.is_none_or(|fa| fa - avg >= ALIGN_MIN_GAIN_MIN) =>
+        {
+            start
+        }
+        _ => fallback,
+    }
 }
 
 #[cfg(test)]
