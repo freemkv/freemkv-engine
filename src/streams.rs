@@ -352,11 +352,18 @@ pub(crate) struct AudioPreference(Vec<Language>);
 
 impl AudioPreference {
     pub(crate) fn new(audio: &StreamFilter) -> Self {
-        let Ok(Wanted::Langs(mut wanted)) = Wanted::compile(audio) else {
-            return Self(Vec::new());
-        };
-        let mut seen = std::collections::HashSet::new();
-        wanted.retain(|language| seen.insert(*language));
+        let mut wanted: Vec<Language> = Vec::new();
+        if let StreamFilter::Langs(tags) = audio {
+            for tag in tags {
+                match normalize_lang(tag) {
+                    Some(language) if wanted.contains(&language) => {}
+                    Some(language) => wanted.push(language),
+                    None => {
+                        tracing::warn!(tag = ?tag, "no such language; ignored when picking a title")
+                    }
+                }
+            }
+        }
         Self(wanted)
     }
 
