@@ -911,7 +911,8 @@ pub(crate) fn recover(
 
     // The recovery sweeps an image of the other raw/decrypt mode fresh; say so where users see it.
     // A missing or corrupt map starts fresh; an unreadable one (EIO, EACCES) fails the run.
-    let prior = match Mapfile::load(&disc.mapfile_for(iso_path)) {
+    let mapfile_path = disc.mapfile_for(iso_path);
+    let prior = match Mapfile::load(&mapfile_path) {
         Ok(m) => Some(m),
         Err(e)
             if matches!(
@@ -967,6 +968,13 @@ pub(crate) fn recover(
             },
         );
         let scope = scope.map(crate::recovery::sector_scope_to_bytes);
+        // A retry resumes what a failed attempt wrote, never a map the fresh sweep was still
+        // to replace: that one's file is unchanged.
+        let map_file = || {
+            let m = std::fs::metadata(&mapfile_path).ok()?;
+            Some((m.modified().ok()?, m.len()))
+        };
+        let before = map_file();
         let mut attempt = 0u32;
         let mut last_err = None;
         let sr = loop {
@@ -977,7 +985,7 @@ pub(crate) fn recover(
             let bridge = ProgressBridge::new(sink);
             let sweep_opts = SweepOptions {
                 decrypt: pass_should_decrypt(job.raw),
-                resume: resume || attempt > 1,
+                resume: resume || (attempt > 1 && map_file() != before),
                 batch_sectors: None,
                 skip_on_error: true,
                 progress: Some(&bridge),
@@ -1023,7 +1031,6 @@ pub(crate) fn recover(
     }
 
     // ── Pass 2..N: patch passes over the mapfile's bad ranges. ──
-    let mapfile_path = disc.mapfile_for(iso_path);
     milestone(
         sink,
         RecoveryEvent::PatchesStart {
