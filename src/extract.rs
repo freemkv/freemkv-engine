@@ -25,12 +25,10 @@ pub fn extract_tree(
 /// `keys` (the rip's up-front set, scope `WholeDisc`, KU §3.1): proven files by its map,
 /// the rest proven on arrival; a readable unit no held key opens stops the run (E7032).
 ///
-/// `reader` is consumed for content reads (see [`libfreemkv::Disc::extract_tree`]). `force`
-/// mirrors the CLI's `--force`: without it, a non-empty `dest` is refused. `sink` gets the
-/// whole tree's bytes as [`Sink::progress`] (pass `"extract"`), and its
-/// [`Sink::should_cancel`] is polled by a watcher thread that cancels a fresh
-/// [`libfreemkv::Halt`]. Cancel can stop mid-file: the interrupted file stays
-/// `<name>.partial` (never renamed to its final name) and the result reports `halted`.
+/// `force` mirrors the CLI's `--force`: without it, a non-empty `dest` is refused. `sink` gets
+/// the whole tree's bytes as [`Sink::progress`] (pass `"extract"`), and its
+/// [`Sink::should_cancel`] is polled by a watcher thread. Cancel can stop mid-file: the
+/// interrupted file stays `<name>.partial` and the result reports `halted`.
 pub fn extract_tree_with(
     disc: &libfreemkv::Disc,
     reader: &mut dyn libfreemkv::SectorSource,
