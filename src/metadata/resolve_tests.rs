@@ -152,16 +152,16 @@ fn episode_leaf_matches_the_delivered_name() {
     );
     assert_eq!(episode_leaf("Rogue/One", 1, 2, ""), "RogueOne S01E02");
     assert_eq!(episode_leaf("Show", 1, 123, ""), "Show S01E123");
+    for nameless in ["..", "   ", "日本語"] {
+        assert_eq!(episode_leaf("Show", 1, 2, nameless), "Show S01E02");
+    }
     for hostile in [
-        "..",
         "../../../etc/passwd",
         "..\\..\\Windows\\System32",
         "Part 1/2",
         "C:\\evil",
         "a\0b",
         "Who? *What* <Where> |When| \"Why\"",
-        "   ",
-        "日本語",
     ] {
         let leaf = format!("{}.mkv", episode_leaf("Show", 1, 2, hostile));
         assert!(leaf.starts_with("Show S01E02 - "), "{leaf:?}");

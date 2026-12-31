@@ -175,17 +175,21 @@ pub fn episode_numbers(
     Ok(start)
 }
 
-/// The delivered episode name without extension: `Show S01E01 - Name`, or `Show S01E01`
-/// when `name` is empty. Both parts are [`sanitize_display`]ed: TMDB names are untrusted.
+/// The delivered episode name without extension: `Show S01E01 - Name`, or `Show S01E01` when
+/// `name` has no ASCII letter or digit. Both parts are [`sanitize_display`]ed (TMDB names are
+/// untrusted) and cut so the whole is at most 200 bytes and always keeps `SxxEyy`.
 pub fn episode_leaf(show: &str, season: u16, episode: u16, name: &str) -> String {
+    let marker = format!(" S{season:02}E{episode:02}");
     let show = sanitize_display(show);
-    match name.is_empty() {
-        true => format!("{show} S{season:02}E{episode:02}"),
-        false => format!(
-            "{show} S{season:02}E{episode:02} - {}",
-            sanitize_display(name)
-        ),
+    let mut leaf = format!("{}{marker}", cut(&show, MAX_SEGMENT_LEN - marker.len()));
+    if let Some(name) = named_segment(name) {
+        let name = cut(&name, MAX_SEGMENT_LEN.saturating_sub(leaf.len() + 3));
+        if !name.is_empty() {
+            leaf.push_str(" - ");
+            leaf.push_str(name);
+        }
     }
+    leaf
 }
 
 // Fallback when sanitizing leaves nothing usable.
@@ -193,17 +197,42 @@ const SAFE_FALLBACK: &str = "untitled";
 // Filesystems cap a name at 255 bytes; callers append suffixes. Output is ASCII.
 const MAX_SEGMENT_LEN: usize = 200;
 
+// At most `max` bytes of a sanitized (ASCII) name, without a trailing space.
+fn cut(name: &str, max: usize) -> &str {
+    name[..name.len().min(max)].trim_end()
+}
+
+// `name` as a segment, or `None` when it has no ASCII letter or digit to tell it by.
+fn named_segment(name: &str) -> Option<String> {
+    name.chars()
+        .any(|c| c.is_ascii_alphanumeric())
+        .then(|| sanitize_display(name))
+}
+
+// A name Windows keeps for a device, whatever extension follows it.
+fn is_device_name(stem: &str) -> bool {
+    let low = stem.to_ascii_lowercase();
+    let port = low.strip_prefix("com").or_else(|| low.strip_prefix("lpt"));
+    matches!(low.as_str(), "con" | "prn" | "aux" | "nul")
+        || port.is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+}
+
 /// One visible path segment: keeps ASCII letters, digits, space and `-_.'`, trimmed, at most
 /// 200 bytes, without leading dots or spaces; never empty, `.` or `..` (those become `untitled`).
+/// A Windows device name (`con`, `nul.x`, `com1`) gets an underscore.
 pub fn sanitize_display(name: &str) -> String {
     let filtered: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '\''))
         .collect();
     let stripped = filtered.trim_start_matches(['.', ' ']);
-    let stripped = stripped[..stripped.len().min(MAX_SEGMENT_LEN)].trim_end();
+    let stripped = cut(stripped, MAX_SEGMENT_LEN);
     if stripped.is_empty() || stripped.chars().all(|c| c == '.') {
         return SAFE_FALLBACK.to_string();
+    }
+    let stem = stripped.split('.').next().unwrap_or(stripped);
+    if is_device_name(stem.trim_end()) {
+        return format!("{}_{}", stem.trim_end(), &stripped[stem.len()..]);
     }
     stripped.to_string()
 }
