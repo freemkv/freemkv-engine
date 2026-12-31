@@ -296,6 +296,9 @@ interchangeable:
   resume from the mapfile. Without this field a bridge crash is
   indistinguishable from an ordinary partial rip — `halted` and
   `aborted_for_loss` are both false and the byte counts look unremarkable.
+  Always false under `AfterWedge::Continue`: that run goes on and ends by its
+  other rules, and `RecoveryEvent::PassDone` with `wedged` set names the pass
+  the fault ended.
 
 **MKV through a staged image.** When the deliverable is MKV (a multipass MKV
 rip that stages an image first), stage only what the mux needs:
