@@ -310,3 +310,46 @@ fn equal_coverage_does_not_strictly_contain() {
     assert!(!c.strictly_contains(&a, &mut work));
     assert_eq!(work.shared_calls, 1, "only the heavier side is measured");
 }
+
+#[test]
+fn shared_spans_are_merged_in_one_pass() {
+    let title = |start: u64| {
+        let mut title = DiscTitle::empty();
+        title.duration_secs = 1_000.0;
+        title.selection_evidence.segments = (0..200)
+            .map(|unit| ContentSegment {
+                unit: format!("u{unit:03}").into(),
+                start,
+                end: start + 1,
+            })
+            .collect();
+        title
+    };
+    let titles = [title(0), title(2)];
+    let model = SelectionModel::from_titles(&titles);
+    let a = Coverage::of(&model.titles[0]).unwrap();
+    let b = Coverage::of(&model.titles[1]).unwrap();
+    let mut work = Work::default();
+    assert_eq!(a.shared(&b, &mut work), 0);
+    assert!(work.span_steps <= 400, "{} span steps", work.span_steps);
+}
+
+#[test]
+fn disjoint_titles_are_measured_once() {
+    let titles: Vec<_> = (0..8)
+        .map(|index| {
+            let mut title = DiscTitle::empty();
+            title.duration_secs = 1_000.0;
+            title.selection_evidence.segments = vec![ContentSegment {
+                unit: format!("u{index}").into(),
+                start: 0,
+                end: 100,
+            }];
+            title
+        })
+        .collect();
+    let model = SelectionModel::from_titles(&titles);
+    let mut work = Work::default();
+    model.suggest_episodes_with_work(&StreamFilter::All, None, 600.0, &mut work);
+    assert_eq!(work.shared_calls, 28);
+}

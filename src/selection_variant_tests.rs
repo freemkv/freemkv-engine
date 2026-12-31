@@ -374,3 +374,13 @@ fn resolve_explicit_drops_the_index_one_past_the_end() {
         );
     }
 }
+
+#[test]
+fn a_mistyped_language_does_not_hide_the_requested_cut() {
+    for shape in [Shape::Dvd, Shape::Bd] {
+        assert_eq!(
+            picks(shape, BRANCH, None, &langs(&["deu", "frnch"])),
+            vec![1]
+        );
+    }
+}

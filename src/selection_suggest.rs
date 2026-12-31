@@ -36,6 +36,8 @@ struct Work {
     shared_calls: usize,
     #[cfg(test)]
     bitmap_words: usize,
+    #[cfg(test)]
+    span_steps: usize,
 }
 
 // A title's content as merged `[start, end)` spans per unit; never empty.
@@ -79,6 +81,10 @@ impl<'a> Coverage<'a> {
         let mut sum = 0;
         for &(unit, start, end) in &self.spans {
             for &(theirs, other_start, other_end) in &other.spans {
+                #[cfg(test)]
+                {
+                    _work.span_steps += 1;
+                }
                 if unit == theirs {
                     sum += end.min(other_end).saturating_sub(start.max(other_start));
                 }

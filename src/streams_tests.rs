@@ -886,3 +886,92 @@ fn well_formed_locales_work_from_settings_and_the_command_line() {
         );
     }
 }
+
+#[test]
+fn a_mistyped_language_keeps_the_others_in_the_title_preference() {
+    let filter = StreamFilter::Langs(vec!["fr".into(), "frnch".into()]);
+    let preference = AudioPreference::new(&filter);
+    assert!(!preference.is_empty());
+    assert!(preference.score_languages(&[normalize_lang("fra")]) > 0);
+}
+
+#[test]
+fn a_general_language_and_its_specific_code_match_when_nothing_closer_does() {
+    let only = |tags: &[&str]| StreamFilter::Langs(tags.iter().map(|t| t.to_string()).collect());
+    let title_of = |streams: Vec<Stream>| {
+        let mut t = libfreemkv::DiscTitle::empty();
+        t.streams = streams;
+        t
+    };
+    let picked = |t: &libfreemkv::DiscTitle, audio: &StreamFilter, subs: &StreamFilter| {
+        resolve_stream_selection(t, audio, subs).unwrap()
+    };
+    let none = StreamFilter::None;
+
+    let t = title_of(vec![sub(1, "nob"), sub(2, "eng")]);
+    assert_eq!(
+        picked(&t, &none, &only(&["no"])).subtitle,
+        PidFilter::Only(vec![1])
+    );
+    assert!(choice(none.clone(), only(&["no"])).unmatched(&t).is_empty());
+
+    let t = title_of(vec![sub(1, "nor")]);
+    assert_eq!(
+        picked(&t, &none, &only(&["nob"])).subtitle,
+        PidFilter::Only(vec![1])
+    );
+
+    let t = title_of(vec![audio(1, "yue")]);
+    assert_eq!(
+        picked(&t, &only(&["zh"]), &none).audio,
+        PidFilter::Only(vec![1])
+    );
+    // Two specific languages never match each other.
+    assert_eq!(
+        picked(&t, &only(&["cmn"]), &none).audio,
+        PidFilter::Only(vec![])
+    );
+
+    let preference = AudioPreference::new(&only(&["nob"]));
+    let general = preference.score_languages(&[normalize_lang("nor")]);
+    assert!(general > 0);
+    assert!(general < preference.score_languages(&[normalize_lang("nob")]));
+
+    // An exact tag wins over the general or specific one.
+    let t = title_of(vec![audio(1, "zho"), audio(2, "yue")]);
+    assert_eq!(
+        picked(&t, &only(&["yue"]), &none).audio,
+        PidFilter::Only(vec![2])
+    );
+    assert_eq!(
+        picked(&t, &only(&["zh"]), &none).audio,
+        PidFilter::Only(vec![1])
+    );
+    let t = title_of(vec![sub(1, "nob"), forced_sub(2, "nor")]);
+    assert_eq!(
+        picked(&t, &none, &only(&["nob"])).subtitle,
+        PidFilter::Only(vec![1])
+    );
+}
+
+#[test]
+fn withdrawn_three_letter_codes_are_their_current_language() {
+    for (code, term) in [("scr", "hrv"), ("scc", "srp"), ("mol", "ron")] {
+        assert_eq!(
+            canonical_language_code(code).as_deref(),
+            Some(term),
+            "{code}"
+        );
+        let mut t = libfreemkv::DiscTitle::empty();
+        t.streams = vec![sub(0x1200, code)];
+        for requested in [term, code] {
+            let filter = StreamFilter::Langs(vec![requested.to_string()]);
+            let picked = resolve_stream_selection(&t, &StreamFilter::None, &filter);
+            assert_eq!(
+                picked.map(|s| s.subtitle),
+                Ok(PidFilter::Only(vec![0x1200])),
+                "{code} asked as {requested}"
+            );
+        }
+    }
+}

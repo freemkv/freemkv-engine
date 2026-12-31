@@ -397,3 +397,64 @@ fn transport_error_kind_labels_every_variant_without_the_url() {
         "transport error"
     );
 }
+
+#[test]
+fn a_film_title_with_a_season_marker_stays_a_film() {
+    let film = meta("Open Season 2", 2008, Some(MediaKind::Movie));
+    let got = MediaMetadata::resolve(&MediaMetadata::default(), Some(&film), &["OPEN_SEASON_2"]);
+    assert_eq!((got.kind, got.season), (Some(MediaKind::Movie), None));
+}
+
+#[test]
+fn a_long_episode_name_keeps_its_extension_and_number() {
+    let show = meta("Show", 2001, Some(MediaKind::Tv));
+    let long = episode_leaf(&"s".repeat(95), 1, 1, &"n".repeat(100));
+    let got = rel(&show, &format!("{long}.mkv"));
+    assert!(got.ends_with(".mkv"), "{got}");
+
+    let name = "s".repeat(198);
+    let first = rel(&show, &format!("{}.mkv", episode_leaf(&name, 1, 1, "")));
+    let second = rel(&show, &format!("{}.mkv", episode_leaf(&name, 1, 2, "")));
+    assert_ne!(first, second);
+    assert!(first.contains("S01E01"), "{first}");
+    assert!(second.contains("S01E02"), "{second}");
+
+    let untitled = meta("", 0, None);
+    let got = rel(&untitled, &format!("{}.mkv", "x".repeat(300)));
+    assert!(got.ends_with(".mkv"), "{got}");
+}
+
+#[test]
+fn titles_without_latin_letters_do_not_share_a_path() {
+    let film = |title: &str, tmdb_id| MediaMetadata {
+        tmdb_id,
+        ..meta(title, 2001, Some(MediaKind::Movie))
+    };
+    assert_ne!(
+        rel(&film("千と千尋の神隠し", 129), "x.mkv"),
+        rel(&film("ハウルの動く城", 4935), "x.mkv")
+    );
+    assert_eq!(
+        rel(&film("千と千尋の神隠し", 0), "SPIRITED_AWAY.mkv"),
+        "SPIRITED_AWAY (2001)/SPIRITED_AWAY (2001).mkv"
+    );
+    assert_eq!(episode_leaf("Show", 1, 2, "日本語"), "Show S01E02");
+}
+
+#[test]
+fn windows_device_names_get_an_underscore() {
+    for (name, want) in [
+        ("Nul", "Nul_"),
+        ("con", "con_"),
+        ("COM1", "COM1_"),
+        ("aux.tar", "aux_.tar"),
+        ("Con Air", "Con Air"),
+        ("COM10", "COM10"),
+        ("Console", "Console"),
+        ("Null", "Null"),
+    ] {
+        assert_eq!(sanitize_display(name), want, "{name}");
+    }
+    let film = meta("Nul", 0, Some(MediaKind::Movie));
+    assert_eq!(rel(&film, "x.mkv"), "Nul_/Nul_.mkv");
+}

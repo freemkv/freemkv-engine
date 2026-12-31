@@ -1284,3 +1284,65 @@ fn align_ties_at_a_nonzero_distance_resolve_to_the_fallback() {
     let disc = [44.0 * 60.0, 59.0 * 60.0];
     assert_eq!(align_disc_offset(&disc, &eps, 2), 2);
 }
+
+#[test]
+fn a_compound_season_word_is_no_season_marker() {
+    for label in ["OFFSEASON_3", "POSTSEASON_2", "The Preseason 1"] {
+        assert_eq!(season_from_label(label), None, "{label}");
+    }
+    assert_eq!(season_from_label("OFF_SEASON_3"), Some(3));
+    assert_eq!(season_from_label("SIMPSONSSEASON12DISC1"), Some(12));
+    assert_eq!(disc_from_label("SIMPSONSSEASON12DISC1"), Some(1));
+}
+
+#[test]
+fn a_film_named_like_a_season_is_found_under_its_whole_title() {
+    let found = lookup_using("OPEN_SEASON_2", |q| match q {
+        "Open Season 2" => Ok(results_for("Open Season 2", "2008-01-01", "movie")),
+        "Open" => Ok(results_for("Open", "2011-01-01", "movie")),
+        _ => Err(Failure::Stop),
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(found.title, "Open Season 2");
+    assert!(is_confident_match("OPEN_SEASON_2", "Open Season 2", 2008));
+    assert_eq!(
+        query_variants("LONGACRE_SEASON_5_DISC_2"),
+        ["Longacre Season 5", "Longacre"]
+    );
+    assert!(query_variants("SEASON_2").is_empty());
+}
+
+#[test]
+fn an_all_caps_label_is_not_confidently_shortened() {
+    for (label, title, year) in [
+        ("STAR_TREK_TMP", "Star Trek", 2009),
+        ("X_MEN_DOFP", "X-Men", 2000),
+        ("SPIDERMAN_FAR_FROM_HOME", "Spiderman", 2002),
+    ] {
+        assert!(!is_confident_match(label, title, year), "{label}");
+    }
+    // The shortened title is still asked, and offered as a guess.
+    let guess = lookup_using("STAR_TREK_TMP", |q| match q {
+        "Star Trek" => Ok(results_for("Star Trek", "2009-01-01", "movie")),
+        _ => Ok(serde_json::json!({"results": []})),
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(guess.title, "Star Trek");
+    assert!(is_confident_match("HEAT_UE", "Heat", 1995));
+    assert!(is_confident_match("Some Film XYZ", "Some Film", 2001));
+}
+
+#[test]
+fn align_ignores_an_offset_with_few_known_runtimes() {
+    let eps = season(&[49, 49, 48, 49, 0, 0, 0, 50]);
+    assert_eq!(align_disc_offset(&[50.0 * 60.0; 4], &eps, 1), 1);
+}
+
+#[test]
+fn align_keeps_a_fallback_whose_runtimes_are_unknown() {
+    let eps = season(&[60, 45, 45, 45, 0, 0, 0, 0, 0, 0]);
+    let disc = [60.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0];
+    assert_eq!(align_disc_offset(&disc, &eps, 5), 5);
+}

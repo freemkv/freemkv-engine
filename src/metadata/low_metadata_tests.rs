@@ -259,7 +259,7 @@ fn low_sink_keeps_no_key_quiet_and_401_throttled() {
     // The throttle is per thread under test, so the first 401 always warns, the second never.
     let logs = sink.0.lock().unwrap();
     assert_eq!(logs.len(), 1, "one 401 warning, no generic one: {logs:?}");
-    assert!(logs[0].contains("API key rejected (HTTP 401)"), "{logs:?}");
+    assert_eq!(logs[0], "TMDB API key rejected (HTTP 401)");
 }
 
 // Serve `responses` in order (the last repeats) until `done` is set; returns the
