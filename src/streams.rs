@@ -535,7 +535,8 @@ thread_local! {
 /// Whether selection understands `tag` as a language: an ISO 639 code, a BCP-47 or POSIX
 /// locale ("pt-BR", "en_US.UTF-8"), a withdrawn DVD-era code ("iw") or an English name. Front
 /// ends check a presentation language with this before accepting it, since title selection never
-/// reports one it cannot match. [`canonical_language_code`] gives the code of an accepted tag.
+/// reports one it cannot match. [`canonical_language_code`] gives the code of an accepted tag,
+/// except `und` (undetermined), which is accepted and has none.
 pub fn is_language_tag(tag: &str) -> bool {
     normalize_lang(tag).is_some()
 }
@@ -689,10 +690,6 @@ fn bib_to_terminologic(code: &str) -> Option<&'static str> {
     })
 }
 
-#[cfg(test)]
-#[path = "streams_tests.rs"]
-mod tests;
-
 fn validate_indices(
     sel: &StreamFilter,
     class: &'static str,
@@ -711,3 +708,7 @@ fn validate_indices(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "streams_tests.rs"]
+mod tests;
