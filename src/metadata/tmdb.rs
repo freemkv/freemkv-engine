@@ -1,3 +1,7 @@
+//! TMDB lookup and episode naming. The API key travels in each request's URL. This module never
+//! logs it, but `ureq` and `ureq_proto` write whole requests, key included, through the `log`
+//! facade at TRACE: a front end that captures `log` must keep those two targets below TRACE.
+
 use crate::metadata::MediaKind;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
