@@ -330,14 +330,8 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
 /// One-per-minute warning that the configured TMDB API key was rejected.
 fn warn_bad_key_throttled(sink: &dyn crate::Sink) {
     if bad_key_warning_due() {
-        tracing::warn!(
-            "tmdb: API key rejected (HTTP 401) — check the TMDB API key in Settings; \
-             titles will fall through to the needs-review queue until it is fixed"
-        );
-        sink.log(
-            crate::Level::Warn,
-            "TMDB API key rejected (HTTP 401) — check the TMDB API key in Settings",
-        );
+        tracing::warn!("tmdb: API key rejected (HTTP 401)");
+        sink.log(crate::Level::Warn, "TMDB API key rejected (HTTP 401)");
     }
 }
 
