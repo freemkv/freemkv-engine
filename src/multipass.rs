@@ -670,12 +670,13 @@ pub struct MultipassResult {
     pub aborted_for_loss: bool,
     /// Whether the rip was cancelled (halt) mid-pass.
     pub halted: bool,
-    /// Whether a pass ended early on a TRANSPORT FAULT — the USB-bridge crash
-    /// that `patch` reports as `wedged_exit`.
+    /// Whether a TRANSPORT FAULT (a USB-bridge crash, `patch`'s `wedged_exit`) ended the run.
     ///
-    /// Distinct from [`Self::halted`] (the user pressing Stop): a wedged pass leaves its
-    /// unreached ranges RETRYABLE, so the end-of-recovery promotion must not run on them. The
-    /// front-end's cue to power-cycle the drive and resume from the mapfile.
+    /// Distinct from [`Self::halted`] (the user pressing Stop): its unreached ranges stay
+    /// RETRYABLE, so the end-of-recovery promotion does not run. The front-end's cue to
+    /// power-cycle the drive and resume from the mapfile. Always false under
+    /// [`AfterWedge::Continue`], whose run goes on and ends by its other rules, promotion
+    /// included: there [`RecoveryEvent::PassDone`] says which pass a fault ended.
     pub wedged: bool,
     /// True when the image ended with zero unreadable and zero pending bytes (the whole disc,
     /// or a staged image's scope), and the run was neither halted nor aborted for loss.
@@ -754,7 +755,8 @@ pub enum OnPatchFailure {
 pub enum AfterWedge {
     /// The recovery ends there, its damage left retryable and unpromoted.
     Stop,
-    /// The pass counts like any other: the no-progress rule decides.
+    /// The pass counts like any other: the no-progress rule decides, what is still bad at the
+    /// end is promoted, and [`MultipassResult::wedged`] stays false.
     Continue,
 }
 
