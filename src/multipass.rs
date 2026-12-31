@@ -713,7 +713,8 @@ pub struct MultipassOpts {
     /// 0 is treated as 1.
     pub max_sweep_attempts: u32,
     /// Whether the sweep resumes the image's mapfile: `Some` decides (the server's Resume),
-    /// `None` resumes a mapfile written in the run's raw/decrypt mode.
+    /// `None` resumes a mapfile written in the run's raw/decrypt mode (a single pass also
+    /// one that names no mode).
     pub resume_sweep: Option<bool>,
     /// What a failed patch pass does to the run.
     pub on_patch_failure: OnPatchFailure,
@@ -949,6 +950,7 @@ pub(crate) fn recover(
             host.reader(),
             iso_path,
             job,
+            opts,
             scope,
             main_title,
             sink,
@@ -1374,6 +1376,7 @@ fn single_pass(
     reader: &mut dyn libfreemkv::SectorSource,
     iso_path: &std::path::Path,
     job: &Job,
+    opts: &MultipassOpts,
     scope: Option<&[(u32, u32)]>,
     main_title: Option<usize>,
     sink: &dyn Sink,
@@ -1387,30 +1390,33 @@ fn single_pass(
         halt: None,
         keys: job.keys.clone(),
     };
-    let cr = match scope {
-        // A scoped single pass resumes its own staging; `copy` is the iso:// path.
-        Some(scope) => {
+    let cr = match (scope, opts.resume_sweep) {
+        // `copy` is the iso:// path: it resumes what the mapfile allows.
+        (None, None | Some(true)) => {
+            crate::recovery::copy_titled(disc, reader, iso_path, &copy_opts, halt, main_title)?
+        }
+        // A scoped pass resumes its own staging; `Some(false)` reads everything again.
+        (scope, resume) => {
             let sweep_opts = SweepOptions {
                 decrypt: copy_opts.decrypt,
-                resume: disc.mapfile_for(iso_path).exists(),
+                resume: resume.unwrap_or_else(|| disc.mapfile_for(iso_path).exists()),
                 batch_sectors: None,
                 skip_on_error: false,
                 progress: copy_opts.progress,
                 halt: copy_opts.halt.clone(),
                 keys: copy_opts.keys.clone(),
             };
-            let scope = crate::recovery::sector_scope_to_bytes(scope);
+            let scope = scope.map(crate::recovery::sector_scope_to_bytes);
             crate::recovery::sweep_titled(
                 disc,
                 reader,
                 iso_path,
                 &sweep_opts,
-                Some(scope),
+                scope,
                 halt,
                 main_title,
             )?
         }
-        None => crate::recovery::copy_titled(disc, reader, iso_path, &copy_opts, halt, main_title)?,
     };
     // Clean is a claim about the DISC, not the plan. `bytes_pending` is safe here (unlike
     // the aggregate `bad_sector_count` forbids): every un-halted route has read all it
