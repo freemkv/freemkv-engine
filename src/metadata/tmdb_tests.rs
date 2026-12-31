@@ -505,8 +505,14 @@ fn norm_collapses_separator_runs_to_single_space() {
 #[test]
 fn search_empty_api_key_or_query_yields_empty() {
     assert!(search("Some Movie", "", 5).is_empty());
-    assert!(search("", "key", 5).is_empty());
-    assert!(search("   ", "key", 5).is_empty());
+    // An unusable address turns any request into a recorded problem, with no network.
+    TEST_API_BASE.with(|b| *b.borrow_mut() = Some("api_key".to_string()));
+    let client = Client::new("key", &crate::NoopSink);
+    for blank in ["", "   "] {
+        assert!(client.search(blank, 5).is_empty());
+        assert_eq!(client.problem(), None, "{blank:?} was sent");
+    }
+    TEST_API_BASE.with(|b| *b.borrow_mut() = None);
 }
 
 #[test]
@@ -1345,4 +1351,23 @@ fn align_keeps_a_fallback_whose_runtimes_are_unknown() {
     let eps = season(&[60, 45, 45, 45, 0, 0, 0, 0, 0, 0]);
     let disc = [60.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0];
     assert_eq!(align_disc_offset(&disc, &eps, 5), 5);
+}
+
+#[test]
+fn align_still_works_with_one_unknown_runtime() {
+    let eps = season(&[45, 45, 45, 45, 45, 45, 0, 45, 45, 90]);
+    let disc = [45.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0, 90.0 * 60.0];
+    assert_eq!(align_disc_offset(&disc, &eps, 5), 7);
+}
+
+#[test]
+fn pick_best_ranks_a_dated_film_above_an_undated_series_for_a_season_label() {
+    let film = serde_json::json!({"media_type": "movie", "title": "Nightliner Rising",
+        "release_date": "2001-01-01", "popularity": 1.0});
+    let series = serde_json::json!({"media_type": "tv", "name": "Nightliner Falls",
+        "popularity": 90.0});
+    for results in [[film.clone(), series.clone()], [series, film]] {
+        let best = pick_best("Nightliner", &results, true, &[]).unwrap();
+        assert_eq!(best.title, "Nightliner Rising");
+    }
 }

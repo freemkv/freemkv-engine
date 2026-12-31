@@ -353,3 +353,30 @@ fn disjoint_titles_are_measured_once() {
     model.suggest_episodes_with_work(&StreamFilter::All, None, 600.0, &mut work);
     assert_eq!(work.shared_calls, 28);
 }
+
+#[test]
+fn merged_overlap_equals_the_span_by_span_sum() {
+    let title = |spans: &[(&str, u64, u64)]| {
+        let mut title = DiscTitle::empty();
+        title.duration_secs = 1_000.0;
+        title.selection_evidence.segments = spans
+            .iter()
+            .map(|&(unit, start, end)| ContentSegment {
+                unit: unit.to_string().into(),
+                start,
+                end,
+            })
+            .collect();
+        title
+    };
+    let titles = [
+        title(&[("u", 0, 10), ("u", 20, 30), ("u", 40, 50), ("v", 0, 5)]),
+        title(&[("t", 0, 9), ("u", 5, 25), ("u", 45, 60), ("v", 4, 9)]),
+    ];
+    let model = SelectionModel::from_titles(&titles);
+    let a = Coverage::of(&model.titles[0]).unwrap();
+    let b = Coverage::of(&model.titles[1]).unwrap();
+    let mut work = Work::default();
+    assert_eq!(a.shared(&b, &mut work), 16);
+    assert_eq!(b.shared(&a, &mut work), 16);
+}
