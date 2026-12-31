@@ -787,12 +787,17 @@ fn number_after_word(s: &str, words: &[&str]) -> Option<u16> {
         let mut from = 0;
         while let Some(rel) = low[from..].find(word) {
             let pos = from + rel;
+            // "Offseason 3" is a word, not a marker. A show's name run into the marker counts.
+            let head = &low[..pos];
+            let joined = &head[head.trim_end_matches(char::is_alphanumeric).len()..];
+            let compound = matches!(joined, "off" | "post" | "pre" | "mid");
             let digits: String = low[pos + word.len()..]
                 .trim_start_matches([' ', '_', '-', '.', ':'])
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
-            if let Ok(n) = digits.parse::<u16>()
+            if !compound
+                && let Ok(n) = digits.parse::<u16>()
                 && (1..=99).contains(&n)
             {
                 return Some(n);
