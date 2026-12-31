@@ -2,6 +2,17 @@ use super::*;
 use crate::sink::NoopSink;
 use std::collections::HashMap;
 
+// The bytes an extraction reports: whole-tree totals, ending at 100%.
+#[test]
+fn an_extraction_reports_its_progress() {
+    let contents = vec![7u8; 5 * SECTOR];
+    let (disc, mut reader) = synthetic_disc_with_one_file(&contents);
+    let tmp = tempfile::tempdir().unwrap();
+    let ticks = crate::test_fixtures::Ticks::default();
+    extract_tree(&disc, &mut reader, &tmp.path().join("out"), false, &ticks).expect("extracts");
+    ticks.assert_extracted(contents.len() as u64);
+}
+
 // ── Minimal in-memory UDF fixture: one root dir, one file, modeled on
 // libfreemkv's own `disc/extract.rs` fixture (same ECMA-167 byte layout).
 // Duplicated here because those fixture types are private to that crate.

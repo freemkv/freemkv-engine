@@ -863,3 +863,32 @@ pub(crate) fn disc_of(titles: Vec<libfreemkv::DiscTitle>) -> Disc {
         content_format: libfreemkv::ContentFormat::DvdPs,
     }
 }
+
+/// A Sink that keeps what an extraction reports: its progress ticks and its raw passes.
+#[derive(Default)]
+pub(crate) struct Ticks {
+    progress: Mutex<Vec<(String, u64, u64)>>,
+    passes: AtomicUsize,
+}
+
+impl crate::Sink for Ticks {
+    fn progress(&self, p: &crate::Progress) {
+        let tick = (p.pass.to_string(), p.bytes_done, p.bytes_total);
+        self.progress.lock().unwrap().push(tick);
+    }
+    fn event(&self, e: &crate::Event<'_>) {
+        if matches!(e, crate::Event::Pass(_)) {
+            self.passes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Ticks {
+    /// The run reported an extraction of `total` bytes up to its end, never going back.
+    pub(crate) fn assert_extracted(&self, total: u64) {
+        let ticks = self.progress.lock().unwrap();
+        assert_eq!(ticks.last(), Some(&("extract".to_string(), total, total)));
+        assert!(ticks.is_sorted_by_key(|t| t.1), "{ticks:?}");
+        assert_eq!(self.passes.load(Ordering::SeqCst), ticks.len());
+    }
+}

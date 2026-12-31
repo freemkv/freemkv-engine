@@ -132,6 +132,43 @@ fn a_tree_plan_extracts_the_decrypted_folder() {
     );
 }
 
+// A folder run reports its bytes, from a source it opened and from one the front end holds.
+#[test]
+fn a_tree_plan_reports_its_progress() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let src = fx.write(dir.path(), "src.iso");
+    let calls = Calls::default();
+    let sources = || factory(&[(Answer::Keydb, &[K1])], &calls);
+    for held in [false, true] {
+        let out = dir.path().join(format!("tree-{held}"));
+        let p = plan(
+            &format!("iso://{}", src.display()),
+            &format!("dir://{}", out.display()),
+        );
+        let ticks = crate::test_fixtures::Ticks::default();
+        let mut reader = fx.source();
+        let mut with = RunWith {
+            sources: Some(sources()),
+            ..RunWith::default()
+        };
+        if held {
+            let scope = libfreemkv::keys::KeyScope::WholeDisc;
+            let keys = [(Answer::Keydb, &[K1][..])];
+            let set = crate::test_fixtures::resolve(&fx, scope, &keys, &calls).unwrap();
+            with.keys = Some(set);
+            with.held = Some(Held::Disc {
+                disc: &fx.disc,
+                reader: &mut reader,
+            });
+        }
+        let Report::Tree { extract } = run_with(&p, with, &ticks).expect("extracts") else {
+            panic!("a tree report")
+        };
+        ticks.assert_extracted(extract.bytes_good + extract.bytes_unreadable);
+    }
+}
+
 // A decrypting plan with no key opening the disc is refused before any output.
 #[test]
 fn a_decrypting_plan_with_no_key_writes_nothing() {
