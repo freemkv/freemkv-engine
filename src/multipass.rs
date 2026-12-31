@@ -735,7 +735,8 @@ pub enum OnPatchFailure {
     /// The run fails with the pass's error.
     Fail,
     /// The passes end and the recovery finishes with what was read (promotion, loss gate);
-    /// the failure is reported as [`RecoveryEvent::PatchFailed`].
+    /// the failure is reported as [`RecoveryEvent::PatchFailed`]. A missing key (E7022,
+    /// E7032) still fails the run: it is not disc damage.
     Finish,
 }
 
@@ -1105,7 +1106,16 @@ pub(crate) fn recover(
                 main_title,
             ) {
                 Ok(pr) => pr,
-                Err(e) if opts.on_patch_failure == OnPatchFailure::Finish => {
+                // A Stop while the pass was being set up: it read nothing, the image resumes.
+                Err(libfreemkv::Error::Halted) if halt.is_cancelled() => {
+                    milestone(sink, RecoveryEvent::Stopped { pass });
+                    halted = true;
+                    break;
+                }
+                Err(e)
+                    if opts.on_patch_failure == OnPatchFailure::Finish
+                        && !crate::recovery::is_key_stop(&e) =>
+                {
                     milestone(sink, RecoveryEvent::PatchFailed { pass, error: &e });
                     break;
                 }
