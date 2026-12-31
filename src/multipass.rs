@@ -101,8 +101,9 @@ pub struct LossVerdict {
     /// its share of the damage cannot be timed: the loss is then reported in bytes only.
     pub lost_ms: f64,
     /// The loss exceeds the tolerance: `abort_on_lost_secs == 0` aborts on any lost byte, a
-    /// positive tolerance on more lost time than that. A loss reported in bytes only never
-    /// exceeds a positive tolerance (a rip is never stopped for missing metadata).
+    /// positive tolerance on more lost time than that. Titles that can be timed count even
+    /// when another cannot; a loss with no timed part never exceeds a positive tolerance
+    /// (a rip is never stopped for missing metadata).
     pub aborts: bool,
 }
 
@@ -123,10 +124,17 @@ pub fn loss_verdict(
         titles_abort_lost_bytes(is_iso_output, titles, bad_ranges)
     };
     let (lost_ms, _) = titles_lost_ms(true, titles, bad_ranges);
+    // The titles that can be timed: their loss alone may already exceed the tolerance.
+    let timed_ms: f64 = titles
+        .iter()
+        .map(|t| end_of_recovery_lost_ms(true, t, bad_ranges).0)
+        .filter(|ms| ms.is_finite())
+        .sum();
     LossVerdict {
         lost_bytes,
         lost_ms,
-        aborts: loss_aborts(lost_bytes, lost_ms, abort_on_lost_secs),
+        aborts: loss_aborts(lost_bytes, lost_ms, abort_on_lost_secs)
+            || loss_aborts(0, timed_ms, abort_on_lost_secs),
     }
 }
 
