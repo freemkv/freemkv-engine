@@ -4,6 +4,12 @@ All notable changes to `freemkv-engine` are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the
 project follows semantic versioning.
 
+## [1.8.16] — UNRELEASED
+
+### Fixed
+
+- A folder run (`Output::Tree`, `extract_tree`, `extract_tree_with`) reports its progress: `Sink::progress` with pass `"extract"`, and the raw passes as `Event::Pass`. It reported nothing until it ended.
+
 ## [1.8.15] — 2026-12-30
 
 ### Added

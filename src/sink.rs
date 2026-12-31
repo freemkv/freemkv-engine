@@ -30,7 +30,8 @@ pub enum Level {
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
     /// Stable key of the current pass, for a front-end to localize: `"sweep"`,
-    /// `"patch-scrape"`, `"patch-trim"`, `"mux"`, `"sync"`, `"verify"`, `"copy"`.
+    /// `"patch-scrape"`, `"patch-trim"`, `"mux"`, `"sync"`, `"verify"`, `"copy"`,
+    /// `"extract"`.
     /// `Cow` so the fixed keys cost no allocation: `ProgressBridge::report` runs on
     /// every pass tick (about 4 a second).
     pub pass: std::borrow::Cow<'static, str>,

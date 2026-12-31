@@ -167,6 +167,50 @@ impl ProgressBridge<'_> {
     }
 }
 
+// Runs a library stage that reports `Event::Pass` through its `Ctx` (a folder extraction),
+// the newest tick reaching `sink` through a [`ProgressBridge`]. A `Ctx` listener is `'static`
+// and the sink is borrowed, so a scoped watcher carries the ticks across.
+pub(crate) fn with_pass_events<T>(
+    sink: &dyn Sink,
+    halt: &libfreemkv::Halt,
+    f: impl FnOnce(&libfreemkv::Ctx) -> T,
+) -> T {
+    use libfreemkv::Events as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let latest = Arc::new(Mutex::new(None::<libfreemkv::progress::PassProgress>));
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let newest = latest.clone();
+        let over = &done;
+        // The default stack, not [`SMALL_STACK`]: it runs the Sink's `progress` and `event`.
+        let watcher = s.spawn(move || {
+            let bridge = ProgressBridge::new(sink);
+            loop {
+                // Read before the take: once it is true, the take below sees the last tick.
+                let finished = over.load(Ordering::Acquire);
+                let tick = newest.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(p) = tick {
+                    bridge.event(&libfreemkv::Event::Pass(&p));
+                }
+                if finished {
+                    break;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(100));
+            }
+        });
+        let _wake = WakeOnDrop(watcher.thread().clone());
+        let _signal_done = SignalDone(&done);
+        let ctx = ctx(halt).with_events(Arc::new(move |e: &libfreemkv::Event<'_>| {
+            if let libfreemkv::Event::Pass(p) = *e {
+                *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+            }
+        }));
+        f(&ctx)
+    })
+}
+
 /// Recover a disc to an ISO image at `iso_path`, driving the relocated
 /// multipass sweep/patch strategy and reporting through `sink`.
 ///

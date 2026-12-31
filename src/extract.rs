@@ -26,7 +26,8 @@ pub fn extract_tree(
 /// the rest proven on arrival; a readable unit no held key opens stops the run (E7032).
 ///
 /// `reader` is consumed for content reads (see [`libfreemkv::Disc::extract_tree`]). `force`
-/// mirrors the CLI's `--force`: without it, a non-empty `dest` is refused. `sink`'s
+/// mirrors the CLI's `--force`: without it, a non-empty `dest` is refused. `sink` gets the
+/// whole tree's bytes as [`Sink::progress`] (pass `"extract"`), and its
 /// [`Sink::should_cancel`] is polled by a watcher thread that cancels a fresh
 /// [`libfreemkv::Halt`]. Cancel can stop mid-file: the interrupted file stays
 /// `<name>.partial` (never renamed to its final name) and the result reports `halted`.
@@ -43,8 +44,10 @@ pub fn extract_tree_with(
     // cancelling even a small extraction is deterministic. Both shells poll the result.
     crate::run::with_cancel_watcher(sink, |halt| {
         let opts = libfreemkv::ExtractOptions { force, keys };
-        let ctx = crate::run::ctx(&libfreemkv::Halt::from_arc(halt.clone()));
-        disc.extract_tree(reader, dest, &opts, &ctx)
+        let halt = libfreemkv::Halt::from_arc(halt.clone());
+        crate::run::with_pass_events(sink, &halt, |ctx| {
+            disc.extract_tree(reader, dest, &opts, ctx)
+        })
     })
 }
 

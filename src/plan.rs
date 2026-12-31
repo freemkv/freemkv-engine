@@ -574,36 +574,38 @@ fn tree(
     let mut source = whole_source(plan, held, scope, sources, halt, sink)?;
     sink.event(&Event::Phase { name: "extract" });
     let mut out = libfreemkv::io::TreeSink::create(path, plan.force)?;
-    let ctx = crate::run::ctx(halt);
-    let extract = match &mut source {
-        Source::Held(disc, r) => {
-            let reader: &mut dyn libfreemkv::SectorSource = match r {
-                Reading::Reader(r) => &mut **r,
-                Reading::Host(h) => h.reader(),
-            };
-            let mut prepared = crate::recovery::whole_disc_decrypting_reader(
-                disc,
-                reader,
-                true,
-                true,
-                Some(halt),
-                keys.as_ref(),
-            )?;
-            disc.extract_into(&mut prepared, &mut out, &ctx)?
+    type Extracted = crate::Result<libfreemkv::ExtractResult>;
+    let extract = crate::run::with_pass_events(sink, halt, |ctx| -> Extracted {
+        match &mut source {
+            Source::Held(disc, r) => {
+                let reader: &mut dyn libfreemkv::SectorSource = match r {
+                    Reading::Reader(r) => &mut **r,
+                    Reading::Host(h) => h.reader(),
+                };
+                let mut prepared = crate::recovery::whole_disc_decrypting_reader(
+                    disc,
+                    reader,
+                    true,
+                    true,
+                    Some(halt),
+                    keys.as_ref(),
+                )?;
+                disc.extract_into(&mut prepared, &mut out, ctx)
+            }
+            Source::Opened(o) => {
+                let keys = keys.as_ref().unwrap_or(&o.keys);
+                let mut prepared = crate::recovery::whole_disc_decrypting_reader(
+                    &o.disc,
+                    o.reader.as_mut(),
+                    true,
+                    true,
+                    Some(halt),
+                    Some(keys),
+                )?;
+                o.disc.extract_into(&mut prepared, &mut out, ctx)
+            }
         }
-        Source::Opened(o) => {
-            let keys = keys.as_ref().unwrap_or(&o.keys);
-            let mut prepared = crate::recovery::whole_disc_decrypting_reader(
-                &o.disc,
-                o.reader.as_mut(),
-                true,
-                true,
-                Some(halt),
-                Some(keys),
-            )?;
-            o.disc.extract_into(&mut prepared, &mut out, &ctx)?
-        }
-    };
+    })?;
     Ok(Report::Tree { extract })
 }
 
