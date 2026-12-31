@@ -1,11 +1,11 @@
 //! The multipass rip STRATEGY: sweep → N patch passes → abort-on-loss gate.
 //!
-//! [`crate::recovery::copy`] performs ONE dispatch step (sweep, one patch
-//! pass, or a terminal result) chosen from mapfile state; this module's loop
-//! calls it repeatedly until the disc is clean or progress stalls, then
-//! applies the abort-on-loss gate ([`loss_aborts`], hard rule #6):
-//! `abort_on_lost_secs == 0` requires a perfect rip, and a positive value
-//! tolerates that many seconds of loss; an untimeable loss never exceeds it.
+//! The loop runs the sweep and patch passes itself (`recovery::sweep_titled`,
+//! `patch_titled`) until the disc is clean or progress stalls, then applies the
+//! abort-on-loss gate ([`loss_aborts`], hard rule #6): `abort_on_lost_secs == 0`
+//! requires a perfect rip, a positive value tolerates that many seconds of loss, and
+//! an untimeable loss never exceeds it. [`crate::recovery::copy`], ONE dispatch step
+//! chosen from mapfile state, serves only the single-pass paths.
 
 use crate::job::Job;
 use crate::recovery::mapfile::{MapStats, Mapfile, SectorStatus};
@@ -263,10 +263,7 @@ pub fn plan_passes(max_retries: u8) -> PassPlan {
             multipass: true,
             sweep_passes: 1,
             patch_passes: max_retries,
-            // saturating: max_retries is u8, caller clamps to u8::MAX, so `+ 2`
-            // overflows above 253 — a dev-mode panic, or a silent wrap to 1 in
-            // release, leaving the UI's pass denominator smaller than the pass count.
-            total_passes: max_retries.saturating_add(2), // pass 1 + retries + mux
+            total_passes: max_retries + 2, // sweep + retries + mux
         }
     } else {
         PassPlan {
@@ -687,10 +684,9 @@ pub struct MultipassResult {
 /// Options controlling a [`multipass_rip`] run.
 #[derive(Clone, Copy, Debug)]
 pub struct MultipassOpts {
-    /// Patch-retry pass cap, fed into [`plan_passes`] clamped to 255 (values above
-    /// run 255 patch passes). `0` selects single-pass mode: one
-    /// `recovery::copy` dispatch (sweep-or-resume), no sweep/patch split, no
-    /// convergence loop, no abort-on-loss gate.
+    /// Patch-retry pass cap, fed into [`plan_passes`]: values above 253 run 253 patch
+    /// passes. `0` selects single-pass mode: one sweep-or-resume pass, no sweep/patch
+    /// split, no convergence loop, no abort-on-loss gate.
     pub max_passes: u32,
     /// Seconds of playback loss in the ripped titles ([`Job::selection`]) tolerated once
     /// patch retries are exhausted, summed per title: a clip two selected titles share (a
@@ -706,8 +702,8 @@ pub struct MultipassOpts {
     /// disc instead of just the ripped titles' extents, and forces
     /// `abort_on_lost_secs` to `0` via [`effective_abort_secs`].
     ///
-    /// It does NOT widen the MILLISECOND figure — [`MultipassResult::main_lost_ms`] stays
-    /// main-title-scoped regardless.
+    /// It does NOT widen the MILLISECOND figure: [`MultipassResult::main_lost_ms`] stays
+    /// scoped to the ripped titles' own extents, summed per title.
     pub is_iso_output: bool,
     /// Sweep attempts allowed: a transport fault the host recovers from
     /// ([`PassHost::recover_transport`]) sweeps again until this many have run.
@@ -1224,8 +1220,6 @@ pub(crate) fn recover(
     }
 
     // ── End-of-recovery promotion + abort-on-loss gate. ──
-    // `bad_sectors` is carried out of the match, not derived after: the Ok
-    // branch has the mapfile split; the Err branch has only unsplittable counters.
     let effective_abort = effective_abort_secs(opts.is_iso_output, opts.abort_on_lost_secs);
     // `verdict` is the engine's one loss verdict; `bad_sectors` is carried out of the match,
     // not derived after: the Ok branch has the mapfile split; the Err branch has only
