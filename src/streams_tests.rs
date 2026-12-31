@@ -854,7 +854,7 @@ fn well_formed_locales_work_from_settings_and_the_command_line() {
         assert_eq!(canonical_or_raw(Some(tag)).as_deref(), Some(code), "{tag}");
         // A saved presentation language still picks the cut in that language.
         let preferred = AudioPreference::new(&langs(tag));
-        assert_eq!(preferred.score_languages(&[normalize_lang(code)]), 1);
+        assert!(preferred.score_languages(&[normalize_lang(code)]) > 0);
         // `-a <tag>`: the filter a command line builds.
         let choice = StreamChoice {
             audio: langs(tag),

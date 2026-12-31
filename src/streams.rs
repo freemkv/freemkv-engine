@@ -202,7 +202,7 @@ fn check_class(
     let wanted: Vec<Language> = tags.iter().filter_map(|t| normalize_lang(t)).collect();
     let any_match = present
         .iter()
-        .any(|l| stream_lang(l).is_some_and(|pl| wanted.contains(&pl)));
+        .any(|l| stream_lang(l).is_some_and(|pl| wanted.iter().any(|&w| same_language(pl, w))));
     if !any_match {
         // Report an untagged track as "und" (ISO 639-2 undetermined), not a
         // blank, so the message reads "available audio: und" instead of
@@ -372,13 +372,16 @@ impl AudioPreference {
         self.0.is_empty()
     }
 
-    // Count requested languages, not tracks: duplicate tracks add no coverage. `languages` are
-    // a title's tags already resolved by [`stream_lang`], once per title.
+    // Count requested languages, not tracks: duplicate tracks add no coverage. Of titles that cover
+    // as many, the one with more exact tags wins. `languages` are resolved once per title.
     pub(crate) fn score_languages(&self, languages: &[Option<Language>]) -> usize {
-        self.0
-            .iter()
-            .filter(|&&language| languages.contains(&Some(language)))
-            .count()
+        let count = |matches: &dyn Fn(Language, Language) -> bool| {
+            self.0
+                .iter()
+                .filter(|&&wanted| languages.iter().flatten().any(|&l| matches(l, wanted)))
+                .count()
+        };
+        count(&same_language) * (self.0.len() + 1) + count(&|a, b| a == b)
     }
 }
 
@@ -397,6 +400,28 @@ impl Wanted {
                     .collect::<Result<_, _>>()?,
             ),
         })
+    }
+
+    // Narrow a language list to what `tags` carry: each wanted language as tagged, else its
+    // general language or a specific one of it.
+    fn among<'a>(self, tags: impl Iterator<Item = &'a str>) -> Wanted {
+        match self {
+            Wanted::Langs(wanted) => {
+                let present: Vec<Language> = tags.filter_map(stream_lang).collect();
+                let mut kept = Vec::new();
+                for language in wanted {
+                    if present.contains(&language) {
+                        kept.push(language);
+                    } else {
+                        kept.extend(
+                            (present.iter().copied()).filter(|&l| same_language(l, language)),
+                        );
+                    }
+                }
+                Wanted::Langs(kept)
+            }
+            other => other,
+        }
     }
 
     /// Does this side keep a stream tagged `lang`? An untagged stream is `und`; an
@@ -421,7 +446,7 @@ fn resolve_audio(
         return Ok(PidFilter::All);
     }
     validate_indices(sel, "audio", title.audio_streams().count())?;
-    let wanted = Wanted::compile(sel)?;
+    let wanted = Wanted::compile(sel)?.among(title.audio_streams().map(|a| a.language.as_str()));
     // A SET, not a fallback chain: every audio stream matching ANY listed
     // language is kept, so "German & Spanish audio" keeps both.
     Ok(PidFilter::Only(
@@ -450,8 +475,16 @@ fn resolve_subtitles(
     let count = title.subtitle_streams().count();
     validate_indices(&sel.normal, "subtitle", count)?;
     validate_indices(&sel.forced, "subtitle", count)?;
-    let normal = Wanted::compile(&sel.normal)?;
-    let forced = Wanted::compile(&sel.forced)?;
+    // One list for both sides ignores forcedness, so it is matched against every subtitle.
+    let one_list = sel.normal == sel.forced;
+    let side = |forced: bool| {
+        title
+            .subtitle_streams()
+            .filter(move |s| one_list || s.forced == forced)
+            .map(|s| s.language.as_str())
+    };
+    let normal = Wanted::compile(&sel.normal)?.among(side(false));
+    let forced = Wanted::compile(&sel.forced)?.among(side(true));
     Ok(PidFilter::Only(
         title
             .subtitle_streams()
@@ -476,6 +509,21 @@ pub(crate) fn stream_lang(tag: &str) -> Option<Language> {
         true => Some(Language::Und),
         false => normalize_lang(tag),
     }
+}
+
+// The general language of one that has a code of its own: the pairs libfreemkv's default-track
+// choice knows (labels `SPECIFIC_LANGUAGES`).
+fn general_language(language: Language) -> Option<&'static str> {
+    match language.to_639_3() {
+        "cmn" | "yue" => Some("zho"),
+        "nob" | "nno" => Some("nor"),
+        _ => None,
+    }
+}
+
+// The same language, or a specific one and its general one; never two specific ones.
+fn same_language(a: Language, b: Language) -> bool {
+    a == b || general_language(a) == Some(b.to_639_3()) || general_language(b) == Some(a.to_639_3())
 }
 
 // Stream tags resolved on this thread, so a test can see which paths resolve none.
