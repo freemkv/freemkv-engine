@@ -1291,9 +1291,8 @@ pub(crate) fn recover(
                         "multipass_rip: mapfile could not be loaded to verify loss — forcing abort ({e})"
                     ),
                 );
-            // No `MapStats` to split, so the score keeps the whole in-flight
-            // aggregate deliberately — this fail-safe path must over-report,
-            // not under-report (NaN can't escalate a zero-sector Clean verdict).
+            // No `MapStats` to split, so the score keeps the whole in-flight aggregate
+            // deliberately: this fail-safe path must over-report, not under-report.
             (
                 LossVerdict {
                     lost_bytes: last_unreadable,
@@ -1309,12 +1308,12 @@ pub(crate) fn recover(
     };
 
     let aborted_for_loss = verdict.aborts;
-    // A loss reported in bytes only is scored by its sectors; an untrustworthy record (an
-    // aborting NaN) stays Serious.
-    let severity = if verdict.lost_ms.is_nan() && !verdict.aborts {
-        classify_damage(bad_sectors, 0.0)
-    } else {
-        classify_damage(bad_sectors, verdict.lost_ms)
+    // A loss reported in bytes only is scored by its sectors; an aborting NaN (an untrustworthy
+    // record, or a loss that cannot be timed) is Serious, even with no sector counted.
+    let severity = match (verdict.lost_ms.is_nan(), verdict.aborts) {
+        (true, true) => crate::DamageSeverity::Serious,
+        (true, false) => classify_damage(bad_sectors, 0.0),
+        (false, _) => classify_damage(bad_sectors, verdict.lost_ms),
     };
     let main_lost_ms = verdict.lost_ms;
     let complete = recovery_is_complete(aborted_for_loss, unreadable_bytes, pending_bytes);
