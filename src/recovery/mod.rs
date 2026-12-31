@@ -863,6 +863,19 @@ pub(crate) fn sector_scope_to_bytes(scope: &[(u32, u32)]) -> Vec<(u64, u64)> {
         .collect()
 }
 
+// The NonTried bytes a pass limited to `scope` leaves out of an unscoped `map` (a staging over
+// a partly swept whole-disc image): not that pass's work, so not pending in its result.
+// A scoped map's own stats already leave them out: 0.
+pub(crate) fn unread_outside(map: &mapfile::Mapfile, scope: Option<&[(u64, u64)]>) -> u64 {
+    let (Some(scope), None) = (scope, map.scope()) else {
+        return 0;
+    };
+    let scope = mapfile::merge_byte_ranges(&mut scope.to_vec());
+    let unread = map.ranges_with(&[mapfile::SectorStatus::NonTried]);
+    let len = |ranges: &[(u64, u64)]| ranges.iter().map(|r| r.1).sum::<u64>();
+    len(&unread) - len(&mapfile::intersect(&unread, &scope))
+}
+
 // Minimum interval between sweep progress reports (patch's PROGRESS_TICK_MS).
 const SWEEP_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -1143,6 +1156,7 @@ fn sweep_linked(
             None
         }
     };
+    let elsewhere = unread_outside(&map, pass_scope.as_deref());
 
     // Pre-compute NonTried regions before handing the mapfile to the consumer
     // thread. Producer processes them in order; consumer mutates the mapfile
@@ -1600,7 +1614,7 @@ fn sweep_linked(
         total_bytes,
         stats.bytes_good,
         stats.bytes_unreadable,
-        stats.bytes_pending,
+        stats.bytes_pending.saturating_sub(elsewhere),
         0,
         halt_requested,
     ))

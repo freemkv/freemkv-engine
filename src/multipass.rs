@@ -947,6 +947,8 @@ pub(crate) fn recover(
         );
     }
 
+    let scope = scope.map(crate::recovery::sector_scope_to_bytes);
+
     // ── Pass 1: the sweep over a mapfile this version wrote (or as the host decides): it
     // refuses another disc's map, sweeps the other raw/decrypt mode fresh, else re-reads
     // NonTried. A transport fault the host recovers from sweeps again, resuming. ──
@@ -967,7 +969,6 @@ pub(crate) fn recover(
                 unreadable: resumed.bytes_unreadable,
             },
         );
-        let scope = scope.map(crate::recovery::sector_scope_to_bytes);
         // A retry resumes what a failed attempt wrote, never a map the fresh sweep was still
         // to replace: that one's file is unchanged.
         let map_file = || {
@@ -1038,6 +1039,8 @@ pub(crate) fn recover(
             pending: last_pending,
         },
     );
+    // Unread bytes outside a staging's scope: this run's passes never read them.
+    let mut elsewhere = 0u64;
     if halted {
         milestone(sink, RecoveryEvent::Stopped { pass: 2 });
     } else {
@@ -1054,6 +1057,7 @@ pub(crate) fn recover(
             // converges; an EMPTY mapfile's `Some(0)` is guarded by `bytes_good`.
             let mux_scope_bad = match Mapfile::load(&mapfile_path) {
                 Ok(map) => {
+                    elsewhere = crate::recovery::unread_outside(&map, scope.as_deref());
                     let bad = map.ranges_with(&bad_sector_statuses());
                     titles_scope_bad(opts.is_iso_output, &bad, &titles)
                 }
@@ -1110,7 +1114,7 @@ pub(crate) fn recover(
             passes += 1;
             last_good = pr.bytes_good;
             last_unreadable = pr.bytes_unreadable;
-            last_pending = pr.bytes_pending;
+            last_pending = pr.bytes_pending.saturating_sub(elsewhere);
             let recovered = pr.bytes_recovered_this_pass;
             milestone(
                 sink,
@@ -1261,7 +1265,9 @@ pub(crate) fn recover(
                 verdict,
                 stats.bytes_good,
                 stats.bytes_unreadable,
-                stats.bytes_pending,
+                stats
+                    .bytes_pending
+                    .saturating_sub(crate::recovery::unread_outside(&map, scope.as_deref())),
                 end_of_recovery_bad_sectors(&stats),
             )
         }
@@ -1389,9 +1395,9 @@ fn single_pass(
         }
         None => crate::recovery::copy_titled(disc, reader, iso_path, &copy_opts, halt, main_title)?,
     };
-    // Clean is a claim about the DISC, not the plan. `bytes_pending` is safe
-    // here (unlike the aggregate `bad_sector_count` forbids) because every
-    // un-halted route here has `nontried == 0`, so pending is retryable damage.
+    // Clean is a claim about the DISC, not the plan. `bytes_pending` is safe here (unlike
+    // the aggregate `bad_sector_count` forbids): every un-halted route has read all it
+    // covers (the disc, or its scope), so what is pending is retryable damage.
     let bad_sectors = bad_sector_count(cr.bytes_unreadable, cr.bytes_pending);
     Ok(MultipassResult {
         unreadable_bytes: cr.bytes_unreadable,
