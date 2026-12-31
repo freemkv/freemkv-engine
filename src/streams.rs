@@ -532,18 +532,21 @@ pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
         })
 }
 
-// A lowercase code's language: 639-1 two-letter, then 639-3/639-2-T three-letter, then
-// 639-2/B bibliographic (fre, ger, dut, …) through its /T form.
+// A lowercase code's language: 639-1 two-letter (withdrawn codes that discs carry through their
+// current one), then 639-3/639-2-T three-letter, then 639-2/B bibliographic (fre, ger, dut, …)
+// through its /T form.
 fn code_lang(code: &str) -> Option<Language> {
-    let iso1 = match code {
+    let current = match code {
         "iw" => "he",
         "in" => "id",
         "ji" => "yi",
         "jw" => "jv",
-        "mo" => "ro",
+        "mo" | "mol" => "ro",
+        "scc" => "sr",
+        "scr" => "hr",
         other => other,
     };
-    Language::from_639_1(iso1)
+    Language::from_639_1(current)
         .or_else(|| Language::from_639_3(code))
         .or_else(|| bib_to_terminologic(code).and_then(Language::from_639_3))
 }

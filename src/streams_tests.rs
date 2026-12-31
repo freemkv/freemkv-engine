@@ -214,7 +214,8 @@ fn canonical_language_code_resolves_iso_bcp47_dvd_and_names() {
     assert_eq!(canonical_or_raw(Some("")), None);
     assert_eq!(canonical_or_raw(Some("und")), None);
     assert_eq!(canonical_or_raw(Some("German")).as_deref(), Some("deu"));
-    assert_eq!(canonical_or_raw(Some(" scr ")).as_deref(), Some("scr"));
+    assert_eq!(canonical_or_raw(Some(" scr ")).as_deref(), Some("hrv"));
+    assert_eq!(canonical_or_raw(Some(" zzz ")).as_deref(), Some("zzz"));
 }
 
 fn audio(pid: u16, lang: &str) -> Stream {
