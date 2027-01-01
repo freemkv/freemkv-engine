@@ -91,10 +91,14 @@ pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
         return Preflight::Blocked(reasons);
     }
 
+    // An image or folder run copies every stream of every title: the stream choice and an
+    // episode review stop only a title rip.
+    let titles_out = crate::plan::output_of(&job.source, &job.dest) == crate::plan::Output::Titles;
+
     // Resolve the selection to concrete indices and check ranges.
     match &job.selection {
         Selection::Titles(indices) => {
-            if indices.is_empty() {
+            if titles_out && indices.is_empty() {
                 reasons.push(Reason::new("empty-selection"));
             }
             for &i in indices {
@@ -108,10 +112,6 @@ pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
         // always resolve — see that gate.
         Selection::MainMovie | Selection::All | Selection::Longest | Selection::Episodes => {}
     }
-
-    // An image or folder run copies every stream of every title: the stream choice and an
-    // episode review stop only a title rip.
-    let titles_out = crate::plan::output_of(&job.source, &job.dest) == crate::plan::Output::Titles;
 
     // Does the selection resolve to a title? Ask the ONE function that decides
     // it (pure) rather than restate the policy here: `Longest` can resolve to
