@@ -283,11 +283,12 @@ struct Opened {
     keys: libfreemkv::keys::KeyRing,
 }
 
-// Open `plan.source` and acquire the keys of `scope` (none for a raw plan): a live drive is
-// brought up and scanned under `halt`; an image or folder through the one image door.
+// Open `plan.source` under `ring`, else acquire the keys of `scope` (none for a raw plan): a
+// live drive is scanned under `halt`; an image or folder goes through the one image door.
 fn open(
     plan: &Plan,
     scope: libfreemkv::keys::KeyScope,
+    ring: Option<&libfreemkv::keys::KeyRing>,
     sources: &libfreemkv::KeySourceFactory,
     halt: &libfreemkv::Halt,
     sink: &dyn Sink,
@@ -309,19 +310,24 @@ fn open(
                 device: Some(&device),
                 disc: &disc,
             });
-            let (keys, trace) = crate::keys::resolve_for_rip_traced(
-                &disc,
-                reader.as_mut(),
-                scope.clone(),
-                sources,
-                None,
-                Some(halt),
-            );
-            sink.event(&Event::Keys {
-                trace: &trace,
-                ring: keys.as_ref().ok(),
-            });
-            let keys = keys?;
+            let keys = match ring {
+                Some(k) => k.clone(),
+                None => {
+                    let (keys, trace) = crate::keys::resolve_for_rip_traced(
+                        &disc,
+                        reader.as_mut(),
+                        scope.clone(),
+                        sources,
+                        None,
+                        Some(halt),
+                    );
+                    sink.event(&Event::Keys {
+                        trace: &trace,
+                        ring: keys.as_ref().ok(),
+                    });
+                    keys?
+                }
+            };
             libfreemkv::keys::check_decryptable(&disc, plan.raw, Some(&keys), &scope)?;
             Ok(Opened { disc, reader, keys })
         }
@@ -334,10 +340,14 @@ fn open(
             if let crate::ImageSource::Iso(path) = &src {
                 crate::ensure_whole_image(path)?;
             }
+            let base = match ring {
+                Some(k) => crate::OpenImageOptions::known(k.clone()),
+                None => crate::OpenImageOptions::resolve(sources.clone()),
+            };
             let opts = crate::OpenImageOptions {
                 scope: Some(scope.clone()),
                 halt: Some(halt.clone()),
-                ..crate::OpenImageOptions::resolve(sources.clone())
+                ..base
             };
             let (opened, trace) = crate::open_image_with_traced(&src, opts);
             if let Ok(o) = &opened {
@@ -346,10 +356,12 @@ fn open(
                     disc: &o.disc,
                 });
             }
-            sink.event(&Event::Keys {
-                trace: &trace,
-                ring: opened.as_ref().ok().map(|o| &o.keys),
-            });
+            if ring.is_none() {
+                sink.event(&Event::Keys {
+                    trace: &trace,
+                    ring: opened.as_ref().ok().map(|o| &o.keys),
+                });
+            }
             let opened = opened?;
             libfreemkv::keys::check_decryptable(
                 &opened.disc,
@@ -400,12 +412,13 @@ enum Reading<'a> {
     Host(&'a mut dyn PassHost),
 }
 
-// The run's source for a whole-disc output of `scope`: the held one (keyed by the
-// front end's ring), or `plan.source` opened and keyed here.
+// The run's source for a whole-disc output of `scope`: the held one, or `plan.source`
+// opened here, under the front end's `ring` when it gave one.
 fn whole_source<'a>(
     plan: &Plan,
     held: Option<Held<'a>>,
     scope: libfreemkv::keys::KeyScope,
+    ring: Option<&libfreemkv::keys::KeyRing>,
     sources: &libfreemkv::KeySourceFactory,
     halt: &libfreemkv::Halt,
     sink: &dyn Sink,
@@ -416,7 +429,7 @@ fn whole_source<'a>(
         Some(Held::Session(_) | Held::Title { .. }) => Err(libfreemkv::Error::StreamUrlInvalid {
             url: plan.dest.clone(),
         }),
-        None => open(plan, scope, sources, halt, sink).map(|o| Source::Opened(Box::new(o))),
+        None => open(plan, scope, ring, sources, halt, sink).map(|o| Source::Opened(Box::new(o))),
     }
 }
 
@@ -445,7 +458,8 @@ fn image(
         locked,
         ..
     } = with;
-    let mut source = whole_source(plan, held, scope, sources, halt, sink)?;
+    let ring = keys.as_ref().filter(|_| !plan.raw);
+    let mut source = whole_source(plan, held, scope, ring, sources, halt, sink)?;
     // The image and its mapfile are held under `<image>.lock` for the whole write (stop
     // design §2.5); a null read test writes nothing to guard.
     let lock = match null || locked {
@@ -567,7 +581,7 @@ fn tree(
     }
     let scope = libfreemkv::keys::KeyScope::WholeDisc;
     let RunWith { keys, held, .. } = with;
-    let mut source = whole_source(plan, held, scope, sources, halt, sink)?;
+    let mut source = whole_source(plan, held, scope, keys.as_ref(), sources, halt, sink)?;
     sink.event(&Event::Phase { name: "extract" });
     let mut out = libfreemkv::io::TreeSink::create(path, plan.force)?;
     type Extracted = crate::Result<libfreemkv::ExtractResult>;
