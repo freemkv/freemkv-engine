@@ -43,15 +43,23 @@ struct PatchRecoverySink<'a> {
     halt: &'a libfreemkv::halt::Halt,
     /// Buffers the consumer handed back, so a span's copy reuses one.
     pool: &'a super::BufPool,
+    /// A Stop dropped an item: what follows is dropped too, or a span could go without its count.
+    dropped: bool,
 }
 
 impl PatchRecoverySink<'_> {
-    fn send(&self, item: PatchItem) -> Result<()> {
+    fn send(&mut self, item: PatchItem) -> Result<()> {
+        if self.dropped {
+            return Ok(());
+        }
         match super::send_bounded(self.pipe, item, self.halt) {
             Ok(()) => Ok(()),
             // Ok on halt: not written, the mapfile keeps it bad (only the in-memory
             // set drops it); the chain ends Halted. An Err would fail a Stop.
-            Err(super::SendStall::Halted) => Ok(()),
+            Err(super::SendStall::Halted) => {
+                self.dropped = true;
+                Ok(())
+            }
             Err(stall) => Err(stall.into_error()),
         }
     }
@@ -1323,6 +1331,7 @@ impl PatchCtx<'_, '_> {
             pipe: self.pipe,
             halt: &pass_halt,
             pool: self.pool,
+            dropped: false,
         };
 
         let bad_before = bad.total_len();

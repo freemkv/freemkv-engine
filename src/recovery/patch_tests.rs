@@ -1905,3 +1905,72 @@ fn one_lost_reply_after_a_reset_does_not_end_the_same_disc_s_pass() {
     r.expect("the same disc");
     assert!(bad.is_empty(), "{bad:?}");
 }
+
+// A Stop that drops the count of undecryptable units must drop their data too: kept without its
+// count, the unit would read as good for ever.
+#[test]
+fn a_count_dropped_by_a_stop_takes_its_data_with_it() {
+    use crate::recovery::{BufPool, send_bounded, stall_fixtures::Gate};
+    use libfreemkv::io::pipeline::WRITE_THROUGH_DEPTH;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct Gated {
+        gate: Gate,
+        taken: Arc<AtomicUsize>,
+        recovered: Arc<AtomicUsize>,
+    }
+    impl Sink<PatchItem> for Gated {
+        type Output = PatchSummary;
+        fn apply(&mut self, item: PatchItem) -> std::result::Result<Flow, Error> {
+            self.taken.fetch_add(1, Ordering::SeqCst);
+            self.gate.wait();
+            if matches!(item, PatchItem::Recovered { .. }) {
+                self.recovered.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(Flow::Continue)
+        }
+        fn close(self) -> std::result::Result<PatchSummary, Error> {
+            Ok(PatchSummary {
+                stats: MapStats::default(),
+                blanked: 0,
+            })
+        }
+    }
+    let wait_for = |n: &AtomicUsize, want: usize| {
+        let t0 = Instant::now();
+        while n.load(Ordering::SeqCst) < want {
+            assert!(t0.elapsed() < Duration::from_secs(10), "the consumer hangs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    let gate = Gate::shut();
+    let (taken, recovered) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+    let consumer = Gated {
+        gate: gate.clone(),
+        taken: taken.clone(),
+        recovered: recovered.clone(),
+    };
+    let pipe = Pipeline::spawn(WRITE_THROUGH_DEPTH, consumer).expect("spawn consumer");
+    let halt = libfreemkv::halt::Halt::new();
+    // One item in the consumer's hands, one filling the queue.
+    for _ in 0..2 {
+        assert!(send_bounded(&pipe, PatchItem::Publish, &halt).is_ok());
+        wait_for(&taken, 1);
+    }
+    halt.cancel();
+    let pool = BufPool::new(1, 0);
+    let mut sink = PatchRecoverySink {
+        pipe: &pipe,
+        halt: &halt,
+        pool: &pool,
+        dropped: false,
+    };
+    assert!(sink.blanked(1).is_ok());
+    gate.open();
+    wait_for(&taken, 2);
+    assert!(sink.recovered(0, &[0; 2048]).is_ok());
+    pipe.finish().expect("the consumer ends");
+    assert_eq!(recovered.load(Ordering::SeqCst), 0);
+}

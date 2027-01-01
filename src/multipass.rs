@@ -1030,7 +1030,8 @@ pub(crate) fn output_hung(e: &libfreemkv::Error) -> bool {
 }
 
 // What a resumed sweep keeps of `map`, as `sweep_linked` decides it: nothing when it starts over
-// (another disc or size, no image left), and of a cut image only what it still holds.
+// (another disc or size, an image gone or cut below MIN_CUT_IMAGE), and of a cut image only what
+// it still holds.
 fn resumed_progress(
     map: &Mapfile,
     disc: &libfreemkv::Disc,

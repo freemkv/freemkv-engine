@@ -1287,7 +1287,8 @@ fn sweep_linked(
                     resume = false;
                 } else {
                     // The map claims progress the image no longer holds. The producer only re-reads
-                    // NonTried, so the lost part becomes NonTried; with no sector left, start over.
+                    // NonTried, so the lost part becomes NonTried; with less than MIN_CUT_IMAGE left,
+                    // start over.
                     let total = existing.total_size();
                     let image = image_state(path, total)?;
                     let claims_progress = existing.stats().bytes_nontried != total;
