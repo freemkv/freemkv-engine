@@ -2019,3 +2019,138 @@ fn a_scoped_multipass_run_over_a_cut_image_reads_it_again() {
     let second = pass(Damage::None);
     assert_eq!(second.bytes_pending, 0, "{second:?}");
 }
+
+// A run that reads an image without opening it says so when its mapfile does not load.
+#[test]
+fn a_title_run_that_opens_nothing_warns_of_an_unreadable_mapfile() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "src.iso");
+    let source = format!("iso://{}", iso.display());
+    for bad in [false, true] {
+        if bad {
+            std::fs::write(crate::mapfile_path_for(&iso), "not a mapfile\n").unwrap();
+        }
+        for (raw, scheme, want) in [(true, "m2ts", "MuxEmpty"), (false, "mkv", "ok")] {
+            let out = dir.path().join(format!("o.{scheme}"));
+            let p = Plan {
+                titles: Selection::Titles(vec![0]),
+                raw,
+                ..plan(&source, &format!("{scheme}://{}", out.display()))
+            };
+            let with = RunWith {
+                keys: (!raw).then(|| held_keys(&fx, &source)),
+                ..with(factory(&[(Answer::Keydb, &[K1])], &Calls::default()))
+            };
+            let sink = Recorder::default();
+            let r = run_with(&p, with, &sink);
+            assert_eq!(verdict(r), want, "bad map {bad}, raw {raw}");
+            let lines = sink.lines(crate::Level::Warn);
+            let warned = lines.iter().any(|l| l.contains("mapfile"));
+            assert_eq!(warned, bad, "raw {raw}: {lines:?}");
+        }
+    }
+}
+
+// An open of `iso` with the caller's scan `disc`, up to its keys.
+fn probe_with(iso: &std::path::Path, disc: libfreemkv::Disc) -> crate::Result<()> {
+    let opts = crate::OpenImageOptions {
+        disc: Some(disc),
+        ..crate::OpenImageOptions::known(libfreemkv::keys::KeyRing::none())
+    };
+    let src = crate::ImageSource::Iso(iso.to_path_buf());
+    crate::image::probe_image(&src, opts).map(|_| ())
+}
+
+fn disc_mismatch(r: &crate::Result<()>) -> bool {
+    matches!(
+        r,
+        Err(libfreemkv::Error::MapfileInvalid {
+            kind: "disc-mismatch"
+        })
+    )
+}
+
+// The scan hashes whichever key file it can: an HD DVD's `VTKF*.AACS`, or a BD's duplicate
+// when that is the only copy. Another disc's image holds no file with that hash.
+#[test]
+fn an_image_opens_with_its_discs_scan_whichever_key_file_names_it() {
+    let fx = bd_image(&[Some(K1)], 1);
+    for (hddvd, key_file) in [
+        (true, "AACS/VTKF000.AACS"),
+        (false, "AACS/DUPLICATE/Unit_Key_RO.inf"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("disc");
+        if hddvd {
+            hddvd_folder(&folder);
+        } else {
+            duplicate_only_folder(&fx, &folder);
+        }
+        let iso = dir.path().join("a.iso");
+        iso_of_folder(&folder, &iso);
+        let src = crate::ImageSource::Iso(iso.clone());
+        let scan = || crate::scan_image(&src).unwrap().0;
+        assert!(scan().intrinsic_id().is_some(), "{key_file}");
+        probe_with(&iso, scan()).unwrap_or_else(|e| panic!("{key_file}: {e:?}"));
+        let path = folder.join(key_file);
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let other = dir.path().join("b.iso");
+        iso_of_folder(&folder, &other);
+        let r = probe_with(&other, scan());
+        assert!(disc_mismatch(&r), "{key_file}: {r:?}");
+    }
+}
+
+// The engine's decrypted image names its `AACS` folder `SCAA`: it still opens with the scan
+// of the disc it came from, and muxes as the encrypted image does.
+#[test]
+fn a_decrypted_image_opens_with_the_scan_of_its_disc() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = tempfile::tempdir().unwrap();
+    let src = fx.write(dir.path(), "src.iso");
+    let dst = dir.path().join("out.iso");
+    let p = plan(
+        &format!("iso://{}", src.display()),
+        &format!("iso://{}", dst.display()),
+    );
+    let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+    run_with(&p, with(f), &crate::NoopSink).expect("the image copies");
+    let mut out = libfreemkv::FileSectorSource::open(&dst).unwrap();
+    let fs = libfreemkv::read_filesystem(&mut out).unwrap();
+    assert!(fs.find_dir("/AACS").is_none());
+
+    let scan = || bd_image(&[Some(K1), Some(K2)], 2).disc;
+    probe_with(&dst, scan()).expect("the disc's own decrypted image");
+    let mut other = scan();
+    other.aacs.as_mut().unwrap().disc_hash = format!("0x{}", "00".repeat(20));
+    let r = probe_with(&dst, other);
+    assert!(disc_mismatch(&r), "{r:?}");
+
+    let scope = libfreemkv::keys::KeyScope::Titles(vec![0, 1]);
+    let keydb = [(Answer::Keydb, &[K1, K2][..])];
+    let set = crate::test_fixtures::resolve(&fx, scope.clone(), &keydb, &Calls::default()).unwrap();
+    let mux = |iso: &std::path::Path, to: &std::path::Path| {
+        let opts = crate::OpenImageOptions {
+            disc: Some(scan()),
+            scope: Some(scope.clone()),
+            ..crate::OpenImageOptions::known(set.clone())
+        };
+        let source = crate::ImageSource::Iso(iso.to_path_buf());
+        let opened = crate::open_image_with(&source, opts).expect("opens");
+        let dest = |i: usize| format!("mkv://{}", to.join(format!("t{i}.mkv")).display());
+        let titles = crate::remux::MuxPlan::new(vec![0, 1]);
+        let r = crate::mux_image_titles(&opened, &titles, &dest, &crate::NoopSink);
+        assert_eq!(r, crate::RipOutcome::Ok { titles_written: 2 });
+    };
+    let got = tempfile::tempdir().unwrap();
+    let want = tempfile::tempdir().unwrap();
+    mux(&dst, got.path());
+    mux(&src, want.path());
+    for t in ["t0.mkv", "t1.mkv"] {
+        let bytes = |d: &std::path::Path| std::fs::read(d.join(t)).unwrap();
+        assert!(bytes(got.path()) == bytes(want.path()), "{t}");
+    }
+}

@@ -1462,3 +1462,42 @@ fn input_options_carry_the_title_index_and_selection() {
     assert_eq!(input.title_index, Some(3));
     assert_eq!(input.selection, selection);
 }
+
+// A VID the caller gave beside a seed that covers the open is used when a later title needs
+// a key; an all-zero one is no VID and leaves the seed's.
+#[test]
+fn a_vid_given_with_a_covering_seed_reaches_the_top_up() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = tempfile::tempdir().unwrap();
+    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
+    let seed = |vid| {
+        let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+        let opts = libfreemkv::keys::AcquireOptions {
+            vid,
+            ..Default::default()
+        };
+        KeyRing::acquire_for_disc(
+            &fx.disc,
+            &mut fx.source(),
+            KeyScope::Titles(vec![0]),
+            &f,
+            opts,
+            &libfreemkv::Ctx::default(),
+        )
+        .unwrap()
+        .keys
+    };
+    for (seed_vid, given) in [(None, VID), (Some(VID), [0; 16])] {
+        let calls = Calls::default();
+        let f = factory(&[(Answer::OnlineNeedsVid, &[K2])], &calls);
+        let opts = OpenImageOptions {
+            vid: Some(given),
+            ..OpenImageOptions::seeded(f, seed(seed_vid))
+        };
+        let opened = open_image_with(&src, opts).unwrap();
+        assert_eq!(calls.len(), 0, "the seed covers the open");
+        let keys = opened.keys_for(&[1], None).expect("keyed with the VID");
+        assert!(keys.covers(&KeyScope::Titles(vec![1])));
+        assert_eq!(calls.all().last().unwrap().vid, Some(VID));
+    }
+}

@@ -1113,7 +1113,10 @@ fn staged_copy_speed_comes_from_the_speed_estimator() {
     ticks.retain(|t| t.pass == "copy");
     assert!(!ticks.is_empty(), "the copy reports its progress");
     assert_eq!(ticks[0].speed_bps, 0, "one sample is no speed yet");
-    assert!(ticks.iter().all(|t| t.speed_bps <= 1024 << 20), "{ticks:?}");
+    assert!(
+        ticks.iter().all(|t| t.speed_bps <= 16384 << 20),
+        "{ticks:?}"
+    );
 }
 
 // A remux's TitleDone carries the title's verdict as `mux_image_titles` reports it: an
@@ -1912,7 +1915,10 @@ fn a_refusal_with_no_planned_title_starts_no_title() {
         &events,
     );
     assert!(matches!(out, RipOutcome::Failed { title_index: 3, .. }));
-    assert_eq!(*events.0.lock().unwrap(), ["start:3", "done:3:false"]);
+    assert_eq!(
+        *events.0.lock().unwrap(),
+        ["start:3", "done:3:false", "failed:3"]
+    );
 }
 
 // The job's default audio language, as the user typed it, decides which track of the MKV is
@@ -2258,4 +2264,130 @@ fn a_remux_keeps_only_the_streams_asked_for() {
         let want: &[&str] = if german { &["eng", "deu"] } else { &["eng"] };
         assert_eq!(tracks, want, "{n}");
     }
+}
+
+// Primitives that publish by hard link where the unlink of the landing then fails, as on a
+// share without a no-replace rename: the landing stays under its own name.
+struct LinkIo;
+impl RemuxIo for LinkIo {
+    fn publish(&self, landing: &Path, target: &Path) -> io::Result<()> {
+        std::fs::hard_link(landing, target)
+    }
+    fn sync(&self, f: &std::fs::File, h: &Halt, p: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
+        OsRemuxIo.sync(f, h, p)
+    }
+    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
+        OsRemuxIo.open_read(path)
+    }
+    fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
+        OsRemuxIo.create_new(path)
+    }
+    fn timing(&self) -> RemuxTiming {
+        RemuxTiming::default()
+    }
+}
+
+#[test]
+fn a_landing_left_by_a_linking_publish_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = mkv(600.0, Some(598), 2);
+    for staged in [false, true] {
+        let target = dir.path().join(format!("Movie-{staged}.mkv"));
+        let local = dir.path().join(format!("{staged}.mkv.partial"));
+        let sink = Events::default();
+        let halt = EngineHalt::new(&Halt::new(), None).with_sink(&sink);
+        let j = job(target.clone(), false);
+        let stage = staged.then_some(local.as_path());
+        let mux = writes(new.clone(), true);
+        land_verified(&j, 0, &title(600.0), &sink, &halt, &LinkIo, stage, mux).expect("published");
+        assert_eq!(std::fs::read(&target).unwrap(), new, "staged {staged}");
+        assert!(!partial_path(&target).exists(), "staged {staged}");
+        assert!(!local.exists(), "staged {staged}");
+    }
+}
+
+// The target may appear while a remux waits for the lock: refused before the mux.
+#[test]
+fn a_target_that_appeared_during_the_lock_wait_is_refused_before_the_mux() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("Movie.mkv");
+    std::fs::write(&target, b"theirs").unwrap();
+    let mut muxed = false;
+    let mux = writes(mkv(600.0, Some(598), 2), true);
+    let j = job(target.clone(), false);
+    let e = land(&j, 0, &title(600.0), &Events::default(), |dest| {
+        muxed = true;
+        mux(dest)
+    })
+    .unwrap_err();
+    let code = libfreemkv::error::E_REMUX_TARGET_EXISTS;
+    assert_eq!(crate::error_code(&e), Some(code), "{e}");
+    assert!(!muxed, "the title was muxed before the refusal");
+    assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+    assert!(!partial_path(&target).exists());
+    assert!(!libfreemkv::io::artifact_lock::lock_path(&target).exists());
+}
+
+// A replacing remux of a stage that names `target` another way: refused before the mux, the
+// target (`old`, or absent) as it was.
+fn assert_stage_alias_refused(target: &Path, staged: &Path, old: Option<&[u8]>) {
+    let sink = Events::default();
+    let halt = EngineHalt::new(&Halt::new(), None).with_sink(&sink);
+    let mut muxed = false;
+    let mux = |dest: &str| -> io::Result<libfreemkv::MuxOutcome> {
+        muxed = true;
+        let path = dest.strip_prefix("mkv://").unwrap();
+        std::fs::write(path, mkv(600.0, Some(598), 2))?;
+        Ok(outcome(true))
+    };
+    let j = job(target.to_path_buf(), true);
+    let title = title(600.0);
+    let e = land_verified(&j, 0, &title, &sink, &halt, &OsRemuxIo, Some(staged), mux).unwrap_err();
+    let row = staged.display();
+    let code = libfreemkv::error::E_REMUX_STAGING_INVALID;
+    assert_eq!(crate::error_code(&e), Some(code), "{row}: {e}");
+    assert!(!muxed, "{row}");
+    assert_eq!(std::fs::read(target).ok().as_deref(), old, "{row}");
+    assert!(!partial_path(target).exists(), "{row}");
+    assert!(
+        !libfreemkv::io::artifact_lock::lock_path(target).exists(),
+        "{row}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staging_path_naming_the_target_through_a_link_is_refused() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, link) = (dir.path().join("lib"), dir.path().join("link"));
+    std::fs::create_dir(&lib).unwrap();
+    symlink(&lib, &link).unwrap();
+    let target = lib.join("Movie.mkv");
+    std::fs::write(&target, b"old").unwrap();
+    assert_stage_alias_refused(&target, &link.join("Movie.mkv"), Some(b"old"));
+    std::fs::remove_file(&target).unwrap();
+    assert_stage_alias_refused(&target, &link.join("Movie.mkv"), None);
+    std::fs::write(&target, b"old").unwrap();
+    assert_stage_alias_refused(&target, &link.join("Movie.mkv.partial"), Some(b"old"));
+    let stage = dir.path().join("stage");
+    std::fs::create_dir(&stage).unwrap();
+    let staged = stage.join("x.mkv");
+    std::fs::write(&staged, b"old").unwrap();
+    let linked = lib.join("L.mkv");
+    symlink(&staged, &linked).unwrap();
+    assert_stage_alias_refused(&linked, &staged, Some(b"old"));
+}
+
+// Only a case-insensitive folder makes these one file; elsewhere there is nothing to check.
+#[test]
+fn a_staging_path_in_another_letter_case_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("probe"), b"").unwrap();
+    if !dir.path().join("PROBE").exists() {
+        return;
+    }
+    let target = dir.path().join("Movie.mkv");
+    std::fs::write(&target, b"old").unwrap();
+    assert_stage_alias_refused(&target, &dir.path().join("movie.mkv"), Some(b"old"));
 }

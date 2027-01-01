@@ -545,3 +545,89 @@ fn a_titles_only_set_does_not_key_an_image() {
         assert_eq!(pf, Preflight::Ready, "{dest}");
     }
 }
+
+// `null://` from a drive reads the whole disc, so its keys must cover the whole disc; from
+// an image it is a title mux to the bit bucket.
+#[test]
+fn a_drive_read_test_needs_the_whole_disc_keyed() {
+    use crate::test_fixtures::{Answer, Calls, K1, bd_image, resolve};
+    let fx = bd_image(&[Some(K1)], 1);
+    let set = |scope| resolve(&fx, scope, &[(Answer::Keydb, &[K1])], &Calls::default()).unwrap();
+    let titles = set(libfreemkv::keys::KeyScope::Titles(vec![0]));
+    let whole = set(libfreemkv::keys::KeyScope::WholeDisc);
+    let drive = Job::new("disc:///dev/sg0", "null://");
+    let pf = preflight(&fx.disc, &drive.clone().with_keys(titles.clone()));
+    assert!(
+        pf.reasons().iter().any(|r| r.key == "encrypted-no-key"),
+        "{pf:?}"
+    );
+    assert_eq!(
+        preflight(&fx.disc, &drive.with_keys(whole)),
+        Preflight::Ready
+    );
+    let image = Job::new("iso://x.iso", "null://").with_keys(titles);
+    assert_eq!(preflight(&fx.disc, &image), Preflight::Ready);
+}
+
+// An image or folder run copies every title and stream: no stream or episode choice blocks
+// it, while a title rip with the same choice is blocked.
+#[test]
+fn an_image_or_folder_job_ignores_the_title_choices() {
+    let disc = disc_with_titles(vec![title_with_audio(&["eng"]), title_with_audio(&["eng"])]);
+    let jobs = |dest: &str| {
+        let job = Job::new("iso://x.iso", dest);
+        let audio = |f| job.clone().with_audio(f);
+        let mut episodes = job.clone();
+        episodes.selection = Selection::Episodes;
+        [
+            audio(StreamFilter::Langs(vec!["jpn".into()])),
+            audio(StreamFilter::Langs(vec!["Klingonish".into()])),
+            audio(StreamFilter::Indices(vec![9])),
+            episodes,
+        ]
+    };
+    for dest in ["iso:///o.iso", "dir:///o"] {
+        for job in jobs(dest) {
+            assert_eq!(preflight(&disc, &job), Preflight::Ready, "{job:?}");
+        }
+    }
+    for job in jobs("mkv:///o.mkv") {
+        assert!(!preflight(&disc, &job).is_ready(), "{job:?}");
+    }
+}
+
+// Forensic keys still Pending block only a title that reads the forensic clip.
+#[test]
+fn a_pending_forensic_clip_blocks_only_the_titles_that_read_it() {
+    use crate::test_fixtures::{
+        Answer, Calls, Damage, Drive, F1, F2, K1, K2, fmts_factory, fmts_image,
+    };
+    use libfreemkv::keys::{KeyRing, KeyScope};
+    let fx = fmts_image();
+    let (clip, _) = fx.img.files[1];
+    let drive = Drive::new(&fx.img.image);
+    drive.set(Damage::Range(clip, clip + 16 * 3));
+    let f = fmts_factory(&[(Answer::Keydb, &[K1, K2])], &[F1, F2], &Calls::default());
+    let pending = KeyRing::acquire_for_disc(
+        &fx.disc,
+        &mut drive.clone(),
+        KeyScope::Titles(vec![0, 1]),
+        &f,
+        Default::default(),
+        &libfreemkv::Ctx::default(),
+    )
+    .unwrap()
+    .keys;
+    assert!(pending.forensic_pending());
+    let job = |title| {
+        let mut job = Job::new("iso://x.iso", "mkv:///o.mkv").with_keys(pending.clone());
+        job.selection = Selection::Titles(vec![title]);
+        job
+    };
+    assert_eq!(preflight(&fx.disc, &job(0)), Preflight::Ready);
+    let pf = preflight(&fx.disc, &job(1));
+    assert!(
+        pf.reasons().iter().any(|r| r.key == "encrypted-no-key"),
+        "{pf:?}"
+    );
+}

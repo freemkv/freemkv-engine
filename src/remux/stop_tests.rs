@@ -1383,3 +1383,52 @@ fn a_staged_copy_reports_speed_and_time_left() {
     let _ = run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux);
     assert!(sink.0.load(Ordering::SeqCst));
 }
+
+// Sync and verify report a speed, and sync a time left: a front end reads 0 as a stall.
+// Verify reads only the header and the index, so it has no time left.
+#[test]
+fn remux_sync_and_verify_report_their_speed() {
+    #[derive(Default)]
+    struct Rates(Mutex<Vec<crate::sink::Progress>>);
+    impl Sink for Rates {
+        fn progress(&self, p: &crate::sink::Progress) {
+            self.0.lock().unwrap().push(p.clone());
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("Movie.mkv");
+    let healthy = SyncPlan {
+        pieces: 40,
+        gap: Duration::from_millis(20),
+        stall_at: None,
+        stop: None,
+    };
+    let slow = ReadPlan {
+        chunk: 8,
+        delay: Duration::from_millis(15),
+        block_after: None,
+    };
+    let rio = FakeIo::new(healthy, slow);
+    let rates = Rates::default();
+    // Bytes past the segment are ignored by verify; they make the sync's rate measurable.
+    let mut bytes = good();
+    bytes.resize(64 << 10, 0);
+    run(&target, &rates, &Halt::new(), &rio, writes(bytes, true)).unwrap();
+    let ticks = rates.0.lock().unwrap();
+    assert!(
+        ticks
+            .iter()
+            .any(|p| p.pass == "sync" && p.speed_bps > 0 && p.eta_secs.is_some()),
+        "{ticks:?}"
+    );
+    assert!(
+        ticks.iter().any(|p| p.pass == "verify" && p.speed_bps > 0),
+        "{ticks:?}"
+    );
+    assert!(
+        ticks
+            .iter()
+            .all(|p| p.pass != "verify" || p.eta_secs.is_none()),
+        "{ticks:?}"
+    );
+}

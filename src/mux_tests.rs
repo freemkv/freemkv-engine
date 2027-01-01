@@ -1394,3 +1394,34 @@ fn mux_start_line_omits_an_unknown_size() {
         format!(" (~{})", human_bytes(2_205_064_145))
     );
 }
+
+// A close flush carries a speed and time left once two of its events are apart.
+#[test]
+fn a_close_flush_reports_its_speed() {
+    let sink = RecordingSink::default();
+    with_mux_watcher(&sink, "mkv:///o.mkv", |ctx| {
+        let durable = |bytes| {
+            ctx.events.event(&libfreemkv::Event::BytesDurable {
+                bytes,
+                total: 4 << 20,
+            });
+        };
+        durable(1 << 20);
+        assert!(
+            wait_for(5, || sink.ticks.lock().unwrap().len() == 1),
+            "the first flush event did not reach the sink"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        durable(2 << 20);
+        assert!(
+            wait_for(5, || sink.ticks.lock().unwrap().len() == 2),
+            "the second flush event did not reach the sink"
+        );
+    });
+    let ticks = sink.ticks.lock().unwrap();
+    assert!(
+        ticks[1].speed_bps > 0 && ticks[1].eta_secs.is_some(),
+        "{:?}",
+        ticks[1]
+    );
+}

@@ -584,3 +584,30 @@ fn a_recovery_ended_by_a_dead_drive_says_so() {
         assert_eq!(sink.warnings.load(Ordering::SeqCst), said);
     }
 }
+
+// A pass between files runs far past an optical drive's rate, so its speed is shown; a
+// sweep's stays capped, as a mapfile replay would otherwise show.
+#[test]
+fn a_folder_extraction_faster_than_a_gib_a_second_shows_its_speed() {
+    use libfreemkv::progress::PassKind;
+    #[derive(Default)]
+    struct Speeds(std::sync::Mutex<Vec<u64>>);
+    impl Sink for Speeds {
+        fn progress(&self, p: &Progress) {
+            self.0.lock().unwrap().push(p.speed_bps);
+        }
+    }
+    for (kind, name, want) in [
+        (PassKind::Extract, "extract", 2560),
+        (PassKind::Sweep, "sweep", 1024),
+    ] {
+        let sink = Speeds::default();
+        let bridge = ProgressBridge::new(&sink);
+        let t0 = std::time::Instant::now();
+        for (secs, done) in [(0, 0), (10, 25u64 << 30)] {
+            bridge.report_at(t0 + std::time::Duration::from_secs(secs), &tick(kind, done));
+        }
+        let last = *sink.0.lock().unwrap().last().unwrap();
+        assert_eq!(last >> 20, want, "{name}");
+    }
+}
