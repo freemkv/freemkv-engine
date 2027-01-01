@@ -215,7 +215,7 @@ impl MapStats {
 // Revokes a `Mapfile`'s right to write its path, so an ABANDONED writer thread (see
 // `super::finish_bounded`) can't rewrite the file from a stale snapshot after a resume.
 #[derive(Clone)]
-pub(crate) struct MapfileDisown(Arc<AtomicBool>, PathBuf, Arc<Mutex<MapStats>>);
+pub(crate) struct MapfileDisown(Arc<AtomicBool>, PathBuf, Arc<Mutex<(MapStats, u64)>>);
 
 impl MapfileDisown {
     /// Revoke the mapfile's right to write. Idempotent, and safe to call
@@ -232,7 +232,12 @@ impl MapfileDisown {
     /// The counts of the map as its file last held its runs, in the pass's own scope
     /// ([`Mapfile::note_saved`]). Never more than the file holds.
     pub(crate) fn saved_stats(&self) -> MapStats {
-        *self.2.lock().unwrap_or_else(PoisonError::into_inner)
+        self.2.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// The undecryptable units of that same saved map.
+    pub(crate) fn saved_blanked(&self) -> u64 {
+        self.2.lock().unwrap_or_else(PoisonError::into_inner).1
     }
 }
 
@@ -314,9 +319,9 @@ pub struct Mapfile {
     /// [`canonical`] of `path`, resolved at the first save or handle: at the start of a pass,
     /// while the output still answers.
     listed_as: OnceLock<PathBuf>,
-    /// `stats()` as of the last save, load or [`Mapfile::note_saved`]: what
-    /// [`MapfileDisown::saved_stats`] gives.
-    saved: Arc<Mutex<MapStats>>,
+    /// `stats()` and the blanked count as of the last save, load or [`Mapfile::note_saved`]: what
+    /// [`MapfileDisown`] gives.
+    saved: Arc<Mutex<(MapStats, u64)>>,
     /// See [`Mapfile::damage_epoch`].
     damage_epoch: u64,
     /// How many times this mapfile reached disk (tests and benches count persists).
@@ -983,7 +988,7 @@ impl Mapfile {
 
     // The counts a Stop falls back on are this map's as it stands: the file holds the same runs.
     pub(crate) fn note_saved(&self) {
-        *self.saved.lock().unwrap_or_else(PoisonError::into_inner) = self.stats();
+        *self.saved.lock().unwrap_or_else(PoisonError::into_inner) = (self.stats(), self.blanked);
     }
 
     fn write_to_disk(&self) -> io::Result<()> {

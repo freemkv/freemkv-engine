@@ -209,8 +209,6 @@ fn settle(
 // an `Err` before this is built, so it never carries a fsync-error field.
 pub(super) struct PatchSummary {
     pub stats: MapStats,
-    /// The map's count of units that could not be decrypted.
-    pub blanked: u64,
 }
 
 // Consumer-side of the patch pipeline. Owns the ISO writeback file and the mapfile, and
@@ -409,7 +407,6 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
         self.republish(true);
         Ok(PatchSummary {
             stats: self.map.stats(),
-            blanked: self.map.blanked(),
         })
     }
 }
@@ -1793,7 +1790,6 @@ fn patch_linked(
     // snapshot lets producer callbacks read consumer effects. Disown taken
     // BEFORE the move so abandoned teardown can still stop a stale mapfile write.
     let map_disown = map.disown_handle();
-    let prior_blanked = map.blanked();
     let (mut sink, shared) = PatchSink::new(
         path,
         map,
@@ -1886,17 +1882,13 @@ fn patch_linked(
     // `Pipeline::finish` once hung joining a wedged consumer and swallowed a halt.
     let consumer_failed = pipe.consumer_failed();
     let mut finish_result = super::finish_bounded_disowning(pipe, &finish_halt, &map_disown);
-    super::note_hung_output(&finish_result, halt);
+    super::note_teardown(&finish_result, &map_disown, halt);
     if let Some(stats) = super::saved_at_stop(&finish_result, &finish_halt, &map_disown) {
-        finish_result = Ok(PatchSummary {
-            stats,
-            blanked: prior_blanked,
-        });
+        finish_result = Ok(PatchSummary { stats });
         state.halted = true;
     }
     let summary = settle(run_result, finish_result, consumer_failed)?;
     halt.note_retryable(summary.stats.less(&state.outside).bytes_retryable);
-    halt.note_blanked(summary.blanked);
     // `close` published the final state: end the pass's bar on it.
     if work_total > 0 && !state.halted && !state.wedged_exit {
         let title = super::progress_title(disc, main_title);

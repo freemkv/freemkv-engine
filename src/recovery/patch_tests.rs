@@ -1933,7 +1933,6 @@ fn a_count_dropped_by_a_stop_takes_its_data_with_it() {
         fn close(self) -> std::result::Result<PatchSummary, Error> {
             Ok(PatchSummary {
                 stats: MapStats::default(),
-                blanked: 0,
             })
         }
     }
