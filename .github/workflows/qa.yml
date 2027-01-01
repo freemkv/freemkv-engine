@@ -60,10 +60,11 @@ jobs:
 
   # ── Name the candidate ────────────────────────────────────────────────
   #
-  # Every push to `qa` is a release candidate, so every push gets a tag:
-  # v<version>-rc<N>, N incrementing. That is the answer to "which build is on
-  # qa right now, and is it the one I tested?" — a question that otherwise gets
-  # answered from memory.
+  # Each run on `qa` names its candidate v<version>-rc<N>, N incrementing. A push
+  # replaced by a newer one while its run was pending gets no tag (see
+  # `concurrency` above). That is the answer to "which build is on qa right now,
+  # and is it the one I tested?" — a question that otherwise gets answered from
+  # memory.
   #
   # This runs FIRST and does not depend on the gates, deliberately. A red
   # candidate needs a name more than a green one does: "rc3 failed
@@ -174,10 +175,10 @@ jobs:
         shell: bash
         working-directory: freemkv-engine
 
-  # Windows compiles the tests but does not run them, matching the policy
-  # ci.yml already set. The value here is codegen: the #[cfg(windows)] halves
-  # of the SCSI transport and platform layers compile on no other runner, so
-  # without this they are first built at release time.
+  # Windows compiles the tests but does not run them, and ci.yml has no Windows
+  # job. The value here is codegen: the #[cfg(windows)] halves of the SCSI
+  # transport and platform layers compile on no other runner, so without this
+  # they are first built at release time.
   windows-build:
     needs: resolve-msrv
     # Our Macs cross-compile it when CI_NATIVE lists windows-build.
