@@ -2140,6 +2140,45 @@ fn a_title_run_that_opens_nothing_warns_of_an_unreadable_mapfile() {
     }
 }
 
+// The mapfile stops loading while the image is scanned for it: the copy read before decides.
+#[test]
+fn a_title_run_judges_by_the_mapfile_it_read_before_its_scan() {
+    use crate::image::scan_hook::{self, At};
+    let fx = bd_image(&[Some(K1)], 1);
+    for unread in [None, Some(fx.clip(0).0 + 3)] {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = fx.write(dir.path(), "src.iso");
+        let source = format!("iso://{}", iso.display());
+        let keys = held_keys(&fx, &source);
+        staged_to_title_0(&fx, &iso, unread);
+        let sidecar = crate::mapfile_path_for(&iso);
+        scan_hook::set(move |at| {
+            if at == At::Done {
+                std::fs::write(&sidecar, "not a mapfile\n").unwrap();
+            }
+        });
+        let out = dir.path().join("o.mkv");
+        let p = Plan {
+            titles: Selection::Titles(vec![0]),
+            ..plan(&source, &format!("mkv://{}", out.display()))
+        };
+        let run = RunWith {
+            keys: Some(keys),
+            ..with(factory(&[(Answer::Keydb, &[K1])], &Calls::default()))
+        };
+        let r = run_with(&p, run, &crate::NoopSink);
+        scan_hook::clear();
+        match unread {
+            None => assert_eq!(verdict(r), "ok"),
+            Some(_) => assert!(
+                matches!(r, Err(libfreemkv::Error::ImageScoped { .. })),
+                "{}",
+                verdict(r)
+            ),
+        }
+    }
+}
+
 // An open of `iso` with the caller's scan `disc`, up to its keys.
 fn probe_with(iso: &std::path::Path, disc: libfreemkv::Disc) -> crate::Result<()> {
     let opts = crate::OpenImageOptions {

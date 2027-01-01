@@ -419,6 +419,13 @@ fn a_body_that_stalls_after_the_headers_times_out() {
     server.join().unwrap();
 }
 
+#[test]
+fn a_name_lookup_has_its_own_deadline() {
+    let agent = build_agent(std::time::Duration::from_secs(10));
+    let limits = agent.config().timeouts();
+    assert_eq!(limits.resolve, Some(std::time::Duration::from_secs(30)));
+}
+
 // --- read_capped_bytes: the DoS-cap boundary itself ----------------------
 
 #[test]
@@ -1733,6 +1740,29 @@ fn a_3_d_title_is_its_3d_label() {
         _ => Err(Failure::Stop),
     });
     assert_eq!(heat.unwrap().unwrap().title, "Heat");
+}
+
+#[test]
+fn a_hyphened_3_d_is_peeled_like_3d() {
+    for label in ["AVATAR_3-D", "Avatar 3-D"] {
+        assert_eq!(query_variants(label), ["Avatar 3 D", "Avatar"], "{label}");
+        assert!(is_confident_match(label, "Avatar", 2009), "{label}");
+    }
+    assert_eq!(query_variants("ALIEN_3_3-D"), ["Alien 3 3 D", "Alien 3"]);
+    // Without the hyphen it may be part 3, and "3-D" alone is a title.
+    assert_eq!(query_variants("IRON_MAN_3_D"), ["Iron Man 3 D"]);
+    assert_eq!(query_variants("3-D"), ["3 D"]);
+    // A title that goes on after it is still the guess, for review.
+    let found = lookup_using("SPY_KIDS_3-D", |q| match q {
+        "Spy Kids 3 D" => Ok(results_for(
+            "Spy Kids 3-D: Game Over",
+            "2003-07-25",
+            "movie",
+        )),
+        "Spy Kids" => Ok(results_for("Spy Kids", "2001-03-30", "movie")),
+        _ => Err(Failure::Stop),
+    });
+    assert_eq!(found.unwrap().unwrap().title, "Spy Kids 3-D: Game Over");
 }
 
 #[test]

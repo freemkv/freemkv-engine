@@ -1026,6 +1026,32 @@ fn everyday_english_names_are_their_language() {
 }
 
 #[test]
+fn other_names_of_the_iso_639_2_list_are_their_language() {
+    for (name, code) in [
+        ("Greenlandic", "kal"),
+        ("Gaelic", "gla"),
+        ("Limburgish", "lim"),
+        ("Letzeburgesch", "ltz"),
+        ("Central Khmer", "khm"),
+        ("Navaho", "nav"),
+        ("Sepedi", "nso"),
+        ("Chichewa", "nya"),
+        ("Old Church Slavonic", "chu"),
+        ("Gwich'in", "gwi"),
+        ("tlhIngan-Hol", "tlh"),
+        ("Zazaki", "zza"),
+    ] {
+        assert_eq!(
+            canonical_language_code(name).as_deref(),
+            Some(code),
+            "{name}"
+        );
+    }
+    // A group of languages is not one.
+    assert!(!is_language_tag("Berber languages"));
+}
+
+#[test]
 fn an_extended_language_tag_names_its_specific_language() {
     let mut title = libfreemkv::DiscTitle::empty();
     title.streams = vec![audio(1, "cmn"), audio(2, "yue")];

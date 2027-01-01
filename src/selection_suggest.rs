@@ -42,6 +42,8 @@ struct Work {
     shared_calls: usize,
     #[cfg(test)]
     bitmap_words: usize,
+    #[cfg(test)]
+    alias_compares: usize,
 }
 
 impl Work {
@@ -225,9 +227,13 @@ impl SelectionModel<'_> {
             .filter(|index| !live.contains(index))
             .filter_map(|&index| {
                 let identity = self.titles[index].presentation.as_ref();
-                let of = live
-                    .iter()
-                    .find(|&&kept| self.titles[kept].presentation.as_ref() == identity)?;
+                let of = live.iter().find(|&&kept| {
+                    #[cfg(test)]
+                    {
+                        work.alias_compares += 1;
+                    }
+                    self.titles[kept].presentation.as_ref() == identity
+                })?;
                 Some(Alternate { index, of: *of })
             })
             .collect();
