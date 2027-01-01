@@ -427,6 +427,13 @@ fn probe(
     })
 }
 
+// A set for an FMTS disc without forensic keys: its segment table may not have read at the
+// drive, and the image may hold it.
+fn forensic_unseen(disc: &libfreemkv::Disc, set: &KeyRing) -> bool {
+    disc.format == libfreemkv::DiscFormat::Fmts
+        && set.status().forensic == libfreemkv::keys::ForensicState::None
+}
+
 fn key(
     probed: Probed,
     walk: &std::sync::Mutex<libfreemkv::aacs::trace::ResolutionTrace>,
@@ -449,7 +456,9 @@ fn key(
     let (set, sources, trace) = match keys {
         KeyInput::Known(set) => (known(&disc, set, &scope)?, None, Default::default()),
         KeyInput::Seeded(f, seed)
-            if covers_scope(&seed, &disc, &scope) && !seed.forensic_pending() =>
+            if covers_scope(&seed, &disc, &scope)
+                && !seed.forensic_pending()
+                && !forensic_unseen(&disc, &seed) =>
         {
             (seed, Some(f), Default::default())
         }
@@ -464,8 +473,28 @@ fn key(
                 halt,
                 walk,
             );
-            let r = r.map_err(|e| vid_needs_disc(e, vid_in_hand, sidecar.as_ref()))?;
-            (r.keys, Some(f), r.trace)
+            // A set without forensic keys that covers the scope serves on its own: only those keys
+            // were looked for.
+            let serves = covers_scope(&seed, &disc, &scope) && forensic_unseen(&disc, &seed);
+            let none = match &r {
+                Ok(r) => r
+                    .keys
+                    .forensic_pending()
+                    .then_some(libfreemkv::error::E_FMTS_KEY_MISSING),
+                Err((Error::Halted, _)) => None,
+                Err((e, _)) => Some(e.code()),
+            };
+            if let Some(code) = none.filter(|_| serves) {
+                tracing::warn!(
+                    target: "freemkv::keys",
+                    code,
+                    "no forensic keys from the image; going on with the keys from the drive"
+                );
+                (seed, Some(f), Default::default())
+            } else {
+                let r = r.map_err(|e| vid_needs_disc(e, vid_in_hand, sidecar.as_ref()))?;
+                (r.keys, Some(f), r.trace)
+            }
         }
         KeyInput::Resolve(f) => {
             let r = resolve(&disc, reader.as_mut(), &scope, &f, None, vid, halt, walk);
