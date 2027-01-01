@@ -518,3 +518,23 @@ fn numeric_batch_refuses_a_later_title_with_fewer_tracks() {
     job.selection = Selection::Titles(vec![0]);
     assert!(preflight(&disc, &job).is_ready());
 }
+
+// An image or folder output is decrypted whole, so a set keying only titles does not key it.
+#[test]
+fn a_titles_only_set_does_not_key_an_image() {
+    use crate::test_fixtures::{Answer, Calls, K1, bd_image, resolve};
+    let fx = bd_image(&[Some(K1)], 1);
+    let set = |scope| resolve(&fx, scope, &[(Answer::Keydb, &[K1])], &Calls::default()).unwrap();
+    let titles = set(libfreemkv::keys::KeyScope::Titles(vec![0]));
+    let whole = set(libfreemkv::keys::KeyScope::WholeDisc);
+    for dest in ["iso://o.iso", "dir:///o"] {
+        let job = Job::new("iso://x.iso", dest);
+        let pf = preflight(&fx.disc, &job.clone().with_keys(titles.clone()));
+        assert!(
+            pf.reasons().iter().any(|r| r.key == "encrypted-no-key"),
+            "{dest}: {pf:?}"
+        );
+        let pf = preflight(&fx.disc, &job.with_keys(whole.clone()));
+        assert_eq!(pf, Preflight::Ready, "{dest}");
+    }
+}

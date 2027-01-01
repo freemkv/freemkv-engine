@@ -245,9 +245,10 @@ fn the_key_ring_decrypts_the_extracted_files() {
     let bare = tmp.path().join("bare");
     let r = extract_tree_with(&fx.disc, &mut fx.source(), &bare, false, None, &NoopSink);
     assert!(
-        r.is_err() || clip(&bare).map_or(true, |b| b != plain),
-        "no key ring: the AACS file is not extracted decrypted"
+        matches!(r, Err(libfreemkv::Error::NoDiscKey { .. })),
+        "{r:?}"
     );
+    assert!(!bare.exists(), "nothing is written");
 }
 
 #[test]

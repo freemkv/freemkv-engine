@@ -268,7 +268,7 @@ fn parity_engine_remux_iso() {
     g.check();
 }
 
-// The decrypted folder (and the raw one, with no key set) of a keyed disc, and the key gate.
+// The decrypted folder (refused with no key set) of a keyed disc, and the key gate.
 #[test]
 fn parity_engine_extract_tree() {
     let mut g = golden("parity_engine_extract_tree");

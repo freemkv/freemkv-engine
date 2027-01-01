@@ -32,7 +32,7 @@ fn the_destination_decides_the_chain() {
     assert_eq!(plan("disc://", "mkv:///o/a.mkv").output(), Output::Titles);
 }
 
-use crate::test_fixtures::{Answer, Calls, K1, K2, bd_image, factory};
+use crate::test_fixtures::{Answer, Calls, Damage, Drive, K1, K2, bd_image, factory};
 
 fn with(f: libfreemkv::KeySourceFactory) -> RunWith<'static> {
     RunWith {
@@ -1329,5 +1329,514 @@ fn a_title_run_marks_the_asked_audio_language_default() {
         run_with(&p, with, &crate::NoopSink).expect("muxes");
         let want = [("eng".to_string(), !german), ("deu".to_string(), german)];
         assert_eq!(default_flags(&out), want, "asked for {asked:?}");
+    }
+}
+
+// A Sink recording the run's open, key and wedge events by name, and its log lines.
+#[derive(Default)]
+struct Recorder {
+    events: std::sync::Mutex<Vec<&'static str>>,
+    logs: std::sync::Mutex<Vec<(crate::Level, String)>>,
+}
+
+impl crate::Sink for Recorder {
+    fn log(&self, level: crate::Level, msg: &str) {
+        self.logs.lock().unwrap().push((level, msg.to_string()));
+    }
+    fn event(&self, e: &crate::Event<'_>) {
+        let name = match e {
+            crate::Event::Phase { name: "open" } => "open",
+            crate::Event::SourceOpened { .. } => "source",
+            crate::Event::Keys { .. } => "keys",
+            crate::Event::Recovery(crate::RecoveryEvent::PassDone { wedged: true, .. }) => "wedged",
+            _ => return,
+        };
+        self.events.lock().unwrap().push(name);
+    }
+}
+
+impl Recorder {
+    fn events(&self) -> Vec<&'static str> {
+        self.events.lock().unwrap().clone()
+    }
+    fn lines(&self, level: crate::Level) -> Vec<String> {
+        let logs = self.logs.lock().unwrap();
+        let at = logs.iter().filter(|l| l.0 == level);
+        at.map(|l| l.1.clone()).collect()
+    }
+}
+
+fn whole_disc_keys(fx: &crate::test_fixtures::Fx) -> libfreemkv::keys::KeyRing {
+    let scope = libfreemkv::keys::KeyScope::WholeDisc;
+    let keys = [(Answer::Keydb, &[K1, K2][..])];
+    crate::test_fixtures::resolve(fx, scope, &keys, &Calls::default()).expect("the keys")
+}
+
+// Writing over the image being read truncates it: refused before anything is opened.
+#[test]
+fn a_run_over_its_own_source_is_refused() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let src = fx.write(dir.path(), "src.iso");
+    let link = dir.path().join("link.iso");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&src, &link).unwrap();
+    #[cfg(not(unix))]
+    std::fs::hard_link(&src, &link).unwrap();
+    for dest in [&src, &link] {
+        for passes in [None, Some(crate::MultipassOpts::default())] {
+            let p = plan(
+                &format!("iso://{}", src.display()),
+                &format!("iso://{}", dest.display()),
+            );
+            let run = RunWith {
+                passes,
+                ..with(factory(&[(Answer::Keydb, &[K1])], &Calls::default()))
+            };
+            let r = run_with(&p, run, &crate::NoopSink);
+            let case = format!("{} {passes:?}", dest.display());
+            assert!(
+                matches!(r, Err(libfreemkv::Error::StreamUrlInvalid { .. })),
+                "{case}: {r:?}"
+            );
+            assert!(std::fs::read(&src).unwrap() == fx.img.image, "{case}");
+        }
+    }
+}
+
+// A folder source's own root and disc structure are never written over; a new file beside
+// that structure is no part of the source.
+#[test]
+fn a_run_over_a_folder_sources_own_files_is_refused() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("disc");
+    let clip = fx.write_folder(&folder);
+    let before = std::fs::read(&clip).unwrap();
+    let source = format!("dir://{}", folder.display());
+    let keyed = || with(factory(&[(Answer::Keydb, &[K1])], &Calls::default()));
+    for (dest, force) in [
+        (format!("m2ts://{}", clip.display()), false),
+        (format!("dir://{}", folder.display()), true),
+    ] {
+        let p = Plan {
+            force,
+            ..plan(&source, &dest)
+        };
+        let r = run_with(&p, keyed(), &crate::NoopSink);
+        assert!(
+            matches!(r, Err(libfreemkv::Error::StreamUrlInvalid { .. })),
+            "{dest}: {r:?}"
+        );
+        assert!(std::fs::read(&clip).unwrap() == before, "{dest}");
+    }
+    let out = folder.join("Movie.mkv");
+    let p = plan(&source, &format!("mkv://{}", out.display()));
+    run_with(&p, keyed(), &crate::NoopSink).expect("a new file beside the disc muxes");
+    assert!(out.exists());
+}
+
+// A held title with no batch size reads with the default one.
+#[test]
+fn a_held_title_with_no_batch_size_muxes() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let scanned = libfreemkv::ScannedTitle::of(&fx.disc, 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("o.mkv");
+    let p = plan("disc://", &format!("mkv://{}", out.display()));
+    let run = RunWith {
+        keys: Some(whole_disc_keys(&fx)),
+        held: Some(Held::Title {
+            reader: Box::new(fx.source()),
+            title: Box::new(scanned),
+        }),
+        title: TitleOptions::default(),
+        ..RunWith::default()
+    };
+    run_with(&p, run, &crate::NoopSink).expect("muxes");
+}
+
+// A staged scope holds with no recovery passes too: only its sectors are read, and the
+// image's mapfile records it.
+#[test]
+fn a_scoped_image_run_without_passes_reads_only_its_scope() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = tempfile::tempdir().unwrap();
+    let src = fx.write(dir.path(), "src.iso");
+    let staged = [fx.clip(0)];
+    for (n, (passes, multipass)) in [
+        (None, false),
+        (None, true),
+        (Some(crate::MultipassOpts::default()), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dst = dir.path().join(format!("{n}.iso"));
+        let p = Plan {
+            multipass,
+            ..plan(
+                &format!("iso://{}", src.display()),
+                &format!("iso://{}", dst.display()),
+            )
+        };
+        let run = RunWith {
+            passes,
+            scope: Some(&staged),
+            ..with(factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default()))
+        };
+        run_with(&p, run, &crate::NoopSink).expect("the image stages");
+        let map = crate::Mapfile::load(&crate::mapfile_path_for(&dst)).unwrap();
+        assert!(map.scope().is_some(), "{n}");
+        crate::ensure_titles_staged(&dst, &fx.disc, &[0]).expect("title 0 is staged");
+        let r = crate::ensure_titles_staged(&dst, &fx.disc, &[1]);
+        assert!(
+            matches!(r, Err(libfreemkv::Error::ImageScoped { .. })),
+            "{n}: {r:?}"
+        );
+    }
+}
+
+// One resumable pass per run over a staged scope: the sweep, then a patch pass over what it
+// left, over a scoped map and over a partly swept whole-disc one.
+#[test]
+fn a_scoped_multipass_run_patches_its_damage_on_the_next_run() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let keys = whole_disc_keys(&fx);
+    let dir = tempfile::tempdir().unwrap();
+    let staged = [fx.clip(0)];
+    let (at, _) = fx.clip(0);
+    let unread = |dst: &std::path::Path| {
+        let map = crate::Mapfile::load(&crate::mapfile_path_for(dst)).unwrap();
+        let left = map.ranges_with(&[crate::SectorStatus::NonTried]);
+        (map.scope().is_some(), left.is_empty())
+    };
+    for whole_first in [false, true] {
+        let dst = dir.path().join(format!("{whole_first}.iso"));
+        let mut drive = Drive::new(&fx.img.image);
+        let p = Plan {
+            multipass: true,
+            ..plan("disc://", &format!("iso://{}", dst.display()))
+        };
+        let pass = |drive: &mut Drive, scope: Option<&[(u32, u32)]>| {
+            let run = RunWith {
+                keys: Some(keys.clone()),
+                held: Some(Held::Disc {
+                    disc: &fx.disc,
+                    reader: drive,
+                }),
+                scope,
+                ..RunWith::default()
+            };
+            let r = run_with(&p, run, &crate::NoopSink).expect("a pass");
+            let Report::Image { copy, .. } = r else {
+                panic!("an image report")
+            };
+            copy
+        };
+        drive.set(Damage::Range(at + 3, at + 4));
+        let first = pass(&mut drive, (!whole_first).then_some(&staged[..]));
+        assert!(first.bytes_pending > 0, "{first:?}");
+        if whole_first {
+            // A whole-disc copy stopped before clip 1.
+            let path = crate::mapfile_path_for(&dst);
+            let mut map = crate::Mapfile::load(&path).unwrap();
+            let (s, n) = fx.clip(1);
+            let (pos, len) = (u64::from(s) * 2048, u64::from(n) * 2048);
+            map.record(pos, len, crate::SectorStatus::NonTried).unwrap();
+            map.flush().unwrap();
+        }
+        drive.set(Damage::None);
+        let second = pass(&mut drive, Some(&staged[..]));
+        assert_eq!(second.bytes_pending, 0, "{whole_first}: {second:?}");
+        // The scoped map stays scoped; the whole-disc one keeps clip 1 unread.
+        assert_eq!(unread(&dst), (!whole_first, !whole_first), "{whole_first}");
+    }
+}
+
+// A one-pass run whose patch pass a transport fault ended says so: its damage is the
+// drive's, not the disc's.
+#[test]
+fn a_one_pass_run_ended_by_a_dead_drive_says_so() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let keys = whole_disc_keys(&fx);
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("o.iso");
+    let (at, _) = fx.clip(0);
+    let mut drive = Drive::new(&fx.img.image);
+    let p = Plan {
+        multipass: true,
+        ..plan("disc://", &format!("iso://{}", dst.display()))
+    };
+    let mut pass = |damage| {
+        drive.set(damage);
+        let run = RunWith {
+            keys: Some(keys.clone()),
+            held: Some(Held::Disc {
+                disc: &fx.disc,
+                reader: &mut drive,
+            }),
+            ..RunWith::default()
+        };
+        let sink = Recorder::default();
+        run_with(&p, run, &sink).expect("a pass");
+        let warned = sink.lines(crate::Level::Warn);
+        let said = warned.iter().filter(|l| l.contains("stopped answering"));
+        (sink.events(), said.count())
+    };
+    let sweep = pass(Damage::Range(at, at + 1));
+    assert_eq!(sweep, (Vec::new(), 0), "a damaged sweep is no wedge");
+    let patch = pass(Damage::Transport(at, at + 1));
+    assert_eq!(patch, (vec!["wedged"], 1));
+}
+
+// A recovery that did not complete (aborted for its loss) is no complete copy.
+#[test]
+fn a_recovery_that_is_not_complete_is_not_a_complete_copy() {
+    let result = |complete: bool| crate::MultipassResult {
+        unreadable_bytes: 0,
+        pending_bytes: 0,
+        good_bytes: 1,
+        main_lost_ms: 0.0,
+        lost_bytes: 0,
+        severity: crate::DamageSeverity::Clean,
+        passes: 1,
+        aborted_for_loss: !complete,
+        halted: false,
+        wedged: false,
+        complete,
+    };
+    assert!(!recovered_copy(1, &result(false)).complete);
+    assert!(recovered_copy(1, &result(true)).complete);
+}
+
+// An image or folder run gives its passes to the front end's own listener too.
+#[test]
+fn an_image_or_folder_run_reports_to_the_front_ends_listener() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let src = fx.write(dir.path(), "src.iso");
+    for scheme in ["iso", "dir"] {
+        let heard = Arc::new(AtomicUsize::new(0));
+        let count = heard.clone();
+        let listener: Arc<dyn libfreemkv::Events> = Arc::new(move |_: &libfreemkv::Event<'_>| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let p = plan(
+            &format!("iso://{}", src.display()),
+            &format!("{scheme}://{}", dir.path().join(scheme).display()),
+        );
+        let run = RunWith {
+            events: Some(listener),
+            ..with(factory(&[(Answer::Keydb, &[K1])], &Calls::default()))
+        };
+        run_with(&p, run, &crate::NoopSink).expect("runs");
+        assert!(heard.load(Ordering::SeqCst) > 0, "{scheme}");
+    }
+}
+
+// The front end's ring opens the source the run opens itself: no key source is asked.
+#[test]
+fn a_supplied_ring_opens_the_source_without_a_key_source() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let keys = whole_disc_keys(&fx);
+    let dir = tempfile::tempdir().unwrap();
+    let src = fx.write(dir.path(), "src.iso");
+    for scheme in ["iso", "dir"] {
+        let p = plan(
+            &format!("iso://{}", src.display()),
+            &format!("{scheme}://{}", dir.path().join(scheme).display()),
+        );
+        let calls = Calls::default();
+        let run = RunWith {
+            keys: Some(keys.clone()),
+            ..with(factory(&[(Answer::Keydb, &[])], &calls))
+        };
+        let sink = KeysSeen::default();
+        run_with(&p, run, &sink).unwrap_or_else(|e| panic!("{scheme}: {e:?}"));
+        assert_eq!(calls.len(), 0, "{scheme}");
+        assert!(sink.0.into_inner().unwrap().is_empty(), "{scheme}");
+    }
+}
+
+// An index past the last title is its range error on every route, never a bad URL.
+#[test]
+fn a_title_past_the_end_is_its_range_error() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!("iso://{}", fx.write(dir.path(), "src.iso").display());
+    let out = dir.path().join("o.m2ts");
+    let past = || Selection::Titles(vec![9]);
+    let r = image_title_run(&fx, &source, &out, past(), Keying::RawFilter, None).0;
+    assert!(
+        matches!(
+            r,
+            Err(libfreemkv::Error::DiscTitleRange { index: 9, count: 2 })
+        ),
+        "{r:?}"
+    );
+    let p = Plan {
+        titles: past(),
+        ..plan("disc://", "mkv:///o/a.mkv")
+    };
+    let disc = crate::test_fixtures::disc_of(crate::test_fixtures::branch_titles());
+    let r = title_index(&p, Some(&disc));
+    assert!(
+        matches!(
+            r,
+            Err(libfreemkv::Error::DiscTitleRange { index: 9, count: 2 })
+        ),
+        "{r:?}"
+    );
+    let r = title_index(&p, Some(&crate::test_fixtures::disc_of(Vec::new())));
+    assert!(matches!(r, Err(libfreemkv::Error::NoStreams)), "{r:?}");
+}
+
+// A stream choice on a container source cannot be honoured, and says so.
+#[test]
+fn a_filter_on_a_container_says_why() {
+    let p = Plan {
+        streams: StreamChoice {
+            audio: crate::StreamFilter::None,
+            ..StreamChoice::default()
+        },
+        ..plan("m2ts:///nowhere/a.m2ts", "mkv:///o/a.mkv")
+    };
+    let run = RunWith {
+        keys: Some(libfreemkv::keys::KeyRing::none()),
+        ..RunWith::default()
+    };
+    let sink = Recorder::default();
+    let r = run_with(&p, run, &sink);
+    assert!(
+        matches!(r, Err(libfreemkv::Error::StreamUrlInvalid { .. })),
+        "{r:?}"
+    );
+    let said = sink.lines(crate::Level::Error);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("choosing streams"), "{said:?}");
+}
+
+// A title run that scans reports its open before its keys; one that needs no scan reports
+// none.
+#[test]
+fn a_title_run_reports_its_open() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!("iso://{}", fx.write(dir.path(), "src.iso").display());
+    let out = dir.path().join("o.mkv");
+    let p = Plan {
+        titles: Selection::Titles(vec![0]),
+        ..plan(&source, &format!("mkv://{}", out.display()))
+    };
+    let sink = Recorder::default();
+    let keyed = with(factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default()));
+    run_with(&p, keyed, &sink).expect("muxes");
+    assert_eq!(sink.events(), ["open", "source", "keys"]);
+    let held = RunWith {
+        keys: Some(held_keys(&fx, &source)),
+        ..RunWith::default()
+    };
+    let sink = Recorder::default();
+    run_with(&p, held, &sink).expect("muxes");
+    assert!(sink.events().is_empty(), "{:?}", sink.events());
+}
+
+// A title run asked for a language the title lacks keeps every audio track.
+#[test]
+fn a_title_run_for_an_absent_language_keeps_the_audio() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!("iso://{}", fx.write(dir.path(), "src.iso").display());
+    let out = dir.path().join("o.mkv");
+    let p = Plan {
+        streams: StreamChoice {
+            audio: crate::StreamFilter::Langs(vec!["jpn".into()]),
+            ..StreamChoice::default()
+        },
+        ..plan(&source, &format!("mkv://{}", out.display()))
+    };
+    let keyed = with(factory(&[(Answer::Keydb, &[K1])], &Calls::default()));
+    assert_eq!(muxed_audio(&p, keyed, &out), ["eng"]);
+}
+
+// A sidecar staging only title 0's clip, its sectors read but `unread`.
+fn staged_to_title_0(fx: &crate::test_fixtures::Fx, iso: &std::path::Path, unread: Option<u32>) {
+    swept_sidecar(&fx.disc, iso, None);
+    let path = crate::mapfile_path_for(iso);
+    let mut map = crate::Mapfile::load(&path).unwrap();
+    let (s, n) = fx.clip(0);
+    map.set_scope(vec![(u64::from(s) * 2048, u64::from(n) * 2048)]);
+    if let Some(lba) = unread {
+        let pos = u64::from(lba) * 2048;
+        map.record(pos, 2048, crate::SectorStatus::NonTried)
+            .unwrap();
+    }
+    map.flush().unwrap();
+}
+
+// A title the staged image does not hold in full would mux zeros: refused, however it is
+// keyed, before any output.
+#[test]
+fn a_title_outside_a_staged_image_is_refused() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "src.iso");
+    let source = format!("iso://{}", iso.display());
+    let out = dir.path().join("o.mkv");
+    for unread in [None, Some(fx.clip(0).0 + 3)] {
+        staged_to_title_0(&fx, &iso, unread);
+        for keying in KEYINGS.into_iter().chain([Keying::HeldAll]) {
+            for title in [1, 0] {
+                let titles = Selection::Titles(vec![title]);
+                let r = image_title_run(&fx, &source, &out, titles, keying, None).0;
+                let case = format!("title {title} {unread:?} {keying:?}");
+                if title == 0 && unread.is_none() {
+                    assert_eq!(verdict(r), sound(keying), "{case}");
+                } else {
+                    assert!(
+                        matches!(r, Err(libfreemkv::Error::ImageScoped { .. })),
+                        "{case}: {}",
+                        verdict(r)
+                    );
+                    assert!(!out.exists(), "{case}: nothing is written");
+                }
+                let _ = std::fs::remove_file(&out);
+            }
+        }
+    }
+}
+
+// A whole-disc copy stopped part-way records no scope: a title with sectors it never read is
+// refused all the same, and one it did read still muxes.
+#[test]
+fn a_title_never_read_by_a_stopped_copy_is_refused() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "src.iso");
+    swept_sidecar(&fx.disc, &iso, None);
+    let path = crate::mapfile_path_for(&iso);
+    let mut map = crate::Mapfile::load(&path).unwrap();
+    let pos = u64::from(fx.clip(0).0 + 3) * 2048;
+    map.record(pos, 2048, crate::SectorStatus::NonTried)
+        .unwrap();
+    map.flush().unwrap();
+    let source = format!("iso://{}", iso.display());
+    let out = dir.path().join("o.mkv");
+    for keying in KEYINGS.into_iter().chain([Keying::HeldAll]) {
+        let titles = Selection::Titles(vec![0]);
+        let r = image_title_run(&fx, &source, &out, titles, keying, None).0;
+        assert!(
+            matches!(r, Err(libfreemkv::Error::ImageScoped { .. })),
+            "{keying:?}: {}",
+            verdict(r)
+        );
+        assert!(!out.exists(), "{keying:?}: nothing is written");
+        let titles = Selection::Titles(vec![1]);
+        let r = image_title_run(&fx, &source, &out, titles, keying, None).0;
+        assert_eq!(verdict(r), sound(keying), "{keying:?}");
+        let _ = std::fs::remove_file(&out);
     }
 }
