@@ -155,7 +155,13 @@ fn apply(
         .collect();
     let image_len = std::fs::metadata(path)?.len();
     let undo = names_undo_path(path);
-    write_undo(&undo, image_len, &records)?;
+    if let Err(e) = write_undo(&undo, image_len, &records) {
+        // No image byte was touched, so an undo already in place undoes nothing.
+        if let Err(left) = remove_undo(&undo) {
+            tracing::warn!(target: "freemkv::udf", error = %left, "decrypted-name undo left for the next run");
+        }
+        return Err(e);
+    }
     let opened = hook(At::Open).and_then(|_| std::fs::OpenOptions::new().write(true).open(path));
     if let Err(e) = opened
         .and_then(|mut file| write_and_verify(&mut file, path, plan, unreadable, aacs, hook))
