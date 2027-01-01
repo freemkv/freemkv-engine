@@ -1470,6 +1470,15 @@ fn load_refuses_a_malformed_status_field() {
             .unwrap_err();
         assert_eq!(invalid_kind(&e), Some(kind), "{line}: {e}");
     }
+    // One line of many short fields is long like any other, and a current line stays one.
+    let tail = " x".repeat(10_000);
+    let text = format!("0x0 ? 1\n0x0 0x800 +{tail}\n");
+    let e = load_text("load_status_field", &text)
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(invalid_kind(&e), Some("long_line"), "{e}");
+    let text = format!("0x0 ? 1 0{tail}\n0x0 0x800 +\n");
+    load_text("load_status_field", &text).expect("a long current line");
 }
 
 // ── write_to_disk format ──────────────────────────────────────

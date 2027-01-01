@@ -1895,3 +1895,13 @@ fn a_changed_disc_is_found_after_one_lost_reply() {
     assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{e:?}");
     assert!(after == image, "the other disc's sectors reached the image");
 }
+
+// A passing fault after a reset does not fail the same disc's pass.
+#[test]
+fn one_lost_reply_after_a_reset_does_not_end_the_same_disc_s_pass() {
+    let mut image = image_of_disc_a();
+    image[17 * 2048..48 * 2048].fill(0x5A);
+    let (r, _, bad) = patch_labelled(&image, b'A', reset_then_bus_lost(2..=2));
+    r.expect("the same disc");
+    assert!(bad.is_empty(), "{bad:?}");
+}
