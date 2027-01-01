@@ -203,11 +203,10 @@ const HALT_LATCH: (&str, &str) = ("recovery/section_recover.rs", "h");
 
 // Production atomic loads that are not a halt, as (file, receiver); list a new one here.
 // remux/copy.rs `quit` is the copy worker's give-up flag, set by its halt-aware watcher.
-const NOT_A_HALT: [(&str, &str); 10] = [
-    ("run.rs", "watcher_done"),
+const NOT_A_HALT: [(&str, &str); 9] = [
+    ("run.rs", "done"),
     // Tells the extraction progress watcher that the work has ended.
     ("run.rs", "over"),
-    ("plan.rs", "done"),
     ("mux.rs", "watcher_done"),
     ("keys.rs", "help"),
     ("remux/verify.rs", "moved"),

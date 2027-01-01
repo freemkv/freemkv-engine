@@ -356,31 +356,18 @@ fn with_run_halt<T>(
     halt: Option<libfreemkv::Halt>,
     f: impl FnOnce(&libfreemkv::Halt) -> T,
 ) -> T {
-    use std::sync::atomic::{AtomicBool, Ordering};
     let Some(halt) = halt else {
         return crate::run::with_cancel_watcher(sink, |flag| {
             f(&libfreemkv::Halt::from_arc(flag.clone()))
         });
     };
-    // Ask once before starting: a watcher alone makes cancellation a race the work can win.
-    if sink.should_cancel() {
-        halt.cancel();
-    }
-    let done = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let watcher = crate::run::spawn_small(s, "freemkv-run-watch", || {
-            while !done.load(Ordering::Acquire) {
-                if sink.should_cancel() {
-                    halt.cancel();
-                    return;
-                }
-                std::thread::park_timeout(std::time::Duration::from_millis(100));
-            }
-        });
-        let _wake = crate::run::WakeOnDrop(watcher.thread().clone());
-        let _signal_done = crate::run::SignalDone(&done);
-        f(&halt)
-    })
+    crate::run::watched(
+        "freemkv-run-watch",
+        crate::run::ASK_EVERY,
+        || sink.should_cancel(),
+        || halt.cancel(),
+        || f(&halt),
+    )
 }
 
 // An opened source: the scanned disc, its raw reader, and the keys the run acquired.

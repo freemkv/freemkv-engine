@@ -57,41 +57,55 @@ impl Drop for WakeOnDrop {
     }
 }
 
+// How often the run's own watchers ask the Sink whether to stop.
+pub(crate) const ASK_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+// Runs `f` while a small thread asks `stop` every `every`, and calls `cancel` once it says so.
+pub(crate) fn watched<T>(
+    thread: &str,
+    every: std::time::Duration,
+    stop: impl Fn() -> bool + Sync,
+    cancel: impl Fn() + Sync,
+    f: impl FnOnce() -> T,
+) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Check once BEFORE starting: a watcher alone makes cancellation a race
+    // the work can win on a small job. Only asking before work begins closes
+    // that window — and it's obviously right not to start what's already stopped.
+    if stop() {
+        cancel();
+    }
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let watcher = spawn_small(s, thread, || {
+            while !done.load(Ordering::Acquire) {
+                if stop() {
+                    return cancel();
+                }
+                std::thread::park_timeout(every);
+            }
+        });
+        let _wake = WakeOnDrop(watcher.thread().clone());
+        let _signal_done = SignalDone(&done);
+        f()
+    })
+}
+
 // Wires a halt token, not just the progress callback, so Stop is honoured even during a retry
 // cooldown when no progress tick fires.
 pub(crate) fn with_cancel_watcher<T>(
     sink: &dyn Sink,
     f: impl FnOnce(&std::sync::Arc<std::sync::atomic::AtomicBool>) -> T,
 ) -> T {
-    use std::sync::atomic::Ordering;
-
-    let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    // Check once BEFORE starting: a watcher alone makes cancellation a race
-    // the work can win on a small job. Only asking before work begins closes
-    // that window — and it's obviously right not to start what's already stopped.
-    if sink.should_cancel() {
-        halt.store(true, Ordering::Relaxed);
-    }
-
-    std::thread::scope(|s| {
-        let watcher_halt = halt.clone();
-        let watcher_done = done.clone();
-        let watcher = spawn_small(s, "freemkv-cancel-watch", move || {
-            while !watcher_done.load(Ordering::Acquire) {
-                if sink.should_cancel() {
-                    watcher_halt.store(true, Ordering::Relaxed);
-                    return;
-                }
-                std::thread::park_timeout(std::time::Duration::from_millis(100));
-            }
-        });
-
-        let _wake = WakeOnDrop(watcher.thread().clone());
-        let _signal_done = SignalDone(&done);
-        f(&halt)
-    })
+    let halt = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+    watched(
+        "freemkv-cancel-watch",
+        ASK_EVERY,
+        || sink.should_cancel(),
+        || halt.store(true, std::sync::atomic::Ordering::Relaxed),
+        || f(&halt),
+    )
 }
 
 // Bridges libfreemkv's `Event::Pass` progress onto the engine `Sink`, translating each
