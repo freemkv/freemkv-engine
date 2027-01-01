@@ -38,7 +38,8 @@ const WEDGE_ABORT_STREAK: u32 = 16;
 /// which even a one-sector range reaches, end the pass with its damage still retryable.
 const MEDIUM_ABSENT_STREAK: u32 = WEDGE_ABORT_STREAK / 4;
 
-/// Pass 1's pause after a "no disc" reply (none in unit tests).
+/// Pause after a "no disc" reply, and between checks of a disc after a 06/28 (none in unit
+/// tests).
 const ABSENT_PAUSE_MS: u64 = if cfg!(test) {
     0
 } else {
@@ -157,13 +158,13 @@ pub(super) enum HandlerOutcome {
     Remaining,
     /// The caller's halt token was observed set — abort the chain.
     Halted,
-    /// A transport-layer fault (bridge wedge / dead bus) — the device never
-    /// answered. The coordinator returns this so the caller can un-wedge
-    /// (spin-cycle) before deciding whether to continue.
+    /// The drive is of no more use to this pass: the bus is gone, or it answered read after
+    /// read with a wedge or "no disc" sense up to [`WEDGE_ABORT_STREAK`]. The caller can
+    /// un-wedge (spin-cycle) before deciding whether to continue.
     TransportFault,
-    /// A non-read error (a key stop, or a sink that can no longer write) ended
-    /// the chain; the error is in [`HandlerCtx::fatal`]. Not disc damage and
-    /// not a dead bus: the caller fails the pass with it.
+    /// The chain ended on an error the caller must fail the pass with, in
+    /// [`HandlerCtx::fatal`]: a key stop, a sink that can no longer write, or another disc (or
+    /// none that can be checked) after a 06/28. Not disc damage and not a dead bus.
     Fatal,
 }
 
@@ -213,8 +214,8 @@ pub(super) struct HandlerCtx<'a> {
     /// it reaches [`UNPRODUCTIVE_YIELD`] the handler should yield to the next one
     /// (see [`HandlerCtx::stalled`]). Reset to 0 before each handler runs.
     pub unproductive: u32,
-    /// Consecutive wedge-family senses (Hardware / IllegalRequest), updated by
-    /// [`read_span`]. At [`WEDGE_ABORT_STREAK`] the drive is wedged and the read
+    /// Consecutive wedge-family senses (Hardware / IllegalRequest), updated by [`read_span`];
+    /// a "no disc" reply adds [`MEDIUM_ABSENT_STREAK`]. At [`WEDGE_ABORT_STREAK`] the read
     /// escalates to `Transport`. Seeded from and read back into the pass-level
     /// counter so the streak spans sections; a Good or non-wedge read resets it.
     pub wedge_streak: u32,
@@ -225,8 +226,8 @@ pub(super) struct HandlerCtx<'a> {
     /// handler. Seeded to max — the caller resets the drive to max before the
     /// chain runs.
     pub cur_speed: u16,
-    /// The error behind a [`HandlerOutcome::Fatal`] (a key stop, or the sink
-    /// refusing a span); the caller surfaces it instead of recording damage.
+    /// The error behind a [`HandlerOutcome::Fatal`]: a key stop, the sink refusing a span, or
+    /// the 06/28 of a changed disc. The caller surfaces it instead of recording damage.
     pub fatal: Option<Error>,
     /// The image's volume descriptors, as far as they were read, to tell another disc from a
     /// reset drive on 06/28.
@@ -331,9 +332,9 @@ enum ReadHit {
     /// A recoverable bad-sector error (media / check-condition). Leave the span
     /// bad and move on.
     Bad,
-    /// Transport-layer fault — the bus is gone. Abort now.
+    /// The bus is gone, or the drive answers no read. Abort now.
     Transport,
-    /// A non-read error, recorded in [`HandlerCtx::fatal`]. End the chain now.
+    /// An error that is not damage, recorded in [`HandlerCtx::fatal`]. End the chain now.
     Fatal,
 }
 
