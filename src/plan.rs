@@ -201,6 +201,7 @@ pub struct RunWith<'a> {
     /// An image run's recovery passes (sweep, patch passes, promotion and the loss gate).
     /// `None` is one pass: a plain copy, or with [`Plan::multipass`] one resumable pass
     /// (sweep, then each re-run patches).
+    /// A transport fault that ends the one pass is [`crate::RecoveryEvent::PassDone`] (`wedged`).
     pub passes: Option<MultipassOpts>,
     /// An image run's staged scope (`(lba, sectors)`): the passes read only these sectors.
     pub scope: Option<&'a [(u32, u32)]>,
@@ -589,6 +590,9 @@ fn image(
                     crate::multipass::one_pass(disc, reader, path, &job, multi, sink, halts)
                 }
             };
+            if let Ok(c) = &copied {
+                crate::run::report_wedge(sink, c, &eh);
+            }
             (copied, None)
         }
     };

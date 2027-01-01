@@ -211,6 +211,28 @@ pub(crate) fn with_pass_events<T>(
     })
 }
 
+// A patch pass ended by a transport fault is `Ok` with its ranges still retryable, and
+// `CopyResult` cannot say so: tell the front end, or it reads as disc damage.
+pub(crate) fn report_wedge(sink: &dyn Sink, c: &CopyResult, halt: &crate::EngineHalt<'_>) {
+    if !halt.wedged() {
+        return;
+    }
+    sink.event(&crate::Event::Recovery(&crate::RecoveryEvent::PassDone {
+        pass: 2,
+        good: c.bytes_good,
+        unreadable: c.bytes_unreadable,
+        pending: c.bytes_pending,
+        recovered: c.recovered_this_pass,
+        wedged: true,
+        halted: c.halted,
+    }));
+    sink.log(
+        crate::Level::Warn,
+        "the drive stopped answering (a transport fault, not disc damage): power-cycle it \
+         and run again to resume",
+    );
+}
+
 /// Recover a disc to an ISO image at `iso_path`, driving the relocated
 /// multipass sweep/patch strategy and reporting through `sink`.
 ///
@@ -221,6 +243,8 @@ pub(crate) fn with_pass_events<T>(
 ///
 /// Returns the library's [`CopyResult`] (byte accounting + completion flags);
 /// the caller maps it into an [`crate::Outcome`] once the mux stage has run.
+/// A pass a transport fault ended is reported as [`crate::RecoveryEvent::PassDone`] with
+/// `wedged`.
 pub fn recover_to_iso(
     disc: &libfreemkv::Disc,
     reader: &mut dyn libfreemkv::SectorSource,
@@ -252,7 +276,9 @@ pub fn recover_to_iso(
         // The Sink probe makes every progress report a `should_cancel()` check.
         let halt = crate::EngineHalt::legacy(opts.halt.clone()).with_watched_sink(sink);
         let main_title = crate::multipass::progress_main_title(disc, job);
-        recovery::copy_titled(disc, reader, iso_path, &opts, &halt, main_title)
+        let r = recovery::copy_titled(disc, reader, iso_path, &opts, &halt, main_title)?;
+        report_wedge(sink, &r, &halt);
+        Ok(r)
     })
 }
 
