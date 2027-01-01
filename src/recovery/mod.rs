@@ -29,6 +29,16 @@ pub(crate) fn is_read_fault(err: &Error) -> bool {
     )
 }
 
+// A read that fails while a pass is set up is the Stop's, once one was asked for: nothing has
+// been written, and the image resumes.
+fn setup_fault(e: Error, halt: &EngineHalt<'_>) -> Error {
+    if halt.is_cancelled() && is_read_fault(&e) {
+        Error::Halted
+    } else {
+        e
+    }
+}
+
 /// The decrypting readers' on-arrival loud stop: a READ unit no held key opens (KU §2.4:
 /// "No held key opens U → loud stop: E7022 (title) or E7032 (image or folder)"). Fatal in
 /// every pass: never retried, skipped, zero-filled or counted as damage.
@@ -1222,7 +1232,8 @@ fn sweep_linked(
         false,
         halt.is_wired().then_some(lib),
         opts.keys.as_ref(),
-    )?;
+    )
+    .map_err(|e| setup_fault(e, halt))?;
     let reader = &mut reader;
 
     // Mapfile: load if resuming, else wipe + recreate.

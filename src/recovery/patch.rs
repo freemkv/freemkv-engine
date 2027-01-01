@@ -1744,7 +1744,8 @@ fn patch_linked(
         false,
         halt.is_wired().then_some(lib),
         opts.keys.as_ref(),
-    )?;
+    )
+    .map_err(|e| super::setup_fault(e, halt))?;
     let reader = &mut reader;
     if !bad_ranges.is_empty() {
         refuse_another_disc(path, &map, reader, halt, false)?;
