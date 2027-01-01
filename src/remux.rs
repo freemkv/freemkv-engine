@@ -89,7 +89,7 @@ impl MuxPlan {
 /// unlink, or, on FAT/exFAT/NFS (another client unlinking the open file), one reusing an ID.
 ///
 /// Keys (KU §3.2): `opened.keys`, or ONE resolve over the plan's titles seeded with it before
-/// any output. Each title is `opened.disc.titles[idx]`, muxed from the image with no rescan (J14).
+/// any output. Title `idx` is `opened.disc.titles[idx]`; only a folder is scanned again (J14).
 pub fn mux_image_titles(
     opened: &OpenedImage,
     plan: &MuxPlan,
@@ -318,7 +318,8 @@ fn refused_up_front(
 }
 
 // Title `idx` of `opened` through `keys`: an ISO title straight from the image (no rescan),
-// a `dir://` folder through `input()` with the same set.
+// a `dir://` folder by its URL with the same set: libfreemkv takes no scanned folder, so
+// each title scans it again.
 fn mux_opened_title(
     opened: &OpenedImage,
     keys: &KeyRing,

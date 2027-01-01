@@ -131,6 +131,8 @@ pub enum Report {
     /// A sector image (or a null read test): the copy's byte accounting, the recovery's
     /// verdict when it ran passes ([`RunWith::passes`]), the scanned disc when the run
     /// opened the source itself (its titles and mapfile locate any loss) and the image path.
+    /// A null test's mapfile (`Disc::mapfile_for(path)`) is in a temp folder of its own, which
+    /// the run leaves for the front end to read and then remove.
     Image {
         copy: CopyResult,
         recovery: Option<MultipassResult>,
