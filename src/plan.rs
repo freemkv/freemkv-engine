@@ -987,18 +987,19 @@ fn url_source(
         // neither keys nor a title's streams knows it without a scan, as 1.8.3 did.
         let main_all = matches!(plan.titles, crate::Selection::MainMovie)
             && plan.streams.audio == crate::StreamFilter::All;
-        let idx = match explicit {
-            Some(idx) => idx,
-            None if main_all => title_index(plan, None)?,
+        let (idx, scanned) = match explicit {
+            Some(idx) => (idx, None),
+            None if main_all => (title_index(plan, None)?, None),
             None => {
                 let (disc, _) = crate::image::scan_image_halted(&src, Some(&halt))?;
-                title_index(plan, Some(&disc))?
+                (title_index(plan, Some(&disc))?, Some(disc))
             }
         };
+        refuse_unstaged(&src, scanned.as_ref(), idx, &halt)?;
         return Ok((idx, None, None));
     }
     let opts = crate::OpenImageOptions {
-        halt: Some(halt),
+        halt: Some(halt.clone()),
         ..crate::OpenImageOptions::resolve(sources.clone())
     };
     let probed = crate::image::probe_image(&src, opts).inspect_err(|_| {
@@ -1018,6 +1019,9 @@ fn url_source(
             _ => libfreemkv::Error::DiscTitleRange { index: idx, count },
         });
     }
+    refuse_unstaged(&src, Some(probed.disc()), idx, &halt).inspect_err(|_| {
+        keys_event(&Default::default(), None);
+    })?;
     let scope = match need_keys {
         true => libfreemkv::keys::KeyScope::Titles(vec![idx]),
         false => libfreemkv::keys::KeyScope::None,
@@ -1027,6 +1031,30 @@ fn url_source(
     let opened = opened?;
     let title = opened.disc.titles.get(idx).cloned();
     Ok((idx, need_keys.then_some(opened.keys), title))
+}
+
+// E6022 when `src` is an image that does not hold all of title `idx`. Only an image whose
+// mapfile leaves room for that is scanned for it (`disc`: the scan in hand); a sidecar that
+// does not load is the open's to refuse.
+pub(crate) fn refuse_unstaged(
+    src: &crate::ImageSource,
+    disc: Option<&libfreemkv::Disc>,
+    idx: usize,
+    halt: &libfreemkv::Halt,
+) -> crate::Result<()> {
+    let crate::ImageSource::Iso(path) = src else {
+        return Ok(());
+    };
+    if !crate::recovery::may_lack_titles(path) {
+        return Ok(());
+    }
+    match disc {
+        Some(disc) => crate::ensure_titles_staged(path, disc, &[idx]),
+        None => {
+            let (disc, _) = crate::image::scan_image_halted(src, Some(halt))?;
+            crate::ensure_titles_staged(path, &disc, &[idx])
+        }
+    }
 }
 
 // The one title a title run muxes: `Titles([i])`, else the selection on the scanned disc

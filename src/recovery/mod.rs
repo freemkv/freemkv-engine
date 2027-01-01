@@ -907,6 +907,17 @@ pub fn ensure_titles_staged(
     Ok(())
 }
 
+// Whether the mapfile of the image at `path` leaves room for an unread title: it records a
+// scope, or has sectors never read. False with no mapfile or one that does not load.
+pub(crate) fn may_lack_titles(path: &std::path::Path) -> bool {
+    mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)).is_ok_and(|map| {
+        map.scope().is_some()
+            || !map
+                .ranges_with(&[mapfile::SectorStatus::NonTried])
+                .is_empty()
+    })
+}
+
 /// `(lba, sectors)` ranges as the mapfile's `(pos, size)` byte ranges.
 pub(crate) fn sector_scope_to_bytes(scope: &[(u32, u32)]) -> Vec<(u64, u64)> {
     scope
