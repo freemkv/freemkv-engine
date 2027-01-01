@@ -137,6 +137,8 @@ static AGENT: std::sync::LazyLock<ureq::Agent> =
 
 fn build_agent(recv_body: std::time::Duration) -> ureq::Agent {
     let config = ureq::config::Config::builder()
+        // Past what the system's own retries take by default (glibc: 28 s for three servers).
+        .timeout_resolve(Some(std::time::Duration::from_secs(30)))
         .timeout_connect(Some(std::time::Duration::from_secs(5)))
         .timeout_recv_response(Some(std::time::Duration::from_secs(10)))
         .timeout_recv_body(Some(recv_body))
