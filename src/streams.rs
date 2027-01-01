@@ -643,13 +643,18 @@ pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
 
 // The first language isolang calls `name` (lowercase). Its own lookup folds ASCII letters only.
 fn isolang_name(name: &str) -> Option<Language> {
-    let name = name.to_owned();
-    Language::match_names(move |known| {
-        #[cfg(test)]
-        NAMES_READ.with(|n| n.set(n.get() + 1));
-        known.to_lowercase() == name
-    })
-    .next()
+    static BY_NAME: std::sync::LazyLock<std::collections::HashMap<String, Language>> =
+        std::sync::LazyLock::new(|| {
+            let mut names = std::collections::HashMap::new();
+            for language in Language::match_names(|_| true) {
+                #[cfg(test)]
+                NAMES_READ.with(|n| n.set(n.get() + 1));
+                let name = language.to_name().to_lowercase();
+                names.entry(name).or_insert(language);
+            }
+            names
+        });
+    BY_NAME.get(name).copied()
 }
 
 // A lowercase code's language: 639-1 two-letter (withdrawn codes that discs carry through their
