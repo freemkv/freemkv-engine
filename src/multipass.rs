@@ -1037,6 +1037,53 @@ fn output_hung(e: &libfreemkv::Error) -> bool {
     )
 }
 
+// What a resumed sweep keeps of `map`, as `sweep_linked` decides it: nothing when it starts over
+// (another disc or size, no image left), and of a cut image only what it still holds.
+fn resumed_progress(
+    map: &Mapfile,
+    disc: &libfreemkv::Disc,
+    iso_path: &std::path::Path,
+    job: &Job,
+    scope: Option<&[(u64, u64)]>,
+) -> MapStats {
+    use crate::recovery::{image_state, mapfile::check_mapfile_identity};
+    let total = map.total_size();
+    let covers = disc
+        .image_read_sectors()
+        .is_ok_and(|n| u64::from(n) * SECTOR_BYTES == total);
+    let Ok(image) = image_state(iso_path, total) else {
+        return MapStats::default();
+    };
+    if !covers || check_mapfile_identity(map, disc, job.keys.as_ref()).is_err() {
+        return MapStats::default();
+    }
+    let kept = image.len / SECTOR_BYTES * SECTOR_BYTES;
+    if kept == 0 && map.stats().bytes_nontried != total {
+        return MapStats::default();
+    }
+    // Only a cut image loses anything: what it no longer holds is read again.
+    let held = [(
+        0,
+        if image.is_short() {
+            kept.min(total)
+        } else {
+            total
+        },
+    )];
+    let within = crate::recovery::scope_of_pass(map, scope).unwrap_or_else(|| vec![(0, total)]);
+    let within = intersect(&within, &[(0, total)]);
+    let tried = intersect(&within, &held);
+    let len = |ranges: &[(u64, u64)]| ranges.iter().map(|r| r.1).sum::<u64>();
+    let of = |status, over: &[(u64, u64)]| len(&intersect(&map.ranges_with(&[status]), over));
+    let bytes_unreadable = of(SectorStatus::Unreadable, &tried);
+    MapStats {
+        bytes_good: of(SectorStatus::Finished, &held),
+        bytes_unreadable,
+        bytes_pending: len(&within) - of(SectorStatus::Finished, &tried) - bytes_unreadable,
+        ..MapStats::default()
+    }
+}
+
 /// The one recovery implementation behind every `iso://` deliverable (CLI, app, server):
 /// a single pass (`max_passes == 0`), or a sweep then up to `max_passes` patch passes, the
 /// end-of-recovery promotion and the abort-on-loss gate, with `host`'s hooks between the
@@ -1102,9 +1149,7 @@ pub(crate) fn recover(
     // NonTried. A recovered transport fault sweeps again, resuming what that attempt wrote. ──
     let resume = opts.resume_sweep.unwrap_or(map_mode.is_some());
     let resumed = match (&prior, resume && map_mode.is_none_or(|raw| raw == job.raw)) {
-        (Some(m), true) => m
-            .stats()
-            .less(&crate::recovery::outside_scope(m, scope.as_deref())),
+        (Some(m), true) => resumed_progress(m, disc, iso_path, job, scope.as_deref()),
         _ => MapStats::default(),
     };
     let mut passes = 0u32;
