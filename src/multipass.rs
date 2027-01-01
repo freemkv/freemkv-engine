@@ -718,7 +718,8 @@ pub struct MultipassResult {
     /// True when the image ended with zero unreadable and zero pending bytes (the whole disc,
     /// or a staged image's scope), no ripped title has unread or damaged sectors, even outside
     /// that scope, no unit was left unusable because it could not be decrypted, and the run was
-    /// neither halted nor aborted for loss.
+    /// neither halted nor aborted for loss. Such a unit counts wherever it lies in the image,
+    /// outside the scope too: the mapfile keeps how many there are, not where.
     /// NOT narrowed to the ripped titles by [`MultipassOpts::is_iso_output`].
     pub complete: bool,
 }

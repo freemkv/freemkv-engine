@@ -17,7 +17,7 @@ use libfreemkv::io::{Flow, Sink};
 use super::ImageFile;
 use super::mapfile::{MapStats, Mapfile, SectorStatus};
 
-/// Reusable zero buffer for SkipFill writes.
+/// Size of the zero buffer a SkipFill is written from ([`SweepSink::zero`]), in bytes.
 const ZERO_CHUNK: usize = 64 * 1024;
 
 /// How long the consumer goes on with queued work after a Stop. A normal output takes all of

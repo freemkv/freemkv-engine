@@ -2024,8 +2024,9 @@ pub struct CopyResult {
     /// Nothing pending AND nothing permanently lost AND not interrupted, as
     /// [`CopyResult::new`] derives it from the counts. May be narrowed after that, never
     /// widened: also false when a staged rip's titles miss sectors outside its scope (or that
-    /// cannot be told), when units that could not be decrypted are not usable in the image, or
-    /// when the recovery it belongs to is incomplete. Read it; do not work it out from the counts.
+    /// cannot be told), when units that could not be decrypted are not usable anywhere in the
+    /// image (their number is recorded, not their places), or when the recovery it belongs to is
+    /// incomplete. Read it; do not work it out from the counts.
     pub complete: bool,
     pub halted: bool,
 }
@@ -2102,8 +2103,8 @@ pub struct PatchOptions<'a> {
     pub keys: Option<libfreemkv::keys::KeyRing>,
 }
 impl<'a> PatchOptions<'a> {
-    /// THE tuning preset for a Pass-N patch pass, shared by both entry points
-    /// (`patch_internal` and `multipass_rip`'s patch loop) so they can't drift
+    /// THE tuning preset for a Pass-N patch pass, shared by every caller (`patch_internal`,
+    /// `multipass_rip`'s patch loop and the staged pass in `plan.rs`) so they can't drift
     /// apart on a future tuning change.
     ///
     /// `block_sectors: Some(32)` no longer sizes any read — the handler chain

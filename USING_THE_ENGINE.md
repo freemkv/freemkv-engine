@@ -294,7 +294,8 @@ interchangeable:
   "done" test; a run that merely used up `max_passes` is not complete. Units
   that could not be decrypted are not usable in the image: the sink gets one
   warning with their number, another pass does not read them again, and only a
-  fresh copy can change it. For an MKV deliverable it also counts damage outside
+  fresh copy can change it. They count wherever they lie in the image, also
+  outside a staged scope. For an MKV deliverable it also counts damage outside
   the ripped titles, which stays retryable when no patch pass tried it. The
   titles themselves are known to be whole when `mp.lost_bytes == 0` and
   `mp.main_lost_ms == 0.0`, the run was not halted, wedged or aborted, and

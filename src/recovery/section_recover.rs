@@ -59,9 +59,9 @@ const WEDGE_FASTFAIL_MS: u64 = 500;
 /// spindle passes [`SpeedPref::Min`]; [`run_handlers`] restores this after each handler.
 pub(super) const SPEED_MAX_KBS: u16 = 0xFFFF;
 
-/// Min read speed (~DVD 1x). Slower rotation gives the servo more dwell and
-/// the ECC engine more integration time per sector (min-speed [`Linear`] and
-/// [`SpeedSweep`]). Only needs to be well below max; the drive rounds to a supported step.
+/// Min read speed (~DVD 1x), for every read at [`SpeedPref::Min`]. Slower rotation gives the
+/// servo more dwell and the ECC engine more integration time per sector. Only needs to be well
+/// below max; the drive rounds to a supported step.
 const SPEED_MIN_KBS: u16 = 1385;
 
 /// Which spindle speed a read requests. `Max` is the streaming default; `Min`
