@@ -646,6 +646,28 @@ fn refuse_own_source(job: &RemuxJob, staged: Option<&Path>) -> io::Result<()> {
     Ok(())
 }
 
+// What a failed no-replace publication may have left at `target`, from libfreemkv's fault
+// (`coded_io` wraps the I/O error that carries it).
+fn warn_of_publish_fault(e: &io::Error, target: &Path, sink: &dyn Sink) {
+    use libfreemkv::io::publish::Fault;
+    let inner = e
+        .get_ref()
+        .and_then(|p| p.downcast_ref::<libfreemkv::Error>());
+    let fault = match inner {
+        Some(libfreemkv::Error::IoError { source, .. }) => Fault::of(source),
+        _ => Fault::of(e),
+    };
+    let what = match fault {
+        Some(Fault::ClaimLeft) => "an empty file may be left there; remove it before a retry",
+        Some(Fault::SizeMismatch) => {
+            "the remux may already be there, unchecked; look before a retry"
+        }
+        _ => return,
+    };
+    let line = format!("could not publish {}: {what}", target.display());
+    sink.log(Level::Warn, &crate::mux::log_safe(&line));
+}
+
 // Publish atomically without overwriting unless replacement was requested. A failure is a
 // coded I/O error (E5000) of its own kind, but a target found there, which is E9084.
 fn land(landing: &Path, job: &RemuxJob, rio: &dyn RemuxIo) -> io::Result<()> {
@@ -1184,6 +1206,9 @@ fn land_verified(
     }
     warn_of_loss(&outcome, &job.target, replaced, sink);
     if let Err(e) = land(landing, job, rio) {
+        if !job.replace {
+            warn_of_publish_fault(&e, &job.target, sink);
+        }
         // No publication without replacing: a retry would fail the same way after the whole
         // mux again, so the verified output is kept for a manual publish.
         if !job.replace
