@@ -937,8 +937,8 @@ impl Mapfile {
         s
     }
 
-    // The file now holds exactly this map.
-    fn note_saved(&self) {
+    // The counts a Stop falls back on are this map's as it stands: the file holds the same runs.
+    pub(crate) fn note_saved(&self) {
         *self.saved.lock().unwrap_or_else(PoisonError::into_inner) = self.stats();
     }
 

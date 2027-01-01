@@ -1384,6 +1384,9 @@ fn sweep_linked(
         }
     }
     let outside = outside_scope(&map, pass_scope.as_deref());
+    // The file holds these runs already; only the scope is newer. A Stop with a hung output
+    // reports the saved counts, which must be of this pass's scope.
+    map.note_saved();
 
     // Pre-compute NonTried regions before handing the mapfile to the consumer
     // thread. Producer processes them in order; consumer mutates the mapfile
