@@ -180,32 +180,11 @@ impl PatchCtx<'_, '_> {
         // Two schedulers pick the handler chain per range: FLAT bandit runs one
         // scorecard-ordered pass over the full pool (best for a hardened, late-
         // resume residual); TIER sweeps easy bulk first, then escalates (fresh rip).
-        if patch_flat_mode() {
-            for (range_idx, &(range_pos, range_size)) in ordered.iter().enumerate() {
-                if sections[range_idx].is_empty() {
-                    continue;
-                }
-                // Single flat pass: this IS the final (only) tier for the range,
-                // so surviving residue is recorded NonTrimmed for the next pass.
-                let outcome = self.recover_section(
-                    0,
-                    range_idx,
-                    num_ranges,
-                    range_pos,
-                    range_size,
-                    &mut sections[range_idx],
-                    /* final_tier */ true,
-                    /* flat */ true,
-                )?;
-                match outcome {
-                    RegionOutcome::Completed => {}
-                    RegionOutcome::Halted | RegionOutcome::TransportFault => return Ok(()),
-                }
-            }
-            return Ok(());
-        }
-        for tier in 0..PATCH_TIERS {
-            let final_tier = tier + 1 == PATCH_TIERS;
+        let flat = patch_flat_mode();
+        let tiers = if flat { 1 } else { PATCH_TIERS };
+        for tier in 0..tiers {
+            // Residue surviving the last tier is recorded NonTrimmed for the next pass.
+            let final_tier = tier + 1 == tiers;
             for (range_idx, &(range_pos, range_size)) in ordered.iter().enumerate() {
                 if sections[range_idx].is_empty() {
                     continue; // already fully recovered by an earlier tier
@@ -218,7 +197,7 @@ impl PatchCtx<'_, '_> {
                     range_size,
                     &mut sections[range_idx],
                     final_tier,
-                    /* flat */ false,
+                    flat,
                 )?;
                 match outcome {
                     RegionOutcome::Completed => {}
