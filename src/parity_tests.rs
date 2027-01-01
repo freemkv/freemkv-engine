@@ -126,7 +126,9 @@ fn the_mux_batch_size_never_changes_the_mkv() {
 
 #[test]
 fn mux_batches_round_down_to_whole_aacs_units() {
-    assert_eq!(crate::mux_options(false).batch_sectors, 1536);
+    let default = crate::mux_options(false).batch_sectors;
+    assert_eq!(default % 3, 0);
+    assert_eq!(default, crate::DEFAULT_MUX_BATCH_SECTORS / 3 * 3);
     assert_eq!(crate::mux_options_batched(true, 2048).batch_sectors, 2046);
     assert!(crate::mux_options_batched(true, 2048).raw);
     assert_eq!(crate::mux_options_batched(false, 0).batch_sectors, 3);
