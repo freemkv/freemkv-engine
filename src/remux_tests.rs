@@ -1733,10 +1733,17 @@ fn lock_beat_refreshes_the_mtime_at_most_once_per_interval() {
     let (touch, every) = (OsRemuxIo.toucher(), Duration::from_secs(3600));
     let mut beat = LockBeat::new(file.try_clone().ok(), every, touch);
     beat.progressed();
-    let first = std::fs::metadata(&path).unwrap().modified().unwrap();
-    assert!(first > old, "the first beat refreshes");
+    // The beat may land after `progressed` returns.
+    let t0 = Instant::now();
+    let mtime = || std::fs::metadata(&path).unwrap().modified().unwrap();
+    while mtime() <= old && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(mtime() > old, "the first beat refreshes");
     file.set_modified(old).unwrap();
     beat.progressed();
+    drop(beat);
+    std::thread::sleep(Duration::from_millis(50));
     let second = std::fs::metadata(&path).unwrap().modified().unwrap();
     assert_eq!(
         second, old,
@@ -2656,4 +2663,62 @@ fn a_default_language_no_track_has_is_reported() {
         let said = warned.iter().any(|l| l.contains(asked));
         assert_eq!(said, warns, "{asked}: {warned:?}");
     }
+}
+
+// A remux's own passes move bytes between files: no optical drive's speed cap.
+#[test]
+fn a_remux_pass_is_not_capped_at_a_drives_speed() {
+    let mut speed = file_speed();
+    rated(&mut speed, "copy", 1, 1 << 41);
+    std::thread::sleep(Duration::from_millis(20));
+    let tick = rated(&mut speed, "copy", 1 << 40, 1 << 41);
+    assert!(tick.speed_bps > 1024 << 20, "{tick:?}");
+}
+
+// A Stop pressed inside an image title's mux reaches it through the mux's own watcher, which
+// asks the sink from another thread than the mux's.
+#[test]
+fn a_stop_inside_an_image_titles_mux_is_seen_by_its_watcher() {
+    #[derive(Default)]
+    struct StopInMux {
+        mux: std::sync::OnceLock<std::thread::ThreadId>,
+        seen_elsewhere: AtomicBool,
+    }
+    impl Sink for StopInMux {
+        fn log(&self, _level: Level, msg: &str) {
+            if !msg.starts_with("mux: iso://") {
+                return;
+            }
+            self.mux.get_or_init(|| std::thread::current().id());
+            let t0 = Instant::now();
+            while !self.seen_elsewhere.load(Ordering::SeqCst)
+                && t0.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The watcher still has to pass it on to the mux.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        fn should_cancel(&self) -> bool {
+            let Some(mux) = self.mux.get() else {
+                return false;
+            };
+            if *mux != std::thread::current().id() {
+                self.seen_elsewhere.store(true, Ordering::SeqCst);
+            }
+            true
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (opened, ..) = opened_image(dir.path());
+    let out = dir.path().join("t0.mkv");
+    let dest = |_: usize| format!("mkv://{}", out.display());
+    let sink = StopInMux::default();
+    let r = mux_image_titles(&opened, &MuxPlan::new(vec![0]), &dest, &sink);
+    assert!(
+        sink.seen_elsewhere.load(Ordering::SeqCst),
+        "no watcher asked the sink during the mux"
+    );
+    assert_eq!(r, RipOutcome::Halted);
+    assert!(!out.exists(), "a stopped title leaves no file");
 }

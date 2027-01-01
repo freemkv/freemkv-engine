@@ -2036,6 +2036,7 @@ fn a_cancel_with_a_wide_pending_region_is_not_scored_from_it() {
              the two formulas agree again — got {} sectors",
         result.pending_bytes / 2048
     );
+    assert_eq!(result.lost_bytes, 0, "unread is not lost: {result:?}");
     assert_eq!(
         result.severity,
         crate::DamageSeverity::Cosmetic,

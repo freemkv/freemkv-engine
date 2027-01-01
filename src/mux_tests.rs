@@ -1425,3 +1425,25 @@ fn a_close_flush_reports_its_speed() {
         ticks[1]
     );
 }
+
+// The mux and its close flush move bytes between files: no optical drive's speed cap.
+#[test]
+fn a_mux_and_its_flush_are_not_capped_at_a_drives_speed() {
+    for pass in ["mux", "sync"] {
+        let sink = RecordingSink::default();
+        with_mux_watcher(&sink, "mkv:///o.mkv", |ctx| {
+            for (n, bytes) in [1u64, 1 << 40].into_iter().enumerate() {
+                let total = 1 << 41;
+                ctx.events.event(&match pass {
+                    "mux" => libfreemkv::Event::BytesWritten { bytes, total },
+                    _ => libfreemkv::Event::BytesDurable { bytes, total },
+                });
+                let arrived = || sink.ticks.lock().unwrap().len() == n + 1;
+                assert!(wait_for(5, arrived), "{pass}: tick {n} did not arrive");
+            }
+        });
+        let ticks = sink.ticks.lock().unwrap();
+        assert_eq!(ticks[1].pass, pass);
+        assert!(ticks[1].speed_bps > 1024 << 20, "{pass}: {:?}", ticks[1]);
+    }
+}
