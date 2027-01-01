@@ -493,6 +493,9 @@ pub(crate) fn sweep_batch_sectors(
 /// for all of it (`sweep::STOP_DRAIN`).
 const SWEEP_QUEUE_BYTES: usize = 8 << 20;
 
+/// Longest zero-fill sent as one item: the stall limit sees progress only between items.
+const FILL_ITEM_BYTES: u64 = 64 << 20;
+
 // Sweep queue depth for batches of `batch_bytes`: about `SWEEP_QUEUE_BYTES`, never below
 // libfreemkv's default depth nor above 128 items.
 pub(crate) fn sweep_queue_depth(batch_bytes: usize) -> usize {
@@ -1508,20 +1511,17 @@ fn sweep_linked(
                                 .min(region_end);
                             let gap_start = pos + block_bytes;
                             let gap_bytes = jump_pos.saturating_sub(gap_start);
-                            // `>= 0` here is an equivalent mutant: a zero-length GapFill is a
-                            // no-op end to end.
-                            if gap_bytes > 0 {
+                            let mut at = gap_start;
+                            while at < jump_pos {
+                                let len = (jump_pos - at).min(FILL_ITEM_BYTES);
                                 #[cfg(test)]
-                                LONGEST_FILL.with(|m| m.set(m.get().max(gap_bytes)));
-                                let fill = WorkItem::GapFill {
-                                    pos: gap_start,
-                                    len: gap_bytes,
-                                };
-                                if let Err(e) = send(fill) {
+                                LONGEST_FILL.with(|m| m.set(m.get().max(len)));
+                                if let Err(e) = send(WorkItem::GapFill { pos: at, len }) {
                                     (halt_requested, producer_err) = (e.is_none(), e);
                                     break 'outer;
                                 }
-                                bytes_done = bytes_done.saturating_add(gap_bytes);
+                                bytes_done = bytes_done.saturating_add(len);
+                                at += len;
                             }
                             tracing::warn!(
                                 target: "freemkv::disc",
