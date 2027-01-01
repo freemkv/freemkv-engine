@@ -426,6 +426,7 @@ impl Mapfile {
                 }
                 continue;
             }
+            let t = without_comment(t);
             // First non-comment line is the "current" state line
             // (`pos status [pass] [pass_time]`). We ignore its contents but
             // skip over it.
@@ -1340,14 +1341,27 @@ fn single_char(field: &str) -> Option<char> {
     }
 }
 
-// ddrescue's current line is `pos status [pass ...]`; its status adds `F` (filling) and `G`
-// (generating) to the block alphabet. `F` is also a hex digit, so `0 F +` stays a data line.
+// `line` up to a comment: a `#` after whitespace, as ddrescue's "Mapfile structure" has it.
+fn without_comment(line: &str) -> &str {
+    let mut before = None;
+    for (at, c) in line.char_indices() {
+        if c == '#' && before.is_some_and(char::is_whitespace) {
+            return line[..at].trim_end();
+        }
+        before = Some(c);
+    }
+    line
+}
+
+// ddrescue's current line is `pos status [pass ...]`; its status adds `F` (filling), `G`
+// (generating) and `%` (sweeping) to the block alphabet. `F` is also a hex digit, so `0 F +`
+// stays a data line.
 fn is_current_line(fields: &[&str]) -> bool {
     let Some(c) = fields.get(1).and_then(|f| single_char(f)) else {
         return false;
     };
     match c {
-        'G' => true,
+        'G' | '%' => true,
         'F' => !fields
             .get(2)
             .and_then(|f| single_char(f))
