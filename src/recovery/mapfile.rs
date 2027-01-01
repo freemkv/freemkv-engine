@@ -23,7 +23,7 @@
 //! Persisted to disk in time-batched intervals: see [`Mapfile`] for the flush policy. Sweep and
 //! patch set their own, longer one (`IMAGE_PERSIST_INTERVAL` in `recovery/mod.rs`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -389,7 +389,7 @@ impl Mapfile {
                 }
                 if let Some(h) = rest.strip_prefix("freemkv-legacy-keyfp:") {
                     let fp = libfreemkv::hex::parse_hex_fixed::<8>(h.trim());
-                    legacy.keyfps.push(fp.ok_or_else(|| invalid("keyfp"))?);
+                    legacy.add(fp.ok_or_else(|| invalid("keyfp"))?);
                 }
                 parse_legacy_key_lines(rest, &mut legacy)?;
                 if let Some(r) = rest.strip_prefix("freemkv-raw:") {
@@ -1172,6 +1172,16 @@ const LEGACY_BASE_CPS_LIMIT: u32 = 1 << 24;
 struct LegacyIdentity {
     vidfp: Option<[u8; 32]>,
     keyfps: Vec<[u8; 8]>,
+    seen: HashSet<[u8; 8]>,
+}
+
+impl LegacyIdentity {
+    // Add a key fingerprint once, in file order.
+    fn add(&mut self, fp: [u8; 8]) {
+        if self.seen.insert(fp) {
+            self.keyfps.push(fp);
+        }
+    }
 }
 
 /// THE read-only parser of the pre-1.8 key and raw-VID comment lines (KU §2.2
@@ -1186,10 +1196,7 @@ fn parse_legacy_key_lines(comment: &str, out: &mut LegacyIdentity) -> io::Result
         && let Some((cps, key)) = parse_uk_line(uk.trim())
         && cps < LEGACY_BASE_CPS_LIMIT
     {
-        let fp = key_fingerprint(&key);
-        if !out.keyfps.contains(&fp) {
-            out.keyfps.push(fp);
-        }
+        out.add(key_fingerprint(&key));
     }
     Ok(())
 }
