@@ -361,8 +361,8 @@ impl std::io::Write for LogBuf {
     }
 }
 
-// What `raw` logs at WARN for one command `drive` does not answer with GOOD.
-fn warnings_of_raw(drive: &mut Drive) -> String {
+// What `f` logs at WARN on this thread.
+fn warnings(f: impl FnOnce()) -> String {
     use tracing_subscriber::layer::SubscriberExt as _;
     // A second live dispatcher, so a parallel test cannot cache the callsite as unwanted.
     let _second = tracing::Dispatch::new(tracing_subscriber::registry());
@@ -375,12 +375,15 @@ fn warnings_of_raw(drive: &mut Drive) -> String {
                 .with_writer(move || sink.clone())
                 .with_ansi(false),
         );
-    let cdb = [0x3Cu8, 0x02, 0xF1, 0, 0, 0, 0, 0, 48, 0];
-    let got = tracing::subscriber::with_default(subscriber, || {
-        raw(drive, &cdb, libfreemkv::scsi::DataDirection::FromDevice, 48)
-    });
-    assert_eq!(got, None);
+    tracing::subscriber::with_default(subscriber, f);
     String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+// What `raw` logs at WARN for one command `drive` does not answer with GOOD.
+fn warnings_of_raw(drive: &mut Drive) -> String {
+    let cdb = [0x3Cu8, 0x02, 0xF1, 0, 0, 0, 0, 0, 48, 0];
+    let from_device = libfreemkv::scsi::DataDirection::FromDevice;
+    warnings(|| assert_eq!(raw(drive, &cdb, from_device, 48), None))
 }
 
 // A drive refuses a buffer it does not have: that is no failure of the capture.
@@ -398,4 +401,24 @@ fn a_refused_command_is_not_logged_as_a_failure() {
     assert!(log.contains("failed"), "{log}");
     let log = warnings_of_raw(&mut session(0, 0, 0, true).0);
     assert!(log.contains("failed"), "{log}");
+}
+
+#[test]
+fn a_capture_cut_short_by_a_fault_is_logged() {
+    let refusing = |status, sense| Drive::from_transport(Box::new(Refusing { status, sense }));
+    let mut dead = refusing(0xFF, None);
+    let log = warnings(|| {
+        capture_drive_data(&mut dead).unwrap();
+    });
+    assert!(log.contains("drive capture: CDB 3c failed"), "{log}");
+    let illegal = libfreemkv::ScsiSense {
+        sense_key: 5,
+        asc: 0x24,
+        ascq: 0,
+    };
+    let mut lacking = refusing(2, Some(illegal));
+    let log = warnings(|| {
+        capture_drive_data(&mut lacking).unwrap();
+    });
+    assert!(!log.contains("drive capture"), "{log}");
 }

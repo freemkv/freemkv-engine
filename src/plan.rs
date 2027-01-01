@@ -587,6 +587,15 @@ fn fresh_null_map(map: &std::path::Path) -> crate::Result<()> {
     crate::recovery::stale_mapfile_removed(std::fs::remove_file(map))
 }
 
+#[cfg(unix)]
+fn chmod_failed(e: std::io::Error, one_owner: bool) -> std::io::Result<()> {
+    if one_owner && e.kind() == std::io::ErrorKind::PermissionDenied {
+        Ok(())
+    } else {
+        Err(e)
+    }
+}
+
 // The folder was there already: it must be a real one, and ours to make private.
 #[cfg(unix)]
 fn private_folder(folder: &std::path::Path) -> crate::Result<()> {
@@ -601,10 +610,9 @@ fn private_folder(folder: &std::path::Path) -> crate::Result<()> {
         let parent = folder.parent().and_then(|p| std::fs::metadata(p).ok());
         parent.is_some_and(|p| (p.dev(), p.uid()) == (found.dev(), found.uid()))
     };
-    match std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && one_owner() => Ok(()),
-        set => set.map_err(io),
-    }
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
+        .or_else(|e| chmod_failed(e, one_owner()))
+        .map_err(io)
 }
 
 #[cfg(not(unix))]

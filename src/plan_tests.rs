@@ -2519,3 +2519,76 @@ fn a_default_language_only_a_side_track_has_is_reported() {
         assert!(warnings(asked, &plain, &all).is_empty(), "{asked:?}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_mount_without_modes_does_not_fail_the_null_test() {
+    use std::io::{Error, ErrorKind};
+    let errors = || -> [Error; 3] {
+        [
+            ErrorKind::PermissionDenied.into(),
+            ErrorKind::Unsupported.into(),
+            Error::from_raw_os_error(95),
+        ]
+    };
+    for e in errors() {
+        let case = format!("{e:?}");
+        assert!(chmod_failed(e, true).is_ok(), "{case}");
+    }
+    for e in errors() {
+        let case = format!("{e:?}");
+        assert!(chmod_failed(e, false).is_err(), "{case}");
+    }
+}
+
+// The mapfile stops loading once the image is open: what the open read still refuses a title
+// never read, and with no sidecar then, the run says it could not check.
+#[test]
+fn a_keyed_title_run_judges_a_lost_mapfile_as_opened() {
+    use crate::image::scan_hook::{self, At};
+    let fx = bd_image(&[Some(K1)], 1);
+    for swept in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = fx.write(dir.path(), "src.iso");
+        let sidecar = crate::mapfile_path_for(&iso);
+        if swept {
+            swept_sidecar(&fx.disc, &iso, None);
+            let mut map = crate::Mapfile::load(&sidecar).unwrap();
+            let pos = u64::from(fx.clip(0).0) * 2048;
+            map.record(pos, 2048, crate::SectorStatus::NonTried)
+                .unwrap();
+            map.flush().unwrap();
+        }
+        scan_hook::set(move |at| {
+            if at == At::Done {
+                std::fs::write(&sidecar, "not a mapfile\n").unwrap();
+            }
+        });
+        let out = dir.path().join("o.mkv");
+        let p = Plan {
+            titles: crate::Selection::Titles(vec![0]),
+            ..plan(
+                &format!("iso://{}", iso.display()),
+                &format!("mkv://{}", out.display()),
+            )
+        };
+        let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+        let sink = Recorder::default();
+        let r = run_with(&p, with(f), &sink);
+        scan_hook::clear();
+        if swept {
+            assert!(
+                matches!(r, Err(libfreemkv::Error::ImageScoped { .. })),
+                "{}",
+                verdict(r)
+            );
+        } else {
+            assert_eq!(verdict(r), "ok");
+            let said = sink.lines(crate::Level::Warn);
+            assert!(
+                said.iter().any(|l| l.contains("mapfile cannot be read")),
+                "{said:?}"
+            );
+        }
+    }
+}

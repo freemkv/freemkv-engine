@@ -665,3 +665,28 @@ fn a_file_changed_under_the_scan_is_not_a_clip_with_no_key() {
     assert!(!scan_error_surfaces(&io(std::io::ErrorKind::NotFound)));
     assert!(!scan_error_surfaces(&E::DirImageUnsupportedTree));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_loose_clip_says_its_discs_key_file_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("disc");
+    let clip = bd_image(&[Some(K1)], 1).write_folder(&root);
+    let key_file = root.join("AACS/Unit_Key_RO.inf");
+    let mode = std::fs::Permissions::from_mode;
+    std::fs::set_permissions(&key_file, mode(0o000)).unwrap();
+    // Root reads it anyway: nothing to test then.
+    if std::fs::File::open(&key_file).is_ok() {
+        return;
+    }
+    let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+    let mut set = None;
+    let log = logged(|| set = Some(resolve_loose_clip(&clip, &f, None).0));
+    std::fs::set_permissions(&key_file, mode(0o644)).unwrap();
+    assert!(matches!(set, Some(Ok(None))), "{set:?}");
+    assert!(
+        log.contains("loose clip: the disc's key file cannot be read"),
+        "{log}"
+    );
+}

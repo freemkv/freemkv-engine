@@ -1607,3 +1607,75 @@ fn a_hung_share_does_not_keep_the_stages_lock() {
     run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux).unwrap_err();
     assert!(!sidecar_for(&stage).exists(), "the stage's lock is held");
 }
+
+// A remux queued on the target watches `<target>.partial`: it must change while this one
+// waits for its stage.
+#[test]
+fn a_remux_waiting_for_its_stage_shows_progress_beside_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("Movie.mkv");
+    let stage = dir.path().join("7.mkv.partial");
+    let held = ArtifactLock::acquire(&stage, &[], &Halt::new()).unwrap();
+    let mut theirs = vec![0u8];
+    std::fs::write(&stage, &theirs).unwrap();
+    let (t, s) = (target.clone(), stage.clone());
+    let waiter = std::thread::spawn(move || {
+        let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+        let mux = writes(good(), true);
+        run_staged(&t, &s, &Events::default(), &Halt::new(), &rio, mux)
+    });
+    let beside = partial_path(&target);
+    let mut stamps = Vec::new();
+    let t0 = Instant::now();
+    while stamps.len() < 2 && t0.elapsed() < Duration::from_secs(5) {
+        theirs.push(0);
+        std::fs::write(&stage, &theirs).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        if let Ok(m) = std::fs::metadata(&beside).and_then(|m| m.modified())
+            && !stamps.contains(&m)
+        {
+            stamps.push(m);
+        }
+    }
+    held.delete().unwrap();
+    waiter.join().unwrap().expect("lands");
+    assert_eq!(stamps.len(), 2, "no progress beside the target");
+    assert_eq!(std::fs::read(&target).unwrap(), good());
+    assert!(!beside.exists() && !stage.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_busy_stage_that_is_the_targets_partial_is_refused_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&lib, &link).unwrap();
+    let (target, _) = old_target(&lib);
+    let stage = link.join("Movie.mkv.partial");
+    let held = ArtifactLock::acquire(&stage, &[], &Halt::new()).unwrap();
+    std::fs::write(&stage, b"theirs").unwrap();
+    let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    let muxed = AtomicBool::new(false);
+    let e = run_staged(
+        &target,
+        &stage,
+        &Events::default(),
+        &Halt::new(),
+        &rio,
+        |_| {
+            muxed.store(true, Ordering::SeqCst);
+            Ok(outcome(true))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        crate::error_code(&e),
+        Some(libfreemkv::error::E_REMUX_STAGING_INVALID),
+        "{e}"
+    );
+    assert!(!muxed.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read(&stage).unwrap(), b"theirs");
+    held.delete().unwrap();
+}

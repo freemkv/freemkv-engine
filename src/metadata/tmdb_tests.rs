@@ -1700,3 +1700,65 @@ fn a_trickled_body_still_times_out() {
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
     server.join().unwrap();
 }
+
+#[test]
+fn a_3d_title_is_not_filed_as_the_first_film() {
+    let found = lookup_using("SPY_KIDS_3D", |q| match q {
+        "Spy Kids 3d" => Ok(results_for(
+            "Spy Kids 3-D: Game Over",
+            "2003-07-25",
+            "movie",
+        )),
+        "Spy Kids" => Ok(results_for("Spy Kids", "2001-03-30", "movie")),
+        _ => Err(Failure::Stop),
+    });
+    let found = found.unwrap().unwrap();
+    assert_eq!(found.title, "Spy Kids 3-D: Game Over");
+    assert!(!is_confident_match("SPY_KIDS_3D", &found.title, found.year));
+}
+
+#[test]
+fn a_3_d_title_is_its_3d_label() {
+    assert!(is_confident_match("JAWS_3D", "Jaws 3-D", 1983));
+    assert!(is_confident_match(
+        "SPY_KIDS_3D_GAME_OVER",
+        "Spy Kids 3-D: Game Over",
+        2003
+    ));
+    assert_eq!(norm("Jaws 3-D"), "jaws 3d");
+}
+
+#[test]
+fn an_apostrophe_is_missing_or_a_space_in_a_label() {
+    for (label, title, year) in [
+        ("SCHINDLERS_LIST", "Schindler's List", 1993),
+        ("PANS_LABYRINTH", "Pan's Labyrinth", 2006),
+        ("OCEANS_ELEVEN", "Ocean\u{2019}s Eleven", 2001),
+    ] {
+        assert!(is_confident_match(label, title, year), "{label}");
+    }
+    let items = serde_json::json!([
+        {"media_type": "movie", "title": "Ocean's Eleven", "release_date": "2001-12-07",
+         "popularity": 1.0},
+        {"media_type": "movie", "title": "Oceans Eleven Thousand", "release_date": "2010-01-01",
+         "popularity": 99.0}
+    ]);
+    let best = pick_best("Oceans Eleven", items.as_array().unwrap(), false, &[]);
+    assert_eq!(best.unwrap().title, "Ocean's Eleven");
+    let one = [result("Ocean's Eleven", 2001, MediaKind::Movie, 1)];
+    let hit = exact_match(&one, "Oceans Eleven", MediaKind::Movie, 0);
+    assert_eq!(hit.map(|r| r.tmdb_id), Some(1));
+}
+
+#[test]
+fn a_capacity_code_is_no_disc_number() {
+    for label in [
+        "SHOW_S1_BD50",
+        "SHOW_S1_BD25",
+        "SHOW_S1_BD66",
+        "FARGO_S2BD50",
+    ] {
+        assert_eq!(disc_from_label(label), None, "{label}");
+    }
+    assert_eq!(disc_from_label("SHOW_S1_BD50_D2"), Some(2));
+}

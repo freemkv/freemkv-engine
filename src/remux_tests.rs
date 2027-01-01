@@ -2094,8 +2094,9 @@ fn an_image_title_is_never_muxed_over_its_image() {
 }
 
 // A remux over an image whose mapfile leaves `unread` sectors unread, staged to title 0
-// when `scoped`: refused (E6022) and the old target kept.
-fn refused_remux_of(title: usize, scoped: bool, unread: Option<u32>) {
+// when `scoped`: refused (E6022) and the old target kept. With `broken`, the mapfile stops
+// loading once the image is open.
+fn refused_remux_of(title: usize, scoped: bool, unread: Option<u32>, broken: bool) {
     use crate::test_fixtures::{K1, K2, bd_image};
     let fx = bd_image(&[Some(K1), Some(K2)], 2);
     let dir = tempfile::tempdir().unwrap();
@@ -2122,7 +2123,11 @@ fn refused_remux_of(title: usize, scoped: bool, unread: Option<u32>) {
         title: Some(title),
         ..job(target.clone(), true)
     };
+    if broken {
+        break_sidecar_after_scan(path);
+    }
     let r = keyed_remux(&j, &crate::NoopSink, None);
+    crate::image::scan_hook::clear();
     let e = r.map(|_| ()).expect_err("unread");
     let scoped_code = libfreemkv::Error::ImageScoped {
         path: String::new(),
@@ -2132,16 +2137,55 @@ fn refused_remux_of(title: usize, scoped: bool, unread: Option<u32>) {
     assert_eq!(std::fs::read(&target).unwrap(), b"old");
 }
 
+// The sidecar at `path` no longer loads once this thread's image scan is done.
+fn break_sidecar_after_scan(path: PathBuf) {
+    crate::image::scan_hook::set(move |at| {
+        if at == crate::image::scan_hook::At::Done {
+            std::fs::write(&path, "not a mapfile\n").unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_remux_judges_unread_sectors_by_the_mapfile_it_opened_with() {
+    use crate::test_fixtures::{K1, K2, bd_image};
+    let at = bd_image(&[Some(K1), Some(K2)], 2).clip(0).0;
+    refused_remux_of(0, false, Some(at + 3), true);
+}
+
+#[test]
+fn a_remux_says_when_it_could_not_check_for_unread_sectors() {
+    use crate::test_fixtures::{K1, bd_image};
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "d.iso");
+    break_sidecar_after_scan(crate::mapfile_path_for(&iso));
+    let j = RemuxJob {
+        iso: ImageSource::Iso(iso),
+        title: Some(0),
+        ..job(dir.path().join("Movie.mkv"), true)
+    };
+    let sink = Warns::default();
+    let r = keyed_remux(&j, &sink, None);
+    crate::image::scan_hook::clear();
+    r.expect("remuxes");
+    let said = sink.0.into_inner().unwrap();
+    assert!(
+        said.iter().any(|l| l.contains("mapfile cannot be read")),
+        "{said:?}"
+    );
+}
+
 #[test]
 fn a_remux_of_a_title_the_staging_lacks_is_refused() {
-    refused_remux_of(1, true, None);
+    refused_remux_of(1, true, None, false);
 }
 
 #[test]
 fn a_remux_of_a_title_a_stopped_copy_never_read_is_refused() {
     use crate::test_fixtures::{K1, K2, bd_image};
     let at = bd_image(&[Some(K1), Some(K2)], 2).clip(0).0;
-    refused_remux_of(0, false, Some(at + 3));
+    refused_remux_of(0, false, Some(at + 3), false);
 }
 
 // Nobody watches a remux: a language the title lacks must not drop its audio.
@@ -2721,4 +2765,36 @@ fn a_stop_inside_an_image_titles_mux_is_seen_by_its_watcher() {
     );
     assert_eq!(r, RipOutcome::Halted);
     assert!(!out.exists(), "a stopped title leaves no file");
+}
+
+#[test]
+fn a_stop_during_the_key_top_up_is_no_key_refusal() {
+    #[derive(Default)]
+    struct Lines(Mutex<Vec<(Level, String)>>);
+    impl Sink for Lines {
+        fn log(&self, level: Level, msg: &str) {
+            self.0.lock().unwrap().push((level, msg.to_string()));
+        }
+    }
+    let refused = |e: libfreemkv::Error| {
+        let sink = Lines::default();
+        let dest = |i: usize| format!("t{i}.mkv");
+        let out = refused_up_front(e, &MuxPlan::new(vec![0]), &dest, &sink);
+        (out, sink.0.into_inner().unwrap())
+    };
+    let said = |lines: &[(Level, String)], level: Level, text: &str| {
+        let at = lines.iter().filter(|l| l.0 == level);
+        at.filter(|l| l.1.contains(text)).count()
+    };
+
+    let (out, lines) = refused(libfreemkv::Error::Halted);
+    assert_eq!(out, RipOutcome::Halted);
+    assert!(
+        lines.iter().all(|l| l.0 != Level::Error),
+        "a Stop is no error"
+    );
+    assert_eq!(said(&lines, Level::Info, "cancelled"), 1);
+
+    let (_, lines) = refused(libfreemkv::Error::NoStreams);
+    assert_eq!(said(&lines, Level::Error, "keys refused"), 1);
 }
