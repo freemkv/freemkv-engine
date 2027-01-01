@@ -236,7 +236,8 @@ pub(super) struct HandlerCtx<'a> {
     /// Consecutive wedge-family senses (Hardware / IllegalRequest), updated by [`read_span`];
     /// a "no disc" reply adds [`MEDIUM_ABSENT_STREAK`]. At [`WEDGE_ABORT_STREAK`] the read
     /// escalates to `Transport`. Seeded from and read back into the pass-level
-    /// counter so the streak spans sections; a Good or non-wedge read resets it.
+    /// counter so the streak spans sections; a Good or non-wedge read resets it, a warm-up
+    /// refused without a read does not.
     pub wedge_streak: u32,
     /// The spindle speed (`SET CD SPEED` KB/s) currently programmed into the
     /// drive. [`read_span`] issues `SET CD SPEED` only when a read's requested
@@ -551,6 +552,14 @@ fn read_span_as(
         }
         // A warm-up sector no key opens: nothing of it is written, so the pass goes on cold.
         Err(e) if !commit && (matches!(e, Error::DecryptFailed) || super::is_key_stop(&e)) => {
+            // The drive answered, so the streak starts again. Not for a unit its extent cuts at
+            // the front, which is refused unread: each of its sectors stands as its own unit.
+            if super::is_key_stop(&e)
+                || ctx.unit_start(pos) != pos
+                || ctx.unit_end(pos) != pos + SECTOR
+            {
+                ctx.wedge_streak = 0;
+            }
             tracing::debug!(
                 target: "freemkv::disc",
                 phase = "section_recover.prime_refused",
