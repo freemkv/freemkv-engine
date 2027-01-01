@@ -285,20 +285,22 @@ impl Sink for OpenedWatch<'_> {
 
 // A key refusal before any title started (E7022/E7026/E7034, or a halt), as the loop would
 // report it: a refusal is the first planned title's TitleStart, TitleDone(Err) and TitleFailed,
-// so a consumer never reads it as a Stop; a halt stays silent, as a Stop between titles is.
+// so a consumer never reads it as a Stop; a halt sends no event and is logged as cancelled, as
+// a Stop between titles is.
 fn refused_up_front(
     e: libfreemkv::Error,
     plan: &MuxPlan,
     dest: &dyn Fn(usize) -> String,
     sink: &dyn Sink,
 ) -> RipOutcome {
-    sink.log(
-        Level::Error,
-        &format!("keys refused before any output: {e}"),
-    );
+    let refused = format!("keys refused before any output: {e}");
     let io: io::Error = e.into();
     let first = plan.titles.first().copied().unwrap_or(0);
     let (verdict, code, kind) = (classify_title_error(&io), crate::error_code(&io), io.kind());
+    match verdict {
+        TitleResult::Halted => sink.log(Level::Info, "cancelled — stopping the whole rip"),
+        _ => sink.log(Level::Error, &refused),
+    }
     let data = crate::mux::error_data(&io);
     if verdict != TitleResult::Halted && !plan.titles.is_empty() {
         let dest = dest(first);
