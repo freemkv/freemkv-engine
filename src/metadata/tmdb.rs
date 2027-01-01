@@ -371,6 +371,31 @@ pub fn best_effort(found: Result<Option<TmdbResult>, LookupFailed>) -> Option<Tm
     found.unwrap_or_else(|failed| failed.0)
 }
 
+// The best result whose title goes on after the "3D" that ends `query` ("Spy Kids 3-D: Game
+// Over"), of the years asked for: the 3D is then the title's, not the packaging's.
+fn title_past_3d(
+    query: &str,
+    results: &[serde_json::Value],
+    prefer_tv: bool,
+    years: &[u16],
+) -> Option<TmdbResult> {
+    let want = norm(query);
+    if !want.ends_with(" 3d") {
+        return None;
+    }
+    let head = format!("{want} ");
+    let longer: Vec<serde_json::Value> = results
+        .iter()
+        .filter(|v| {
+            parse_result(v).is_some_and(|(r, _)| {
+                year_matches(r.year, years) && norm(&r.title).starts_with(&head)
+            })
+        })
+        .cloned()
+        .collect();
+    pick_best(query, &longer, prefer_tv, years)
+}
+
 // `lookup`'s variant loop over any `search/multi` source.
 fn lookup_using(
     label: &str,
@@ -416,6 +441,11 @@ fn lookup_using(
             {
                 fallback = Some((best, marked));
             }
+        }
+        // No shorter title is asked then: the longer one is the guess, for review.
+        if let Some(longer) = title_past_3d(&variant, results, prefer_tv, &years) {
+            fallback = Some((longer, marked));
+            break;
         }
     }
     match fallback.map(|(best, _)| best) {
