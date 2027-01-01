@@ -389,3 +389,46 @@ fn a_staged_image_muxes_only_titles_its_scope_holds() {
     let plain = tmp.path().join("plain.iso");
     freemkv_engine::ensure_titles_staged(&plain, &d, &[1]).expect("not a staged image");
 }
+
+// The bytes a scoped pass leaves unread in a whole-disc map are not its work: the staging is
+// complete, and the map stays whole for an `iso://` resume.
+#[test]
+fn a_staging_over_a_partly_swept_whole_image_is_complete_once_its_scope_is_read() {
+    for max_passes in [2, 0] {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = tmp.path().join("DISC.iso");
+        let mut d = disc();
+        d.titles = vec![title(&[(32, 8)])];
+        std::fs::write(&iso, vec![0x5A; CAPACITY as usize * SECTOR]).unwrap();
+        {
+            let path = freemkv_engine::mapfile_path_for(&iso);
+            let mut map = Mapfile::create(&path, CAPACITY as u64 * 2048, "t").unwrap();
+            map.record(0, 4 * 2048, SectorStatus::Finished).unwrap();
+            map.flush().unwrap();
+        }
+        let (mut r, reads) = reader(false);
+        let res = freemkv_engine::multipass_rip_staged(
+            &d,
+            &mut r,
+            &iso,
+            &raw_job(&iso).with_selection(freemkv_engine::Selection::Titles(vec![0])),
+            &freemkv_engine::MultipassOpts {
+                max_passes,
+                resume_sweep: Some(true),
+                ..mp_opts()
+            },
+            Some(SCOPE),
+            &freemkv_engine::NoopSink,
+        )
+        .expect("a scoped staging");
+        assert!(res.complete, "{max_passes}: {res:?}");
+        assert_eq!(res.pending_bytes, 0);
+        assert_eq!(res.passes, 1);
+        assert_eq!(res.main_lost_ms, 0.0);
+        assert_eq!(res.severity, freemkv_engine::DamageSeverity::Clean);
+        assert!(reads.lock().unwrap().iter().all(|&l| in_scope(l)));
+        let map = Mapfile::load(&freemkv_engine::mapfile_path_for(&iso)).unwrap();
+        assert_eq!(map.scope(), None);
+        assert_eq!(map.stats().bytes_pending, 48 * 2048);
+    }
+}

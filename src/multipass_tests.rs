@@ -1530,6 +1530,7 @@ struct HookSink {
     cancel_after_trigger: bool,
     fired: std::sync::atomic::AtomicBool,
     logs: std::sync::Mutex<Vec<(Level, String)>>,
+    milestones: std::sync::Mutex<Vec<String>>,
 }
 
 impl HookSink {
@@ -1544,6 +1545,7 @@ impl HookSink {
             cancel_after_trigger,
             fired: std::sync::atomic::AtomicBool::new(false),
             logs: std::sync::Mutex::new(Vec::new()),
+            milestones: Default::default(),
         }
     }
 
@@ -1575,6 +1577,42 @@ impl Sink for HookSink {
     }
     fn should_cancel(&self) -> bool {
         self.cancel_after_trigger && self.did_fire()
+    }
+    fn event(&self, e: &crate::sink::Event<'_>) {
+        if let crate::sink::Event::Recovery(r) = e {
+            self.milestones.lock().unwrap().push(milestone_name(r));
+        }
+    }
+}
+
+// A milestone as a short stable text, for order assertions.
+fn milestone_name(e: &RecoveryEvent<'_>) -> String {
+    use RecoveryEvent as R;
+    match e {
+        R::PassStart { pass, .. } => format!("start {pass}"),
+        R::PassDone {
+            pass,
+            wedged,
+            halted,
+            ..
+        } => {
+            let end = if *wedged {
+                " wedged"
+            } else if *halted {
+                " halted"
+            } else {
+                ""
+            };
+            format!("done {pass}{end}")
+        }
+        R::PatchesStart { max, .. } => format!("patches {max}"),
+        R::Stopped { pass } => format!("stopped {pass}"),
+        R::MapUnreadable { pass, .. } => format!("map unreadable {pass}"),
+        R::Converged { pass } => format!("converged {pass}"),
+        R::PatchFailed { pass, .. } => format!("failed {pass}"),
+        R::NoProgress { pass, .. } => format!("no progress {pass}"),
+        R::Promoted { intact, .. } => format!("promoted {intact}"),
+        R::LossUnmeasured { .. } => "unmeasured".into(),
     }
 }
 
@@ -2982,11 +3020,12 @@ fn measured_titles_follow_the_job_audio_filter() {
 
 // ── Patch failure and sweep resume policy ──
 
-// Bad at LBA 1000 during the sweep; every read once a patch pass is about to start is a
-// key stop, which fails the patch pass.
+// Bad at LBA 1000 during the sweep; every read once a patch pass is about to start fails
+// with `error`, which fails the patch pass.
 struct PatchBreaker {
     inner: MultiSpotReader,
     patching: bool,
+    error: fn() -> libfreemkv::Error,
 }
 impl libfreemkv::SectorSource for PatchBreaker {
     fn read_sectors(
@@ -2997,7 +3036,7 @@ impl libfreemkv::SectorSource for PatchBreaker {
         recovery: bool,
     ) -> libfreemkv::Result<usize> {
         if self.patching {
-            return Err(libfreemkv::Error::WholeDiscKeyMissing);
+            return Err((self.error)());
         }
         self.inner.read_sectors(lba, count, buf, recovery)
     }
@@ -3016,12 +3055,14 @@ impl PassHost for PatchBreaker {
 
 fn patch_failure_run(
     policy: Option<OnPatchFailure>,
+    error: fn() -> libfreemkv::Error,
     tag: &str,
-) -> (crate::Result<MultipassResult>, EventLog) {
-    let (_dir, iso, _map, disc) = in_title_damage_fixture(tag);
+) -> (crate::Result<MultipassResult>, EventLog, MapStats) {
+    let (_dir, iso, map, disc) = in_title_damage_fixture(tag);
     let mut host = PatchBreaker {
         inner: never_healing_reader(),
         patching: false,
+        error,
     };
     let defaults = MultipassOpts::default();
     let opts = MultipassOpts {
@@ -3043,12 +3084,17 @@ fn patch_failure_run(
         &log,
         &halt,
     );
-    (r, log)
+    let stats = Mapfile::load(&map).unwrap().stats();
+    (r, log, stats)
 }
 
 #[test]
 fn a_failed_patch_pass_fails_the_run_by_default() {
-    let (r, log) = patch_failure_run(None, "patch-fail-default");
+    let (r, log, _) = patch_failure_run(
+        None,
+        || libfreemkv::Error::WholeDiscKeyMissing,
+        "patch-fail-default",
+    );
     assert!(
         matches!(r, Err(libfreemkv::Error::WholeDiscKeyMissing)),
         "{r:?}"
@@ -3061,7 +3107,11 @@ fn a_failed_patch_pass_fails_the_run_by_default() {
 
 #[test]
 fn a_failed_patch_pass_finishes_the_run_under_the_finish_policy() {
-    let (r, log) = patch_failure_run(Some(OnPatchFailure::Finish), "patch-fail-finish");
+    let (r, log, _) = patch_failure_run(
+        Some(OnPatchFailure::Finish),
+        || libfreemkv::Error::SourceTerminated,
+        "patch-fail-finish",
+    );
     let r = r.expect("Finish ends the passes and reports what was read");
     assert_eq!(r.passes, 1, "{r:?}");
     assert_eq!(
@@ -3524,4 +3574,277 @@ fn a_hard_read_failure_is_not_a_transport_to_recover() {
     let (r, calls) = sweep_over_a_dead_transport(false, true);
     assert!(r.is_err());
     assert_eq!(calls, 0);
+}
+
+// ── A sweep retried after a lost bus ──
+
+// A stamped disc whose bus is dead for any read past sector `dies_at`, until the host
+// recovers it.
+struct Dying {
+    inner: StampReader,
+    dies_at: Option<u32>,
+}
+impl libfreemkv::SectorSource for Dying {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> libfreemkv::Result<usize> {
+        if self.dies_at.is_some_and(|at| lba + count as u32 > at) {
+            return Err(libfreemkv::Error::ScsiError {
+                opcode: libfreemkv::scsi::SCSI_READ_10,
+                status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                sense: None,
+            });
+        }
+        self.inner.read_sectors(lba, count, buf, recovery)
+    }
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity
+    }
+}
+impl PassHost for Dying {
+    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+        self
+    }
+    fn recover_transport(&mut self, _attempt: u32, _e: &libfreemkv::Error) -> bool {
+        self.dies_at = None;
+        self.inner.reads.lock().unwrap().clear();
+        true
+    }
+}
+
+// A run whose first sweep attempt loses the bus past `dies_at`; the sectors attempt 2 read.
+fn rip_over_a_bus_loss(
+    disc: &libfreemkv::Disc,
+    iso: &std::path::Path,
+    raw: bool,
+    resume_sweep: Option<bool>,
+    dies_at: u32,
+) -> (MultipassResult, Vec<u32>) {
+    let (inner, reads) = stamp_reader(0xC2);
+    let mut host = Dying {
+        inner,
+        dies_at: Some(dies_at),
+    };
+    let opts = MultipassOpts {
+        max_passes: 1,
+        max_sweep_attempts: 2,
+        resume_sweep,
+        is_iso_output: true,
+        ..Default::default()
+    };
+    let job = Job {
+        raw,
+        ..raw_job(iso)
+    };
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None);
+    let r = recover(
+        disc,
+        &mut host,
+        iso,
+        &job,
+        &opts,
+        None,
+        &crate::NoopSink,
+        &halt,
+    )
+    .expect("the second attempt finishes");
+    assert!(host.dies_at.is_none(), "fixture check: the bus was lost");
+    let reads = reads.lock().unwrap().clone();
+    (r, reads)
+}
+
+// An earlier rip at `iso`: every sector Finished and marked 0xA1, its map naming `raw`.
+fn finished_image(disc: &libfreemkv::Disc, iso: &std::path::Path, raw: Option<bool>) {
+    let total = disc.capacity_bytes;
+    std::fs::write(iso, vec![0xA1u8; total as usize]).unwrap();
+    let mut map = Mapfile::create(&disc.mapfile_for(iso), total, "t").unwrap();
+    if let Some(raw) = raw {
+        map.set_raw(raw);
+    }
+    map.record(0, total, SectorStatus::Finished).unwrap();
+    map.flush().unwrap();
+}
+
+#[test]
+fn a_fresh_sweep_retried_before_it_replaced_the_old_map_stays_fresh() {
+    for (resume, old) in [(Some(false), Some(false)), (None, None)] {
+        let (_dir, iso) = scratch_iso("fresh-retry");
+        // Building a CSS reader reads the disc before the old map is removed.
+        let disc = libfreemkv::Disc {
+            format: libfreemkv::DiscFormat::Dvd,
+            content_format: libfreemkv::ContentFormat::DvdPs,
+            encrypted: true,
+            css: Some(libfreemkv::css::CssState {
+                title_key: [0x11, 0x22, 0x33, 0x44, 0x55],
+                crack_span: None,
+            }),
+            ..whole_disc()
+        };
+        finished_image(&disc, &iso, old);
+        let (r, reads) = rip_over_a_bus_loss(&disc, &iso, false, resume, 0);
+        assert_source_lba_coverage(&reads, 4096);
+        assert_eq!(marker_at(&iso, 3000), 0xC2);
+        assert!(r.complete, "{r:?}");
+    }
+}
+
+// ── Loss that only partly can be timed, and the badge of a refused run ──
+
+#[test]
+fn a_timed_loss_past_the_tolerance_aborts_beside_a_title_that_cannot_be_timed() {
+    let a = test_title(0, 100); // 7200 s over 100 sectors: 72 s a sector
+    let empty = libfreemkv::DiscTitle::empty();
+    let bad = [(0u64, 10 * 2048u64)];
+    let v = loss_verdict(false, &[&a, &empty], &bad, 30);
+    assert!(v.lost_ms.is_nan() && v.aborts, "{v:?}");
+    let v = loss_verdict(false, &[&a, &empty], &bad, 3600);
+    assert!(!v.aborts, "{v:?}");
+    let v = loss_verdict(false, &[&empty], &bad, 30);
+    assert!(!v.aborts, "{v:?}");
+}
+
+#[test]
+fn an_aborted_rip_with_no_counted_damage_is_not_badged_clean() {
+    let (_dir, iso, mapfile, disc) = in_title_damage_fixture("aborted-clean");
+    let mut reader = ZeroReader { capacity: 4096 };
+    let victim = mapfile.clone();
+    let sink = HookSink::new(
+        "skipping remaining patch passes",
+        false,
+        Box::new(move || {
+            let _ = std::fs::remove_file(&victim);
+            std::fs::create_dir_all(&victim).expect("sabotage: mapfile -> directory");
+        }),
+    );
+    let r = multipass_rip(
+        &disc,
+        &mut reader,
+        &iso,
+        &raw_job(&iso),
+        &iso_multipass(),
+        &sink,
+    )
+    .expect("an unreadable mapfile is a verdict, not an Err");
+    assert!(sink.did_fire());
+    assert!(r.aborted_for_loss);
+    assert_eq!(r.unreadable_bytes + r.pending_bytes, 0, "{r:?}");
+    assert_eq!(r.severity, crate::DamageSeverity::Serious);
+}
+
+// ── Stops and failures of a patch pass ──
+
+#[test]
+fn a_key_stop_in_a_patch_pass_fails_the_run_even_under_the_finish_policy() {
+    let (r, log, stats) = patch_failure_run(
+        Some(OnPatchFailure::Finish),
+        || libfreemkv::Error::WholeDiscKeyMissing,
+        "patch-key-stop",
+    );
+    assert!(
+        matches!(r, Err(libfreemkv::Error::WholeDiscKeyMissing)),
+        "{r:?}"
+    );
+    assert_eq!(
+        log.patch_failed.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(stats.bytes_unreadable, 0);
+    assert!(stats.bytes_retryable > 0);
+}
+
+// Cancels its op just before the first patch pass sets up.
+struct StopBeforePatch {
+    inner: MultiSpotReader,
+    op: libfreemkv::Halt,
+}
+impl PassHost for StopBeforePatch {
+    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+        &mut self.inner
+    }
+    fn before_patch(&mut self, _pass: u32) {
+        self.op.cancel();
+    }
+}
+
+#[test]
+fn a_stop_while_a_patch_pass_is_set_up_is_a_stop_not_a_failure() {
+    for policy in [OnPatchFailure::Fail, OnPatchFailure::Finish] {
+        let (_dir, iso, _map, disc) = in_title_damage_fixture("patch-setup-stop");
+        let op = libfreemkv::Halt::new();
+        let mut host = StopBeforePatch {
+            inner: never_healing_reader(),
+            op: op.clone(),
+        };
+        let opts = MultipassOpts {
+            max_passes: 3,
+            on_patch_failure: policy,
+            ..Default::default()
+        };
+        let sink = HookSink::new("never-logged-trigger", false, Box::new(|| {}));
+        let halt = crate::EngineHalt::new(&op, None);
+        let r = recover(
+            &disc,
+            &mut host,
+            &iso,
+            &raw_job(&iso),
+            &opts,
+            None,
+            &sink,
+            &halt,
+        )
+        .expect("a Stop is a result, not a failed pass");
+        assert!(r.halted, "{r:?}");
+        assert_eq!(r.passes, 1);
+        assert!(r.good_bytes > 0);
+        assert_eq!(r.unreadable_bytes, 0);
+        assert_eq!(
+            *sink.milestones.lock().unwrap(),
+            ["start 1", "done 1", "patches 3", "start 2", "stopped 2"],
+            "{policy:?}"
+        );
+    }
+}
+
+// ── A single pass told whether to resume ──
+
+#[test]
+fn a_single_pass_told_not_to_resume_reads_the_disc_again() {
+    for scope in [None, Some(&[(0u32, 4096u32)][..])] {
+        let (_dir, iso) = scratch_iso("single-no-resume");
+        let disc = whole_disc();
+        finished_image(&disc, &iso, Some(true));
+        let mut map = Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
+        map.record(1000 * 2048, 8 * 2048, SectorStatus::Unreadable)
+            .unwrap();
+        map.flush().unwrap();
+        drop(map);
+        let (mut reader, reads) = stamp_reader(0xB2);
+        let opts = MultipassOpts {
+            max_passes: 0,
+            resume_sweep: Some(false),
+            is_iso_output: true,
+            ..Default::default()
+        };
+        let op = libfreemkv::Halt::new();
+        let halt = crate::EngineHalt::new(&op, None);
+        let r = recover(
+            &disc,
+            &mut ReaderHost(&mut reader),
+            &iso,
+            &raw_job(&iso),
+            &opts,
+            scope,
+            &crate::NoopSink,
+            &halt,
+        )
+        .expect("a single pass");
+        assert!(r.complete, "{scope:?}: {r:?}");
+        assert_source_lba_coverage(&reads.lock().unwrap(), 4096);
+        assert_eq!(marker_at(&iso, 0), 0xB2);
+    }
 }
