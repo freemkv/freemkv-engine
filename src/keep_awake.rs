@@ -62,6 +62,7 @@ fn start(turn: u64) {
     }
     let asked = std::thread::Builder::new()
         .name("freemkv-keep-awake-start".into())
+        .stack_size(crate::run::SMALL_STACK)
         .spawn(move || {
             let inhibitor = os::start();
             let line = match inhibitor.is_some() {
