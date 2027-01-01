@@ -29,8 +29,8 @@ pub struct Suggestion {
 // A new cluster starts where the next title runs more than 15% longer than the previous one.
 const CLUSTER_GAP_PERCENT: f64 = 115.0;
 
-// More candidates than libfreemkv partitions, or more steps than this, are no real disc: no
-// suggestion is made, and the operator picks.
+// With more candidates than libfreemkv partitions, or more steps than this, no suggestion is
+// made, and the operator picks.
 const MAX_CANDIDATES: usize = 4096;
 const MAX_SPAN_STEPS: usize = 1 << 30;
 
@@ -191,7 +191,7 @@ impl SelectionModel<'_> {
     /// play-alls and partial-overlap variants (kept: the `audio`/`presentation` match, else
     /// canonical scan presentation), clustered by video and primary audio language and
     /// by 15% duration gaps.
-    /// Empty for more titles or segments than any real disc has.
+    /// Empty when the titles or segments are too many to compare.
     pub fn suggest_episodes(
         &self,
         audio: &StreamFilter,

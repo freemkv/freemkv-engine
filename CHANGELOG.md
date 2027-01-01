@@ -84,6 +84,12 @@ project follows semantic versioning.
 - Languages can be given by their everyday English names, such as Greek, Cantonese, Mandarin, Farsi or Punjabi.
 - `zh-yue` means Cantonese and `zh-cmn` Mandarin, no longer any Chinese track.
 - A rejected TMDB key is logged for every client that meets it, not only for the first one in a minute.
+- A label that joins season and disc ("FARGO_S2D3") is read as that season and disc of a TV show. It was filed as season 1, disc 1, or as a film.
+- A format code run onto a title ("TOY_STORY4K", "DESPICABLE_ME3D") is no longer read as a sequel number; such a disc is held for review.
+- A one-word sequel ("CARS2", "APOLLO13") is found under its title.
+- The language names Konkani, Dogri, Marwari, Ainu and Fang match the codes discs carry.
+- Language names are accepted in any case, accented letters included ("BOKMÅL").
+- The episode suggestion no longer runs for hours on a disc with a huge number of titles or segments: the disc is held for review without one.
 
 ## [1.8.15] — 2026-12-30
 
