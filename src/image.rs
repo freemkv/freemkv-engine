@@ -5,6 +5,7 @@
 
 use crate::image_scan::ImageScan;
 use crate::keys::{KeyParams, covers_scope, key_source_factory, log_status, scope_keyed};
+use crate::multipass::SECTOR_BYTES;
 use crate::recovery::mapfile::{DiscIdentity, Mapfile, check_identity, vid_fingerprint};
 use libfreemkv::keys::{KeyRing, KeyScope};
 use libfreemkv::{Error, KeySourceFactory};
@@ -708,8 +709,8 @@ fn check_prescanned(
     let have = reader.capacity_sectors();
     if have < disc.capacity_sectors {
         return Err(Error::ImageTruncated {
-            have: have as u64 * 2048,
-            want: disc.capacity_sectors as u64 * 2048,
+            have: have as u64 * SECTOR_BYTES,
+            want: disc.capacity_sectors as u64 * SECTOR_BYTES,
         });
     }
     let norm = |h: &str| libfreemkv::hex::strip_hex_prefix(h).to_ascii_lowercase();
@@ -815,7 +816,7 @@ fn key_file_unread(
             located = true;
             let file: Vec<(u64, u64)> = extents
                 .iter()
-                .map(|&(s, n)| (s as u64 * 2048, n as u64 * 2048))
+                .map(|&(s, n)| (s as u64 * SECTOR_BYTES, n as u64 * SECTOR_BYTES))
                 .collect();
             if !crate::recovery::mapfile::intersect(&unread, &file).is_empty() {
                 return Ok(true);
