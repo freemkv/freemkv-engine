@@ -178,7 +178,7 @@ pub(crate) fn copy_titled(
     let mf_path = disc.mapfile_for(path);
     // The pass it dispatches to settles again and skips what this could not settle.
     names::settle_before_pass(path);
-    if mf_path.exists() {
+    if mf_path.try_exists().map_err(Error::from)? {
         // A corrupt map restarts clean, as the sweep's own resume does; an unreadable one fails.
         let mut map = match mapfile::Mapfile::load(&mf_path) {
             Ok(map) => map,
@@ -1039,7 +1039,7 @@ fn sweep_linked(
     // unsafe (copy()'s dispatch forces a fresh sweep here too) — under-cover abandons
     // the tail, over-cover reads past capacity. Same downgrade for direct sweep() calls.
     let mut resume = opts.resume;
-    if resume && mapfile_path.exists() {
+    if resume && mapfile_path.try_exists().map_err(Error::from)? {
         match mapfile::Mapfile::load(&mapfile_path) {
             Ok(existing) => {
                 // Identity first, crucially BEFORE `stamp_identity` below: that stamps
