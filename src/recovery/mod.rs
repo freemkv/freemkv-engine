@@ -663,12 +663,20 @@ pub(crate) fn pass_failure<R>(
 }
 
 // What a pass's teardown tells the run, however the pass ends: that its output stopped taking
-// data, and the undecryptable units of the last saved map (after a clean close, all of them).
-fn note_teardown<R>(finished: &Result<R>, map: &mapfile::MapfileDisown, halt: &EngineHalt<'_>) {
+// data, and the last saved map's undecryptable units (all, after a clean close). Returns that
+// map's counts.
+fn note_teardown<R>(
+    finished: &Result<R>,
+    map: &mapfile::MapfileDisown,
+    halt: &EngineHalt<'_>,
+) -> mapfile::MapStats {
+    // Both of one save: an abandoned consumer may still publish another.
+    let (stats, blanked) = map.saved();
     if finished.as_ref().is_err_and(crate::multipass::output_hung) {
         halt.mark_output_hung();
     }
-    halt.note_blanked(map.saved_blanked());
+    halt.note_blanked(blanked);
+    stats
 }
 
 // A failed image write/seek: earlier records may cover bytes that never reach disk (a
@@ -758,10 +766,10 @@ pub(crate) fn finish_bounded_disowning<I: Send + 'static, R: Send + 'static>(
 pub(crate) fn saved_at_stop<R>(
     finished: &Result<R>,
     halt: &libfreemkv::halt::Halt,
-    map: &mapfile::MapfileDisown,
+    saved: mapfile::MapStats,
 ) -> Option<mapfile::MapStats> {
     let abandoned = matches!(finished, Err(Error::Halted)) && halt.is_cancelled();
-    abandoned.then(|| map.saved_stats())
+    abandoned.then_some(saved)
 }
 
 // The result of a copy with no pass to run. No pass compares the disc with the image, so it is
@@ -1943,7 +1951,7 @@ fn sweep_linked(
     // `Pipeline::finish` would re-block on the stalled consumer, so Stop never returns.
     let consumer_failed = pipe.consumer_failed();
     let summary = finish_bounded_disowning(pipe, &send_halt, &map_disown);
-    note_teardown(&summary, &map_disown, halt);
+    let saved = note_teardown(&summary, &map_disown, halt);
 
     // The producer's error wins, unless the consumer's apply failed first: then its write
     // error is the cause (see `pass_failure`).
@@ -1962,7 +1970,7 @@ fn sweep_linked(
         }
         return Err(pass_failure(e, summary, consumer_failed));
     }
-    let summary = match saved_at_stop(&summary, &send_halt, &map_disown) {
+    let summary = match saved_at_stop(&summary, &send_halt, saved) {
         Some(stats) => sweep::ConsumerSummary {
             stats,
             cut_short: true,

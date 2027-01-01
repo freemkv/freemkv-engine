@@ -899,7 +899,7 @@ fn a_stop_on_a_slow_output_reports_what_the_saved_map_holds() {
         }
         halt.cancel();
         let finished = crate::recovery::finish_bounded_disowning(pipe, &halt, &disown);
-        let saved = crate::recovery::saved_at_stop(&finished, &halt, &disown);
+        let saved = crate::recovery::saved_at_stop(&finished, &halt, disown.saved().0);
         assert_eq!(saved.is_none(), closes, "sync {sync_secs} s");
         let stats = saved.unwrap_or_else(|| {
             let summary = finished.expect("a Stop is not a failure");

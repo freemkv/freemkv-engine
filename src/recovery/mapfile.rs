@@ -229,15 +229,11 @@ impl MapfileDisown {
         live.push((self.1.clone(), Arc::downgrade(&self.0)));
     }
 
-    /// The counts of the map as its file last held its runs, in the pass's own scope
-    /// ([`Mapfile::note_saved`]). Never more than the file holds.
-    pub(crate) fn saved_stats(&self) -> MapStats {
-        self.2.lock().unwrap_or_else(PoisonError::into_inner).0
-    }
-
-    /// The undecryptable units of that same saved map.
-    pub(crate) fn saved_blanked(&self) -> u64 {
-        self.2.lock().unwrap_or_else(PoisonError::into_inner).1
+    /// The counts of the map as its file last held its runs, in the pass's own scope, and its
+    /// undecryptable units, both of one save ([`Mapfile::note_saved`]). Never more than the
+    /// file holds.
+    pub(crate) fn saved(&self) -> (MapStats, u64) {
+        *self.2.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
