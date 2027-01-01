@@ -852,7 +852,7 @@ fn a_stop_at_the_last_read_drops_the_queued_batches() {
     let mut o = opts(false, true);
     o.batch_sectors = Some(32);
     o.halt = Some(flag);
-    sweep::SLOW_CONSUMER.with(|c| c.set(Some((Duration::from_millis(20), Duration::ZERO))));
+    sweep::SLOW_CONSUMER.with(|c| c.set(Some((Duration::from_millis(50), Duration::ZERO))));
     let res = sweep(&d, &mut r, &iso, &o);
     sweep::SLOW_CONSUMER.with(|c| c.set(None));
     let res = res.expect("a stop is not an error");

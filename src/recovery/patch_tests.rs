@@ -1407,7 +1407,7 @@ fn a_failed_write_ends_the_pass_at_the_next_read() {
         before: |lba: u32, _: u16| {
             (lba != 100).then(|| {
                 failed += 1;
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_millis(50));
                 sense_error(lba, 0x03, 0x11)
             })
         },
@@ -1431,8 +1431,7 @@ fn reported_work(bad: &[u32], before: impl FnMut(u32, u16) -> Option<Error> + Se
     let mut reader = Scripted { fill: 0x5A, before };
     let opts = PatchOptions::for_patch_pass(false, Some(&reporter), None);
     patch(&disc, &mut reader, &iso, &opts).expect("the pass completes");
-    let seen = done.lock().unwrap().clone();
-    seen
+    done.lock().unwrap().clone()
 }
 
 #[test]

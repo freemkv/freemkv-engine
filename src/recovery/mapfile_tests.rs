@@ -1884,7 +1884,7 @@ fn a_mapfile_with_too_many_entries_is_refused() {
     let over = load_text("cap5", &format!("{four}0x2000 0x800 +\n"));
     let at = load_text("cap4", four);
     ENTRY_CAP.with(|c| c.set(None));
-    let e = over.err().expect("five runs are over a cap of four");
+    let e = over.expect_err("five runs are over a cap of four");
     assert_eq!(invalid_kind(&e), Some("too_large"));
     at.expect("four runs are not");
 }
