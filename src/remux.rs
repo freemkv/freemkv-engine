@@ -1056,6 +1056,8 @@ fn land_verified(
         remove: rio.remover(),
         wait: timing.cleanup_wait,
     };
+    // Checked again: the target may have appeared while this remux waited for the lock.
+    refuse_existing(job)?;
     remove_stale_partial(partial)?;
     cleanup.partials.push(partial.to_path_buf());
     let mut beacon = None;
