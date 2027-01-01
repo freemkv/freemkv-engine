@@ -466,10 +466,8 @@ impl Mapfile {
             // skip over it.
             if !saw_current_line {
                 saw_current_line = true;
-                // Discriminate by ddrescue's line shape, not a `0x`-prefix heuristic
-                // (that dropped a data line whose size lacked `0x`). A current line's
-                // 2nd field is a single status char; a data line's is the size.
-                // `is_current_line` looks at the first three fields.
+                // Told apart by ddrescue's line shape, not by a `0x` prefix, which a size may lack: a
+                // current line's 2nd field is one status char, a data line's is the size.
                 let fields: Vec<&str> = t.split_whitespace().take(3).collect();
                 if is_current_line(&fields) {
                     continue;
