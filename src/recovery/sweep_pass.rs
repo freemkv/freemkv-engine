@@ -444,9 +444,12 @@ pub(super) fn sweep_linked(
     let send_halt = lib.clone();
     // A stats request the full queue refused: the next hand-off takes it along.
     let stats_owed = std::cell::Cell::new(false);
+    // How a step of the read loop went: `Err` ends the loop, with the error that fails the pass or
+    // `None` for a Stop.
+    type Ended = std::result::Result<(), Option<Error>>;
     // One hand-off; `Err` ends the read loop (see `SendStall::pass_error`). Owed stats go first:
     // where the queue is still full, this hand-off waits for the writer anyway.
-    let send = |item: WorkItem| -> std::result::Result<(), Option<Error>> {
+    let send = |item: WorkItem| -> Ended {
         if stats_owed.get() && !send_halt.is_cancelled() {
             send_bounded(&pipe, WorkItem::StatsRequest, &send_halt)
                 .map_err(SendStall::pass_error)?;
@@ -465,7 +468,6 @@ pub(super) fn sweep_linked(
     // as `Good`. Never advanced by a skip or a gap fill, so it can be shown to
     // a user as "recovered" without lying. See the progress tick below.
     let mut bytes_good_done = 0u64;
-    let mut halt_requested = false;
     let copy_t0 = std::time::Instant::now();
     tracing::info!(
         target: "freemkv::scan",
@@ -484,17 +486,30 @@ pub(super) fn sweep_linked(
     // emitting "no silent hang" liveness even between the 100-iter marks.
     let mut last_log_time = std::time::Instant::now();
     let mut read_ctx = read_error::ReadCtx::for_sweep(batch);
-    let mut cached_snapshot: Option<ProgressSnapshot> = None;
+    let mut snapshot: Option<ProgressSnapshot> = None;
     let main_title = progress_title(disc, main_title);
-    // Derived from `cached_snapshot.bad_ranges` + the main title only, changing
+    // Derived from `snapshot.bad_ranges` + the main title only, changing
     // exactly when a new snapshot lands — not once per batch. The old per-iteration
     // recompute ran `bytes_bad_in_title` (O(ranges x extents)) up to 1.6M times/rip.
-    let (mut cached_main_title_bad, mut cached_located) =
-        patch::title_damage(main_title, &prior_damage, pass_scope.as_deref());
+    let mut damage = patch::title_damage(main_title, &prior_damage, pass_scope.as_deref());
     let mut last_tick: Option<std::time::Instant> = None;
     // A tick the throttle skipped: reported once the pass completes, so its bar ends at 100%.
     let mut tick_owed = false;
-    let mut producer_err: Option<Error> = None;
+    let report = |to: &dyn libfreemkv::Events,
+                  snap: &Option<ProgressSnapshot>,
+                  (bad, located): &(u64, libfreemkv::progress::LocatedProgress),
+                  done: u64,
+                  good: u64| {
+        let pp = bar.tick(main_title, snap.as_ref(), *bad, located, done, good);
+        to.event(&libfreemkv::Event::Pass(&pp));
+    };
+    // Waits `secs` out.
+    let nap = |secs| -> Ended {
+        match sleep_secs_or_halt(secs, halt) {
+            true => Err(None),
+            false => Ok(()),
+        }
+    };
 
     tracing::trace!(
         target: "freemkv::disc",
@@ -514,275 +529,211 @@ pub(super) fn sweep_linked(
     // The reader's running count of units it could not decrypt, as last sent on.
     let mut blanked_seen = reader.blanked_units();
 
-    'outer: for (region_pos, region_size) in regions {
-        // Snap to whole sectors before the range becomes a cursor: mapfile ranges
-        // are BYTE ranges (ddrescue `-b 512` interop), and an unaligned offset
-        // truncates to the wrong LBA and records shifted payload as Finished.
-        let (region_pos, region_size) = snap_to_sectors(region_pos, region_size);
-        let region_end = region_pos + region_size;
-        let mut pos = region_pos;
-        tracing::trace!(
-            target: "freemkv::disc",
-            phase = "region_enter",
-            region_pos,
-            region_size,
-            region_end,
-            "entering NonTried region"
-        );
-
-        while pos < region_end {
-            if halt.is_cancelled() {
-                halt_requested = true;
-                break 'outer;
-            }
-
-            // Inner block ends snap back onto the file's unit grid, so a bad unit fails one block.
-            let mut block_bytes = (region_end - pos).min(batch as u64 * 2048);
-            if pos + block_bytes < region_end {
-                let end = reader.unit_block_end(pos / 2048, (pos + block_bytes) / 2048);
-                block_bytes = end * 2048 - pos;
-            }
-            let block_lba = (pos / 2048) as u32;
-            let block_count = (block_bytes / 2048) as u16;
-            let recovery = !opts.skip_on_error;
-
-            // `require_full_read`, not a bare `Ok(_)`: `buf` is reused each iteration,
-            // so a short transfer would put the PREVIOUS block's tail into `Good` and
-            // write it as recovered data. Routed into the Err arms instead.
-            let read_result = require_full_read(
-                reader.read_sectors(
-                    block_lba,
-                    block_count,
-                    &mut buf[..block_bytes as usize],
-                    recovery,
-                ),
-                block_bytes as usize,
-                block_lba,
+    let ended = (|| -> Ended {
+        for (region_pos, region_size) in regions {
+            // Snap to whole sectors before the range becomes a cursor: mapfile ranges
+            // are BYTE ranges (ddrescue `-b 512` interop), and an unaligned offset
+            // truncates to the wrong LBA and records shifted payload as Finished.
+            let (region_pos, region_size) = snap_to_sectors(region_pos, region_size);
+            let region_end = region_pos + region_size;
+            let mut pos = region_pos;
+            tracing::trace!(
+                target: "freemkv::disc",
+                phase = "region_enter",
+                region_pos,
+                region_size,
+                region_end,
+                "entering NonTried region"
             );
 
-            match read_result {
-                Ok(_) => {
-                    read_ok_count += 1;
-                    // `ReadCtx` owns the damage zone (its exit resets the jump multiplier too); the
-                    // drive speed follows it.
-                    let was_in_zone = read_ctx.in_damage_zone;
-                    read_ctx.on_success();
-                    if was_in_zone && !read_ctx.in_damage_zone {
-                        reader.set_speed(section_recover::SPEED_MAX_KBS);
-                        tracing::debug!(
-                            target: "freemkv::disc",
-                            phase = "damage_exit",
-                            lba = block_lba,
-                            "Exited damage zone; restoring max read speed"
-                        );
-                    }
-                    // on_success() above reset bridge_degradation_count. The plaintext read
-                    // buffer moves on, cut to the block; the next read gets a recycled one
-                    // (stale bytes, which `require_full_read` never lets out).
-                    let mut send_buf = std::mem::replace(&mut buf, pool.take());
-                    send_buf.truncate(block_bytes as usize);
-                    let blanked = reader.blanked_units();
-                    let units = blanked.saturating_sub(blanked_seen);
-                    blanked_seen = blanked;
-                    if units > 0
-                        && let Err(e) = send(WorkItem::Blanked { units })
-                    {
-                        (halt_requested, producer_err) = (e.is_none(), e);
-                        break 'outer;
-                    }
-                    if let Err(e) = send(WorkItem::Good { pos, buf: send_buf }) {
-                        (halt_requested, producer_err) = (e.is_none(), e);
-                        break 'outer;
-                    }
-                    bytes_good_done = bytes_good_done.saturating_add(block_bytes);
-                    bytes_done = bytes_done.saturating_add(block_bytes);
-                    pos += block_bytes;
+            while pos < region_end {
+                if halt.is_cancelled() {
+                    return Err(None);
                 }
-                // A Stop that landed mid-read (the drive's LD3 `Halted`): the pass ends
-                // halted and the block stays NonTried, never zero-filled as damage.
-                Err(Error::Halted) => {
-                    halt_requested = true;
-                    break 'outer;
+
+                // Inner block ends snap back onto the file's unit grid: a bad unit fails one block.
+                let mut block_bytes = (region_end - pos).min(batch as u64 * 2048);
+                if pos + block_bytes < region_end {
+                    let end = reader.unit_block_end(pos / 2048, (pos + block_bytes) / 2048);
+                    block_bytes = end * 2048 - pos;
                 }
-                // Not skipping, or not disc damage (e.g. a decrypt refusal): abort
-                // with the real cause rather than zero-filling it as NonTrimmed.
-                Err(err) if !opts.skip_on_error || !is_damage_candidate(&err) => {
-                    producer_err = Some(classify_pass_abort(err, block_lba));
-                    break 'outer;
-                }
-                Err(err) => {
-                    read_err_count += 1;
-                    let was_in_zone = read_ctx.in_damage_zone;
-                    let action = read_error::handle_read_error(&err, &mut read_ctx);
+                let block_lba = (pos / 2048) as u32;
+                let block_count = (block_bytes / 2048) as u16;
+                let recovery = !opts.skip_on_error;
 
-                    match action {
-                        read_error::ReadAction::Retry { pause_secs } => {
-                            if sleep_secs_or_halt(pause_secs, halt) {
-                                halt_requested = true;
-                                break 'outer;
-                            }
-                        }
-                        read_error::ReadAction::SkipBlock { pause_secs } => {
-                            let fill = WorkItem::SkipFill {
-                                pos,
-                                len: block_bytes,
-                            };
-                            if let Err(e) = send(fill) {
-                                (halt_requested, producer_err) = (e.is_none(), e);
-                                break 'outer;
-                            }
-                            bytes_done = bytes_done.saturating_add(block_bytes);
-                            if sleep_secs_or_halt(pause_secs, halt) {
-                                halt_requested = true;
-                                break 'outer;
-                            }
-                            pos += block_bytes;
-                        }
-                        read_error::ReadAction::JumpAhead {
-                            sectors,
-                            pause_secs,
-                        } => {
-                            let fill = WorkItem::SkipFill {
-                                pos,
-                                len: block_bytes,
-                            };
-                            if let Err(e) = send(fill) {
-                                (halt_requested, producer_err) = (e.is_none(), e);
-                                break 'outer;
-                            }
-                            bytes_done = bytes_done.saturating_add(block_bytes);
+                // `require_full_read`, not a bare `Ok(_)`: `buf` is reused each iteration,
+                // so a short transfer would put the PREVIOUS block's tail into `Good` and
+                // write it as recovered data. Routed into the Err arms instead.
+                let read_result = require_full_read(
+                    reader.read_sectors(
+                        block_lba,
+                        block_count,
+                        &mut buf[..block_bytes as usize],
+                        recovery,
+                    ),
+                    block_bytes as usize,
+                    block_lba,
+                );
 
-                            // Every Pass-1 jump follows the error that entered the zone.
-                            if !was_in_zone {
-                                reader.set_speed(0x0000);
-                                tracing::debug!(
-                                    target: "freemkv::disc",
-                                    phase = "damage_enter",
-                                    lba = block_lba,
-                                    "Entered damage zone; dropping to minimum read speed"
-                                );
-                            }
-
-                            // Saturating throughout: read_error computes sector count
-                            // with saturating_mul as "defence in depth"; honor the same
-                            // guarantee here so a pathological jump distance can't wrap.
-                            let jump_pos = pos
-                                .saturating_add(block_bytes)
-                                .saturating_add(sectors.saturating_mul(2048))
-                                .min(region_end);
-                            let gap_start = pos + block_bytes;
-                            let gap_bytes = jump_pos.saturating_sub(gap_start);
-                            let mut at = gap_start;
-                            while at < jump_pos {
-                                let len = (jump_pos - at).min(FILL_ITEM_BYTES);
-                                #[cfg(test)]
-                                LONGEST_FILL.with(|m| m.set(m.get().max(len)));
-                                if let Err(e) = send(WorkItem::SkipFill { pos: at, len }) {
-                                    (halt_requested, producer_err) = (e.is_none(), e);
-                                    break 'outer;
-                                }
-                                bytes_done = bytes_done.saturating_add(len);
-                                at += len;
-                            }
-                            tracing::warn!(
+                let was_in_zone = read_ctx.in_damage_zone;
+                match read_result {
+                    Ok(_) => {
+                        read_ok_count += 1;
+                        // `ReadCtx` owns the damage zone (its exit resets the jump multiplier too);
+                        // the drive speed follows it.
+                        read_ctx.on_success();
+                        if was_in_zone && !read_ctx.in_damage_zone {
+                            reader.set_speed(section_recover::SPEED_MAX_KBS);
+                            tracing::debug!(
                                 target: "freemkv::disc",
-                                phase = "damage_jump",
-                                from_lba = block_lba,
-                                to_lba = (jump_pos / 2048) as u32,
-                                jump_mb = gap_bytes / 1_048_576,
-                                "damage-jump"
+                                phase = "damage_exit",
+                                lba = block_lba,
+                                "Exited damage zone; restoring max read speed"
                             );
-                            pos = jump_pos;
-                            if sleep_secs_or_halt(pause_secs, halt) {
-                                halt_requested = true;
-                                break 'outer;
-                            }
                         }
-                        read_error::ReadAction::AbortPass => {
-                            producer_err = Some(classify_pass_abort(err, block_lba));
-                            break 'outer;
+                        // on_success() above reset bridge_degradation_count. The plaintext read
+                        // buffer moves on, cut to the block; the next read gets a recycled one
+                        // (stale bytes, which `require_full_read` never lets out).
+                        let mut send_buf = std::mem::replace(&mut buf, pool.take());
+                        send_buf.truncate(block_bytes as usize);
+                        let blanked = reader.blanked_units();
+                        let units = blanked.saturating_sub(blanked_seen);
+                        blanked_seen = blanked;
+                        if units > 0 {
+                            send(WorkItem::Blanked { units })?;
+                        }
+                        send(WorkItem::Good { pos, buf: send_buf })?;
+                        bytes_good_done = bytes_good_done.saturating_add(block_bytes);
+                        bytes_done = bytes_done.saturating_add(block_bytes);
+                        pos += block_bytes;
+                    }
+                    // A Stop that landed mid-read (the drive's LD3 `Halted`): the pass ends
+                    // halted and the block stays NonTried, never zero-filled as damage.
+                    Err(Error::Halted) => return Err(None),
+                    // Not skipping, or not disc damage (e.g. a decrypt refusal): abort
+                    // with the real cause rather than zero-filling it as NonTrimmed.
+                    Err(err) if !opts.skip_on_error || !is_damage_candidate(&err) => {
+                        return Err(Some(classify_pass_abort(err, block_lba)));
+                    }
+                    Err(err) => {
+                        read_err_count += 1;
+                        let mut fill = |pos, len| -> Ended {
+                            send(WorkItem::SkipFill { pos, len })?;
+                            bytes_done = bytes_done.saturating_add(len);
+                            Ok(())
+                        };
+                        match read_error::handle_read_error(&err, &mut read_ctx) {
+                            read_error::ReadAction::Retry { pause_secs } => nap(pause_secs)?,
+                            read_error::ReadAction::SkipBlock { pause_secs } => {
+                                fill(pos, block_bytes)?;
+                                pos += block_bytes;
+                                nap(pause_secs)?;
+                            }
+                            read_error::ReadAction::JumpAhead {
+                                sectors,
+                                pause_secs,
+                            } => {
+                                fill(pos, block_bytes)?;
+
+                                // Every Pass-1 jump follows the error that entered the zone.
+                                if !was_in_zone {
+                                    reader.set_speed(0x0000);
+                                    tracing::debug!(
+                                        target: "freemkv::disc",
+                                        phase = "damage_enter",
+                                        lba = block_lba,
+                                        "Entered damage zone; dropping to minimum read speed"
+                                    );
+                                }
+
+                                pos += block_bytes;
+                                // Saturating throughout: read_error computes sector count
+                                // with saturating_mul as "defence in depth"; honor the same
+                                // guarantee here so a pathological jump distance can't wrap.
+                                let jump_pos = pos
+                                    .saturating_add(sectors.saturating_mul(2048))
+                                    .min(region_end);
+                                let gap_bytes = jump_pos.saturating_sub(pos);
+                                while pos < jump_pos {
+                                    let len = (jump_pos - pos).min(FILL_ITEM_BYTES);
+                                    #[cfg(test)]
+                                    LONGEST_FILL.with(|m| m.set(m.get().max(len)));
+                                    fill(pos, len)?;
+                                    pos += len;
+                                }
+                                tracing::warn!(
+                                    target: "freemkv::disc",
+                                    phase = "damage_jump",
+                                    from_lba = block_lba,
+                                    to_lba = (jump_pos / 2048) as u32,
+                                    jump_mb = gap_bytes / 1_048_576,
+                                    "damage-jump"
+                                );
+                                nap(pause_secs)?;
+                            }
+                            read_error::ReadAction::AbortPass => {
+                                return Err(Some(classify_pass_abort(err, block_lba)));
+                            }
                         }
                     }
                 }
-            }
 
-            iter_count += 1;
+                iter_count += 1;
 
-            // Drain any consumer-side stats snapshot.
-            // A snapshot without ranges means the damage is unchanged: keep what was derived.
-            if let Some(mut snap) = try_recv_progress(&prog_rx) {
-                if let Some(ranges) = &snap.bad_ranges {
-                    (cached_main_title_bad, cached_located) =
-                        patch::title_damage(main_title, ranges, pass_scope.as_deref());
+                // Drain any consumer-side stats snapshot.
+                // A snapshot without ranges means the damage is unchanged: keep what was derived.
+                if let Some(mut snap) = try_recv_progress(&prog_rx) {
+                    if let Some(ranges) = &snap.bad_ranges {
+                        damage = patch::title_damage(main_title, ranges, pass_scope.as_deref());
+                    }
+                    snap.stats = snap.stats.less(&outside);
+                    snapshot = Some(snap);
                 }
-                snap.stats = snap.stats.less(&outside);
-                cached_snapshot = Some(snap);
-            }
 
-            // Heartbeat: this gate, its counters and the LBA below are DIAGNOSTIC-ONLY, and
-            // carry eight mutants no test here can kill.
-            let time_due = last_log_time.elapsed() >= std::time::Duration::from_secs(5);
-            if iter_count - last_log_iter >= 100 || time_due {
-                last_log_iter = iter_count;
-                last_log_time = std::time::Instant::now();
-                // Promoted trace -> debug ("no silent hangs"): the heartbeat must be
-                // visible at the standard debug level, not only the trace firehose.
-                let lba = (pos / 2048) as u32;
-                if let Some(ref snap) = cached_snapshot {
+                // Heartbeat: this gate, its counters and the LBA below are DIAGNOSTIC-ONLY, and
+                // carry eight mutants no test here can kill.
+                let time_due = last_log_time.elapsed() >= std::time::Duration::from_secs(5);
+                if iter_count - last_log_iter >= 100 || time_due {
+                    last_log_iter = iter_count;
+                    last_log_time = std::time::Instant::now();
+                    // Promoted trace -> debug ("no silent hangs"): the heartbeat must be
+                    // visible at the standard debug level, not only the trace firehose.
+                    let stats = snapshot.as_ref().map(|s| &s.stats);
                     tracing::debug!(
                         target: "freemkv::disc",
                         phase = "iter_progress",
                         iter_count,
                         read_ok_count,
                         read_err_count,
-                        lba,
+                        lba = (pos / 2048) as u32,
                         pos,
                         region_end,
-                        bytes_good = snap.stats.bytes_good,
-                        bytes_pending = snap.stats.bytes_pending,
+                        bytes_good = stats.map(|s| s.bytes_good),
+                        bytes_pending = stats.map(|s| s.bytes_pending),
                         copy_elapsed_ms = copy_t0.elapsed().as_millis() as u64,
                         "sweep inner iter"
                     );
-                } else {
-                    tracing::debug!(
-                        target: "freemkv::disc",
-                        phase = "iter_progress",
-                        iter_count,
-                        read_ok_count,
-                        read_err_count,
-                        lba,
-                        pos,
-                        region_end,
-                        copy_elapsed_ms = copy_t0.elapsed().as_millis() as u64,
-                        "sweep inner iter"
-                    );
+                    // Never waits here: a request the full queue refuses goes with the next send.
+                    stats_owed.set(pipe.try_send(WorkItem::StatsRequest).is_err());
                 }
-                // Never waits here: a request the full queue refuses goes with the next hand-off.
-                stats_owed.set(pipe.try_send(WorkItem::StatsRequest).is_err());
-            }
 
-            if let Some(reporter) = opts.progress {
-                tick_owed = last_tick.is_some_and(|t| t.elapsed() < SWEEP_TICK);
-                if !tick_owed {
-                    last_tick = Some(std::time::Instant::now());
-                    let pp = bar.tick(
-                        main_title,
-                        cached_snapshot.as_ref(),
-                        cached_main_title_bad,
-                        &cached_located,
-                        bytes_done,
-                        bytes_good_done,
-                    );
-                    // The report point is a stop check: a front end stops from its events.
-                    reporter.event(&libfreemkv::Event::Pass(&pp));
-                    if halt.is_cancelled() {
-                        halt_requested = true;
-                        break 'outer;
+                if let Some(reporter) = opts.progress {
+                    tick_owed = last_tick.is_some_and(|t| t.elapsed() < SWEEP_TICK);
+                    if !tick_owed {
+                        last_tick = Some(std::time::Instant::now());
+                        // The report point is a stop check: a front end stops from its events.
+                        report(reporter, &snapshot, &damage, bytes_done, bytes_good_done);
+                        if halt.is_cancelled() {
+                            return Err(None);
+                        }
                     }
                 }
             }
         }
-    }
+        Ok(())
+    })();
+    let mut halt_requested = matches!(ended, Err(None));
+    let mut producer_err = ended.err().flatten();
 
     // Leave the drive as fast as the pass found it, however the loop ended (a dead bus takes
     // no command).
@@ -808,15 +759,7 @@ pub(super) fn sweep_linked(
         && producer_err.is_none()
         && let Some(reporter) = opts.progress
     {
-        let pp = bar.tick(
-            main_title,
-            cached_snapshot.as_ref(),
-            cached_main_title_bad,
-            &cached_located,
-            bytes_done,
-            bytes_good_done,
-        );
-        reporter.event(&libfreemkv::Event::Pass(&pp));
+        report(reporter, &snapshot, &damage, bytes_done, bytes_good_done);
     }
 
     // Producer is done; let the consumer drain and run close() (writeback, fsync,
