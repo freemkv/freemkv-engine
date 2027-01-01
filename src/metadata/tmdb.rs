@@ -803,16 +803,25 @@ pub fn season_from_label(label: &str) -> Option<u16> {
 
 /// Parse a disc number from a `label`: "… Disc 2" → 2, "GOT_S3_D4" → 4,
 /// "BD1" → 1, "S2D3" → 3. Returns 1..=99, else `None`. Used to sequence a multi-disc set.
+/// A capacity code ("BD50") is no disc number.
 pub fn disc_from_label(label: &str) -> Option<u16> {
     number_after_word(label, DISC_WORDS)
-        .or_else(|| joined_season_disc(label).map(|(_, disc)| disc))
-        .or_else(|| compact_token_number(label, DISC_PREFIXES))
+        .or_else(|| joined_season_disc(label).and_then(|(_, disc)| disc))
+        .or_else(|| {
+            label
+                .split([' ', '_', '-', '.', ':'])
+                .filter(|tok| !CAPACITY_CODES.contains(&tok.to_lowercase().as_str()))
+                .find_map(|tok| compact_token_number(tok, DISC_PREFIXES))
+        })
 }
 
 const DISC_PREFIXES: &[&str] = &["disc", "disk", "bd", "d"];
 
-// The season and disc that one token joins: "S2D3", "S01D02", "SEASON2DISC3".
-fn joined_season_disc(label: &str) -> Option<(u16, u16)> {
+// A disc's capacity in GB, never its number.
+const CAPACITY_CODES: &[&str] = &["bd25", "bd50", "bd66"];
+
+// The season and disc that one token joins: "S2D3", "S01D02", "SEASON2DISC3". "S2BD50" has no disc.
+fn joined_season_disc(label: &str) -> Option<(u16, Option<u16>)> {
     label.split([' ', '_', '-', '.', ':']).find_map(|tok| {
         let low = tok.to_lowercase();
         let rest = (SEASON_WORDS.iter().find_map(|word| low.strip_prefix(word)))
@@ -820,7 +829,7 @@ fn joined_season_disc(label: &str) -> Option<(u16, u16)> {
         let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
         let season = in_range(&rest[..rest.len() - tail.len()])?;
         let disc = compact_token_number(tail, DISC_PREFIXES)?;
-        Some((season, disc))
+        Some((season, (!CAPACITY_CODES.contains(&tail)).then_some(disc)))
     })
 }
 
