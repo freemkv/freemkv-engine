@@ -165,6 +165,7 @@ jobs:
         with:
           workspaces: freemkv-engine
       - run: cargo test --tests --no-fail-fast
+        env: { CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0 } # no debug info: linking with it takes the memory
         working-directory: freemkv-engine
 
   # cargo-deny — gates the RESOLVED dependency graph (RUSTSEC advisories, a
