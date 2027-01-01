@@ -427,6 +427,18 @@ pub(crate) fn cut_if_checked(path: &std::path::Path, image: &ImageState, same: b
         );
         return Ok(());
     }
+    // An undo knows its image by this length: cut, the next run would drop it unapplied.
+    let undo = names::names_undo_path(path);
+    if undo.try_exists().unwrap_or(true) {
+        tracing::warn!(
+            target: "freemkv::disc",
+            have = image.len,
+            want = image.want,
+            undo = %undo.display(),
+            "the image is longer than the disc, but a decrypted-name undo is left; keeping the excess"
+        );
+        return Ok(());
+    }
     let f = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
