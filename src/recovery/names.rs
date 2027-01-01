@@ -57,8 +57,13 @@ pub(crate) fn finish_image_names(path: &Path, aacs: bool) -> Option<DecryptedNam
 
 fn finish_with(path: &Path, aacs: bool, hook: Hook<'_>) -> Option<DecryptedNames> {
     let kept = |cause| aacs.then_some(DecryptedNames::Kept { cause });
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return None;
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            tracing::error!(target: "freemkv::udf", error = %e, "decrypted-name rename skipped; the image cannot be examined");
+            return kept(NamesKept::Unexpected);
+        }
+        _ => return None,
     }
     // An undo that is still there could not be settled: leave the image as it is.
     let settled = settle_names_undo(path);
