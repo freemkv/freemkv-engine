@@ -1097,8 +1097,9 @@ fn url_source(
                 (title_index(plan, Some(&disc))?, Some(disc))
             }
         };
-        refuse_unstaged(&src, scanned.as_ref(), idx, &halt)?;
-        warn_unreadable_map(&src, watch.sink);
+        if let Some(e) = refuse_unstaged(&src, scanned.as_ref(), idx, &halt)? {
+            warn_unreadable_map(e, watch.sink);
+        }
         return Ok((idx, None, None));
     }
     let opts = crate::OpenImageOptions {
@@ -1140,41 +1141,40 @@ fn url_source(
 
 // E6022 when `src` is an image that does not hold all of title `idx`. Only an image whose
 // mapfile leaves room for that is scanned for it (`disc`: the scan in hand); a sidecar that
-// does not load is the open's to refuse, or `warn_unreadable_map`'s to report.
+// does not load is handed back: the open refuses it, or the run reports it.
 pub(crate) fn refuse_unstaged(
     src: &crate::ImageSource,
     disc: Option<&libfreemkv::Disc>,
     idx: usize,
     halt: &libfreemkv::Halt,
-) -> crate::Result<()> {
+) -> crate::Result<Option<std::io::Error>> {
     let crate::ImageSource::Iso(path) = src else {
-        return Ok(());
+        return Ok(None);
     };
-    if !crate::recovery::may_lack_titles(path) {
-        return Ok(());
+    match crate::recovery::may_lack_titles(path) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) => return Ok(Some(e)),
     }
     match disc {
-        Some(disc) => crate::ensure_titles_staged(path, disc, &[idx]),
+        Some(disc) => crate::ensure_titles_staged(path, disc, &[idx])?,
         None => {
             let (disc, _) = crate::image::scan_image_halted(src, Some(halt))?;
-            crate::ensure_titles_staged(path, &disc, &[idx])
+            crate::ensure_titles_staged(path, &disc, &[idx])?
         }
     }
+    Ok(None)
 }
 
 // A run that opens nothing is not refused for a mapfile that does not load: say that sectors
 // the copy never read cannot be told from good ones.
-fn warn_unreadable_map(src: &crate::ImageSource, sink: &dyn Sink) {
-    if !matches!(src, crate::ImageSource::Iso(_)) {
-        return;
-    }
-    if let Err(e) = crate::image::load_sidecar(src) {
-        let line = format!(
-            "the image's mapfile cannot be read ({e}): sectors its copy never read would be \
-             muxed as zeros"
-        );
-        sink.log(crate::Level::Warn, &crate::mux::log_safe(&line));
-    }
+fn warn_unreadable_map(e: std::io::Error, sink: &dyn Sink) {
+    let e = crate::image::sidecar_error(e);
+    let line = format!(
+        "the image's mapfile cannot be read ({e}): sectors its copy never read would be \
+         muxed as zeros"
+    );
+    sink.log(crate::Level::Warn, &crate::mux::log_safe(&line));
 }
 
 // The one title a title run muxes: `Titles([i])`, else the selection on the scanned disc

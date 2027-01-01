@@ -836,15 +836,18 @@ pub(crate) fn load_sidecar(src: &ImageSource) -> crate::Result<Option<Mapfile>> 
     match Mapfile::load(&path) {
         Ok(map) => Ok(Some(map)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => {
-            tracing::warn!(target: "freemkv::keys", error = %e, "sidecar mapfile unreadable");
-            let parse = e.kind() == std::io::ErrorKind::InvalidData;
-            Err(match Error::from(e) {
-                invalid @ Error::MapfileInvalid { .. } => invalid,
-                _ if parse => Error::MapfileInvalid { kind: "sidecar" },
-                io => io,
-            })
-        }
+        Err(e) => Err(sidecar_error(e)),
+    }
+}
+
+// A sidecar mapfile's load error as its code.
+pub(crate) fn sidecar_error(e: std::io::Error) -> Error {
+    tracing::warn!(target: "freemkv::keys", error = %e, "sidecar mapfile unreadable");
+    let parse = e.kind() == std::io::ErrorKind::InvalidData;
+    match Error::from(e) {
+        invalid @ Error::MapfileInvalid { .. } => invalid,
+        _ if parse => Error::MapfileInvalid { kind: "sidecar" },
+        io => io,
     }
 }
 
