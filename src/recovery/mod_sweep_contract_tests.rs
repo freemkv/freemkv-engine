@@ -1337,13 +1337,34 @@ fn a_mapfile_that_ends_before_its_image_does_not_make_it_whole() {
     ensure_titles_staged(&iso, &d, &[0]).expect("a title the map holds");
     assert!(scoped(ensure_titles_staged(&iso, &d, &[1])), "cut map");
 
-    for (name, map) in [("ddrescue", &whole), ("longer than the image", &longer)] {
-        pair(map, image);
-        ensure_whole_image(&iso).expect(name);
-        assert!(!may_lack_titles(&iso).unwrap(), "{name}");
-        ensure_titles_staged(&iso, &d, &[0]).expect(name);
-        ensure_titles_staged(&iso, &d, &[1]).expect(name);
-    }
+    pair(&whole, image);
+    ensure_whole_image(&iso).expect("ddrescue");
+    assert!(!may_lack_titles(&iso).unwrap(), "ddrescue");
+    ensure_titles_staged(&iso, &d, &[0]).expect("ddrescue");
+    ensure_titles_staged(&iso, &d, &[1]).expect("ddrescue");
+
+    // Read further than the image goes: the image was cut.
+    pair(&longer, image);
+    let cut = ensure_whole_image(&iso);
+    assert!(
+        matches!(
+            cut,
+            Err(Error::ImageTruncated {
+                have: 0x20000,
+                want: 0x40000
+            })
+        ),
+        "{cut:?}"
+    );
+    assert!(!may_lack_titles(&iso).unwrap(), "longer than the image");
+    ensure_titles_staged(&iso, &d, &[0]).expect("longer than the image");
+    ensure_titles_staged(&iso, &d, &[1]).expect("longer than the image");
+
+    pair("0x0 0x20000 +\n0x20000 0x20000 -\n", image);
+    ensure_whole_image(&iso).expect("damage past the image's end");
+    pair(&longer, image);
+    std::fs::remove_file(&iso).unwrap();
+    ensure_whole_image(&iso).expect("a map with no image");
 
     pair(&whole, image + 512);
     ensure_whole_image(&iso).expect("a tail shorter than a sector");
@@ -1357,4 +1378,230 @@ fn a_mapfile_that_ends_before_its_image_does_not_make_it_whole() {
         f.write_all(&[0x77u8; 2048]).unwrap();
     }
     ensure_whole_image(&iso).expect("data appended after the disc");
+}
+
+// A copy by the disc labelled `label` over disc A's image of a whole disc, whose map has
+// every sector read but sector 100, recorded as `bad`. Returns the result and whether the
+// image is unchanged.
+fn copy_over_disc_a(
+    label: u8,
+    multipass: bool,
+    bad: Option<mapfile::SectorStatus>,
+) -> (Result<CopyResult>, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("done.iso");
+    let d = disc(8192);
+    let mut image = vec![0u8; 8192 * 2048];
+    image[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'A'));
+    std::fs::write(&iso, &image).unwrap();
+    let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), d.capacity_bytes, "t").unwrap();
+    m.record(0, d.capacity_bytes, mapfile::SectorStatus::Finished)
+        .unwrap();
+    if let Some(status) = bad {
+        m.record(100 * 2048, 2048, status).unwrap();
+    }
+    m.flush().unwrap();
+    drop(m);
+    let mut r = Labelled {
+        label,
+        sectors: 8192,
+        before: Box::new(|_, _| None),
+    };
+    let o = CopyOptions {
+        multipass,
+        ..Default::default()
+    };
+    let res = copy(&d, &mut r, &iso, &o);
+    (res, std::fs::read(&iso).unwrap() == image)
+}
+
+fn assert_disc_mismatch(res: &Result<CopyResult>, unchanged: bool) {
+    assert!(
+        matches!(
+            res,
+            Err(Error::MapfileInvalid {
+                kind: "disc-mismatch"
+            })
+        ),
+        "{res:?}"
+    );
+    assert!(unchanged, "the image was changed");
+}
+
+#[test]
+fn a_finished_image_of_another_disc_is_refused() {
+    for multipass in [false, true] {
+        let (res, unchanged) = copy_over_disc_a(b'B', multipass, None);
+        assert_disc_mismatch(&res, unchanged);
+        let (res, _) = copy_over_disc_a(b'A', multipass, None);
+        assert!(res.as_ref().is_ok_and(|r| r.complete), "{res:?}");
+    }
+}
+
+#[test]
+fn a_terminal_result_of_another_disc_is_refused() {
+    use mapfile::SectorStatus as S;
+    for (multipass, status) in [(true, S::Unreadable), (false, S::NonTrimmed)] {
+        let (res, unchanged) = copy_over_disc_a(b'B', multipass, Some(status));
+        assert_disc_mismatch(&res, unchanged);
+        let (res, _) = copy_over_disc_a(b'A', multipass, Some(status));
+        assert!(res.as_ref().is_ok_and(|r| !r.complete), "{res:?}");
+    }
+}
+
+// A staging that adds sectors to an earlier one reads, so a drive reset ends it.
+#[test]
+fn a_reset_ends_a_staging_that_reads_past_the_earlier_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("staged.iso");
+    let d = disc(8192);
+    let mut image = vec![0u8; 8192 * 2048];
+    image[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'A'));
+    std::fs::write(&iso, &image).unwrap();
+    let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), d.capacity_bytes, "t").unwrap();
+    m.set_scope(vec![(0, 100 * 2048)]);
+    m.record(0, 100 * 2048, mapfile::SectorStatus::Finished)
+        .unwrap();
+    m.flush().unwrap();
+    drop(m);
+    let mut first = true;
+    let before: Before = Box::new(move |lba, _| {
+        std::mem::take(&mut first).then(|| Error::DiscRead {
+            sector: u64::from(lba),
+            status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+            sense: Some(libfreemkv::scsi::ScsiSense {
+                sense_key: 0x06,
+                asc: 0x29,
+                ascq: 0x00,
+            }),
+        })
+    });
+    let mut r = Labelled {
+        label: b'A',
+        sectors: 8192,
+        before,
+    };
+    let res = sweep_scoped(&d, &mut r, &iso, &opts(true, true), &[(6000, 100)]);
+    assert!(
+        res.as_ref()
+            .is_err_and(|e| e.code() == libfreemkv::error::E_SCSI_ERROR),
+        "{res:?}"
+    );
+}
+
+// Cut before its volume descriptors end, an image is too little to keep and nothing tells
+// whose it is: it is read again from the disc in the drive.
+#[test]
+fn an_image_cut_before_its_descriptors_end_is_read_again() {
+    let mut want = vec![0x5Au8; 8192 * 2048];
+    want[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'B'));
+    for image_sectors in [17, 40] {
+        let (res, after, _) = resume_labelled(image_sectors, 8192, b'B', Box::new(|_, _| None));
+        res.expect("a fresh sweep");
+        assert!(
+            after == want,
+            "{image_sectors}: the old image's sectors stayed"
+        );
+    }
+}
+
+// The set terminator is the same on every disc: matching it proves nothing.
+#[test]
+fn a_terminator_does_not_prove_the_disc() {
+    struct Terminated(Labelled);
+    fn terminator() -> Vec<u8> {
+        let mut d = vec![0u8; 2048];
+        d[0] = 255;
+        d[1..6].copy_from_slice(b"CD001");
+        d[6] = 1;
+        d
+    }
+    impl SectorSource for Terminated {
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            recovery: bool,
+        ) -> Result<usize> {
+            let n = self.0.read_sectors(lba, count, buf, recovery)?;
+            for (i, sector) in buf[..n].chunks_mut(2048).enumerate() {
+                if lba + i as u32 == 17 {
+                    sector.copy_from_slice(&terminator());
+                }
+            }
+            Ok(n)
+        }
+        fn capacity_sectors(&self) -> u32 {
+            self.0.sectors
+        }
+    }
+    let mut d = disc(8192);
+    let mut aacs = libfreemkv::test_util::aacs_state().version(2).build();
+    aacs.disc_hash = "b".repeat(40);
+    d.aacs = Some(aacs);
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("terminator.iso");
+    let mut image = vec![0u8; 8192 * 2048];
+    image[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'A'));
+    image[17 * 2048..18 * 2048].copy_from_slice(&terminator());
+    std::fs::write(&iso, &image).unwrap();
+    let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), d.capacity_bytes, "t").unwrap();
+    m.record(0, 100 * 2048, mapfile::SectorStatus::Finished)
+        .unwrap();
+    m.flush().unwrap();
+    drop(m);
+    let before: Before = Box::new(|lba, count| {
+        (lba == 16 && count == 1).then_some(Error::DiscRead {
+            sector: 16,
+            status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+            sense: Some(libfreemkv::scsi::ScsiSense {
+                sense_key: 0x03,
+                asc: 0x11,
+                ascq: 0x00,
+            }),
+        })
+    });
+    let mut r = Terminated(Labelled {
+        label: b'B',
+        sectors: 8192,
+        before,
+    });
+    sweep(&d, &mut r, &iso, &opts(true, true)).expect("the pass goes on");
+    let map = mapfile::Mapfile::load(&d.mapfile_for(&iso)).unwrap();
+    assert_eq!(map.disc_hash(), None);
+}
+
+// A volume too full for a new mapfile, with an abandoned writer still on the image: removing
+// it frees nothing, so the image and its map both stay.
+#[test]
+fn a_full_volume_leaves_no_image_without_its_map() {
+    for full in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("full.iso");
+        let d = disc(64);
+        let mf = d.mapfile_for(&iso);
+        std::fs::write(&iso, vec![0x5Au8; 64 * 2048]).unwrap();
+        let mut writer = mapfile::Mapfile::create(&mf, 64 * 2048, "earlier run").unwrap();
+        writer
+            .record(0, 64 * 2048, mapfile::SectorStatus::Finished)
+            .unwrap();
+        writer.flush().unwrap();
+        writer.disown_handle().disown();
+        let map_before = std::fs::read(&mf).unwrap();
+
+        mapfile::CREATE_FULL.set(full);
+        let res = sweep(&d, &mut reader(64, |_| None), &iso, &opts(false, true));
+        mapfile::CREATE_FULL.set(0);
+        assert!(res.is_err(), "{full}: {res:?}");
+        assert!(
+            std::fs::read(&iso).unwrap() == vec![0x5Au8; 64 * 2048],
+            "{full}: the image was changed"
+        );
+        assert!(
+            std::fs::read(&mf).ok() == Some(map_before),
+            "{full}: the map was changed"
+        );
+        drop(writer);
+    }
 }

@@ -1605,10 +1605,7 @@ fn timed_out_ignores_the_stall_streak_and_follows_the_deadline() {
 fn handler_names_carry_their_kind_and_read_params() {
     let p = ReadParams::fast();
     assert_eq!(Jump { params: p }.name(), format!("jump:{}", p.tag()));
-    assert_eq!(
-        SpeedSweep { params: p }.name(),
-        format!("speedsweep:{}", p.tag())
-    );
+    assert_eq!(SpeedSweep { params: p }.name(), "speedsweep:maxmin:fast");
     assert_eq!(
         CachePrime { params: p }.name(),
         format!("cacheprime:{}", p.tag())

@@ -51,6 +51,8 @@ thread_local! {
     static ENTRY_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     // Every folder this thread's saves synced.
     static SYNCED_DIRS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    // How many of this thread's next creates find the volume full.
+    pub(super) static CREATE_FULL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn max_entries() -> usize {
@@ -331,6 +333,14 @@ impl Mapfile {
     /// Writes to disk immediately so a resume can pick up even if the caller
     /// never records anything.
     pub fn create(path: &Path, total_size: u64, version: &str) -> io::Result<Self> {
+        #[cfg(test)]
+        {
+            let left = CREATE_FULL.get();
+            if left > 0 {
+                CREATE_FULL.set(left - 1);
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+        }
         let mut mf = Self {
             path: path.to_path_buf(),
             // No entry for an empty image: load() refuses a zero-size entry.

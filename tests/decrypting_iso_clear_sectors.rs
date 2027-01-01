@@ -6,7 +6,7 @@
 //! key set (KU §2.1), resolved over the same drive before any output (KU-X1: the passes
 //! take no disc-banked keys).
 
-use freemkv_engine::{Mapfile, SectorStatus, SweepOptions};
+use freemkv_engine::{CopyOptions, Job, Level, Mapfile, MultipassOpts, SectorStatus, SweepOptions};
 use libfreemkv::aacs::types::UnitKey;
 use libfreemkv::disc::DiscRegion;
 use libfreemkv::error::Error;
@@ -1002,4 +1002,97 @@ fn a_patch_blanks_a_unit_no_key_opens() {
             .all(|&b| b == 0)
     );
     assert_blanked_unit_is_resolved(&iso, o, r.bytes_pending);
+}
+
+/// A decrypting `copy` of `d` over the image already at `iso`.
+fn copy_again(
+    fx: &Fixture,
+    d: &Disc,
+    iso: &std::path::Path,
+    multipass: bool,
+) -> libfreemkv::error::Result<freemkv_engine::CopyResult> {
+    let opts = CopyOptions {
+        decrypt: true,
+        multipass,
+        keys: Some(keyed(d, &mut MemDisc::new(&fx.source)).expect("the set resolves")),
+        ..Default::default()
+    };
+    freemkv_engine::copy(d, &mut MemDisc::new(&fx.source), iso, &opts)
+}
+
+/// A unit left as zeros because no key opens it is not a complete copy, also when asked again.
+#[test]
+fn a_blanked_unit_is_not_a_complete_copy() {
+    let mut fx = bd(None);
+    fx.encrypt_units(ORPHAN, &FOREIGN_KEY, false, 0..1);
+    let d = multi_cps_disc(&fx);
+    let tmp = tempfile::tempdir().unwrap();
+    let (iso, r) = sweep_to(&tmp, &d, &mut MemDisc::new(&fx.source));
+    let r = r.expect("an unopenable unit is blanked, never a stop");
+    assert!(!r.complete, "{r:?}");
+    assert_eq!(r.bytes_pending, 0);
+    assert_eq!(r.bytes_unreadable, 0);
+    for multipass in [true, false] {
+        let r = copy_again(&fx, &d, &iso, multipass).expect("a finished image");
+        assert!(!r.complete, "multipass={multipass}: {r:?}");
+    }
+}
+
+#[test]
+fn a_patch_that_blanks_a_unit_is_not_complete_afterwards() {
+    let mut fx = bd(None);
+    fx.encrypt_units(ORPHAN, &FOREIGN_KEY, false, 0..1);
+    let o = fx.files[ORPHAN].0;
+    let d = multi_cps_disc(&fx);
+    let lazy = keyed(&d, &mut MemDisc::new(&fx.source)).expect("the set resolves");
+    let tmp = tempfile::tempdir().unwrap();
+    let iso = tmp.path().join("patch-multi.iso");
+    prep_patch(&iso, &fx.expected, &[(o, UNIT_SECTORS)]);
+    let opts = freemkv_engine::PatchOptions {
+        keys: Some(lazy),
+        ..freemkv_engine::PatchOptions::for_patch_pass(true, None, None)
+    };
+    freemkv_engine::patch(&d, &mut MemDisc::new(&fx.source), &iso, &opts)
+        .expect("an unopenable unit is blanked, never a stop");
+    let r = copy_again(&fx, &d, &iso, true).expect("a finished image");
+    assert!(!r.complete, "{r:?}");
+}
+
+#[derive(Default)]
+struct Lines(std::sync::Mutex<Vec<(Level, String)>>);
+
+impl freemkv_engine::Sink for Lines {
+    fn log(&self, level: Level, msg: &str) {
+        self.0.lock().unwrap().push((level, msg.to_string()));
+    }
+}
+
+#[test]
+fn a_recovery_reports_its_blanked_units_once() {
+    let mut fx = bd(None);
+    fx.encrypt_units(ORPHAN, &FOREIGN_KEY, false, 0..1);
+    let d = multi_cps_disc(&fx);
+    let tmp = tempfile::tempdir().unwrap();
+    let iso = tmp.path().join("rip.iso");
+    let mut job = Job::new("disc:///dev/null", iso.to_string_lossy());
+    job.keys = Some(keyed(&d, &mut MemDisc::new(&fx.source)).expect("the set resolves"));
+    let opts = MultipassOpts {
+        max_passes: 2,
+        is_iso_output: true,
+        ..Default::default()
+    };
+    let sink = Lines::default();
+    let mut reader = MemDisc::new(&fx.source);
+    let r =
+        freemkv_engine::multipass_rip(&d, &mut reader, &iso, &job, &opts, &sink).expect("a rip");
+    let lines = sink.0.lock().unwrap();
+    let said = lines
+        .iter()
+        .filter(|(level, line)| {
+            *level == Level::Warn && line.contains("1 unit(s) of 6144 bytes could not be decrypted")
+        })
+        .count();
+    assert_eq!(said, 1, "{lines:?}");
+    assert!(!r.complete && !r.aborted_for_loss && !r.halted, "{r:?}");
+    assert!(r.severity != freemkv_engine::DamageSeverity::Clean, "{r:?}");
 }

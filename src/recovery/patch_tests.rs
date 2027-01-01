@@ -1811,6 +1811,13 @@ fn only_volume_descriptors_name_a_disc() {
     udf[4] = 9 + 32;
     assert!(!names_volume(32, &udf), "an integrity descriptor");
     assert!(!names_volume(16, &[0u8; 2048]));
+    let mut iso = pvd(b'A');
+    iso[0] = 255;
+    assert!(!names_volume(16, &iso), "the set terminator");
+    iso[0] = 0;
+    assert!(!names_volume(16, &iso), "a boot record");
+    iso[0] = 2;
+    assert!(names_volume(16, &iso), "a supplementary descriptor");
 }
 
 // An image that cannot be read is not checked against the disc, and the log says so. A
@@ -1838,4 +1845,53 @@ fn an_image_whose_descriptors_cannot_be_read_says_so() {
         text.contains("volume descriptors could not be read"),
         "{text}"
     );
+}
+
+// An image that cannot be read cannot vouch for a disc after a 06/28.
+#[test]
+fn a_change_is_not_ignored_when_the_image_cannot_be_checked() {
+    let image = image_of_disc_a();
+    FAIL_WITNESS.set(2);
+    let (r, after, bad) = patch_labelled(&image, b'B', first_read_reports_a_change());
+    FAIL_WITNESS.set(0);
+    let e = r.expect_err("a disc that cannot be checked");
+    assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{e:?}");
+    assert!(after == image, "the other disc's sectors reached the image");
+    assert_eq!(bad, vec![(100 * 2048, 2048)]);
+}
+
+// A 06/28 on the first read, then a bus that is lost for the reads numbered `lost`.
+fn reset_then_bus_lost(lost: std::ops::RangeInclusive<u32>) -> Before {
+    let mut read = 0u32;
+    Box::new(move |lba, _| {
+        read += 1;
+        if read == 1 {
+            return Some(sense_error(lba, 0x06, 0x28));
+        }
+        lost.contains(&read).then(|| Error::ScsiError {
+            opcode: libfreemkv::scsi::SCSI_READ_10,
+            status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        })
+    })
+}
+
+#[test]
+fn a_bus_lost_while_a_changed_disc_is_checked_ends_the_pass() {
+    let image = image_of_disc_a();
+    let (r, after, bad) = patch_labelled(&image, b'B', reset_then_bus_lost(2..=3));
+    let e = r.expect_err("a disc that may have been changed");
+    assert!(e.is_scsi_transport_failure(), "{e:?}");
+    assert!(after == image, "the other disc's sectors reached the image");
+    assert_eq!(bad, vec![(100 * 2048, 2048)]);
+}
+
+// One lost reply looks like a lost bus: asked again, the disc shows itself.
+#[test]
+fn a_changed_disc_is_found_after_one_lost_reply() {
+    let image = image_of_disc_a();
+    let (r, after, _) = patch_labelled(&image, b'B', reset_then_bus_lost(2..=2));
+    let e = r.expect_err("another disc");
+    assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{e:?}");
+    assert!(after == image, "the other disc's sectors reached the image");
 }
