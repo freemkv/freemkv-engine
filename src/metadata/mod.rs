@@ -236,7 +236,8 @@ pub fn sanitize_display(name: &str) -> String {
     }
     let stem = stripped.split('.').next().unwrap_or(stripped);
     if is_device_name(stem.trim_end()) {
-        return format!("{}_{}", stem.trim_end(), &stripped[stem.len()..]);
+        let renamed = format!("{}_{}", stem.trim_end(), &stripped[stem.len()..]);
+        return cut(&renamed, MAX_SEGMENT_LEN).to_string();
     }
     stripped.to_string()
 }
