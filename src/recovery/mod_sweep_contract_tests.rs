@@ -1056,3 +1056,23 @@ fn a_scoped_sweep_lists_no_damage_outside_its_scope() {
         assert_eq!(p.located.num_ranges, 0, "tick {i} of {}", t.len());
     }
 }
+
+// A drive reset met at the start of a sweep still ends it, so the drive is set up again.
+#[test]
+fn a_unit_attention_at_the_start_of_a_resumed_sweep_ends_it() {
+    let mut first = true;
+    let before: Before = Box::new(move |lba, _| {
+        std::mem::take(&mut first).then(|| Error::DiscRead {
+            sector: u64::from(lba),
+            status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+            sense: Some(libfreemkv::scsi::ScsiSense {
+                sense_key: 0x06,
+                asc: 0x29,
+                ascq: 0x00,
+            }),
+        })
+    });
+    let (res, _, _) = resume_labelled(8192, 100, b'A', before);
+    let e = res.expect_err("a drive reset");
+    assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{e:?}");
+}

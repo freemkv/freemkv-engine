@@ -1960,9 +1960,10 @@ fn the_gaps_between_entries_count_against_the_cap() {
 #[test]
 fn a_scope_with_too_many_ranges_is_refused() {
     ENTRY_CAP.with(|c| c.set(Some(2)));
+    // No data line: only the count taken before the ranges are parsed can refuse it.
     let over = load_text(
         "scopecap3",
-        "# freemkv-scope: 0x0+0x800,0x1000+0x800,0x2000+0x800\n0x0 0x3000 ?\n",
+        "# freemkv-scope: 0x0+0x800,0x1000+0x800,0x2000+0x800\n",
     );
     ENTRY_CAP.with(|c| c.set(Some(3)));
     let at = load_text(
@@ -2056,4 +2057,19 @@ fn a_current_ddrescue_heading_keeps_its_creator() {
         text.contains("Created by GNU ddrescue version 1.27"),
         "{text}"
     );
+}
+
+#[test]
+fn a_hash_inside_a_field_is_not_a_comment() {
+    let e = load_text("hashfield", "0x0 0x800 +#x\n").expect_err("a damaged status");
+    assert_eq!(invalid_kind(&e), Some("status_char"));
+}
+
+#[test]
+fn a_bad_byte_in_a_data_line_still_refuses_the_map() {
+    let p = tmpfile("badbyte");
+    std::fs::write(&p, b"0x0 0x800 \xff\n").unwrap();
+    let r = Mapfile::load(&p);
+    let _ = std::fs::remove_file(&p);
+    assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidData);
 }

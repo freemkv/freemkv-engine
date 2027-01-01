@@ -1741,3 +1741,48 @@ fn a_scoped_patch_lists_only_its_own_damage() {
     assert!(!listed.is_empty());
     assert!(listed.iter().all(|&n| n == 1), "{listed:?}");
 }
+
+#[test]
+fn a_patch_with_the_same_disc_recovers() {
+    let (r, _, bad) = patch_labelled(&image_of_disc_a(), b'A', Box::new(|_, _| None));
+    r.expect("the same disc");
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+#[test]
+fn descriptors_that_do_not_read_prove_no_other_disc() {
+    let before: Before = Box::new(|lba, count| {
+        (lba < 48 && lba + u32::from(count) > 16).then(|| sense_error(lba, 0x03, 0x11))
+    });
+    let (r, _, bad) = patch_labelled(&image_of_disc_a(), b'B', before);
+    r.expect("no other disc proven");
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+fn first_read_reports_a_change() -> Before {
+    let mut first = true;
+    Box::new(move |lba, _| std::mem::take(&mut first).then(|| sense_error(lba, 0x06, 0x28)))
+}
+
+#[test]
+fn a_change_reported_on_the_first_read_with_another_disc_aborts() {
+    let (r, _, _) = patch_labelled(&image_of_disc_a(), b'B', first_read_reports_a_change());
+    let e = r.expect_err("another disc");
+    assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{e:?}");
+}
+
+#[test]
+fn a_change_reported_on_the_first_read_with_the_same_disc_goes_on() {
+    let mut image = image_of_disc_a();
+    image[17 * 2048..48 * 2048].fill(0x5A);
+    let (r, _, bad) = patch_labelled(&image, b'A', first_read_reports_a_change());
+    r.expect("the same disc");
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+#[test]
+fn a_dead_descriptor_does_not_fail_the_check() {
+    let (r, bad) = patch_with_part_of_the_descriptors(0x33, true);
+    r.expect("the same disc");
+    assert_eq!(bad, vec![(20 * 2048, 2048)]);
+}
