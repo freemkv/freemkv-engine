@@ -1227,8 +1227,8 @@ pub(crate) fn recover(
                 || (attempt > 1
                     && match map_file() {
                         Ok(now) => now.is_some() && now != before,
-                        Err(_) if before.is_none() => true,
-                        Err(e) => return Err(libfreemkv::Error::from(e)),
+                        Err(_) if before.is_none() && !halt.is_cancelled() => true,
+                        Err(e) => return Err(failed(libfreemkv::Error::from(e))),
                     });
             let sweep_opts = SweepOptions {
                 decrypt: pass_should_decrypt(job.raw),

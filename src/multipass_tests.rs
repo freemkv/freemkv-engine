@@ -3813,6 +3813,8 @@ struct LosesMap {
     map: std::path::PathBuf,
     aside: std::path::PathBuf,
     passing: bool,
+    // Cancelled while the host brings the drive back.
+    stop: Option<libfreemkv::Halt>,
 }
 
 #[cfg(unix)]
@@ -3828,6 +3830,9 @@ impl PassHost for LosesMap {
         self.inner.dies_at = None;
         std::fs::rename(&self.map, &self.aside).unwrap();
         std::os::unix::fs::symlink(&self.map, &self.map).unwrap();
+        if let Some(op) = &self.stop {
+            op.cancel();
+        }
         true
     }
 }
@@ -3840,7 +3845,9 @@ fn rip_losing_the_map(
     raw: bool,
     dies_at: u32,
     passing: bool,
+    stop: bool,
 ) -> (crate::Result<MultipassResult>, LosesMap) {
+    let op = libfreemkv::Halt::new();
     let (inner, _reads) = stamp_reader(0xC2);
     let map = disc.mapfile_for(iso);
     let mut host = LosesMap {
@@ -3851,6 +3858,7 @@ fn rip_losing_the_map(
         aside: map.with_extension("aside"),
         map,
         passing,
+        stop: stop.then(|| op.clone()),
     };
     let opts = MultipassOpts {
         max_passes: 1,
@@ -3862,7 +3870,6 @@ fn rip_losing_the_map(
         raw,
         ..raw_job(iso)
     };
-    let op = libfreemkv::Halt::new();
     let halt = crate::EngineHalt::new(&op, None);
     let r = recover(
         disc,
@@ -3886,7 +3893,7 @@ fn rip_losing_the_map(
 fn a_retry_whose_mapfile_cannot_be_examined_keeps_the_image() {
     let (_dir, iso) = scratch_iso("retry-no-stat");
     let disc = whole_disc();
-    let (r, host) = rip_losing_the_map(&disc, &iso, true, 2000, false);
+    let (r, host) = rip_losing_the_map(&disc, &iso, true, 2000, false, false);
     assert!(matches!(r, Err(libfreemkv::Error::IoError { .. })), "{r:?}");
     assert_eq!(marker_at(&iso, 0), 0xC2);
     std::fs::remove_file(&host.map).unwrap();
@@ -3912,9 +3919,18 @@ fn a_retry_that_cannot_tell_an_old_mapfile_from_its_own_keeps_the_image() {
         ..whole_disc()
     };
     finished_image(&disc, &iso, None);
-    let (r, _host) = rip_losing_the_map(&disc, &iso, false, 0, true);
+    let (r, _host) = rip_losing_the_map(&disc, &iso, false, 0, true, false);
     assert!(matches!(r, Err(libfreemkv::Error::IoError { .. })), "{r:?}");
     assert_eq!(marker_at(&iso, 3000), 0xA1);
+}
+
+// A Stop while the host brings the drive back ends the run as a Stop, whatever the map answers.
+#[cfg(unix)]
+#[test]
+fn a_stop_while_the_drive_comes_back_is_a_stop_though_the_mapfile_cannot_be_examined() {
+    let (_dir, iso) = scratch_iso("retry-stop");
+    let (r, _host) = rip_losing_the_map(&whole_disc(), &iso, true, 2000, false, true);
+    assert!(matches!(r, Err(libfreemkv::Error::Halted)), "{r:?}");
 }
 
 // ── Loss that only partly can be timed, and the badge of a refused run ──
