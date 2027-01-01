@@ -125,6 +125,12 @@ pub fn copy_with(
     EngineOutcome::from_result(r, &halt, |r| r.halted)
 }
 
+/// Copy `disc` to the image at `path`, one pass a call, as its mapfile says: with none (or a
+/// damaged one, or one of another size) the disc is read from the start and an image already
+/// there is replaced; otherwise the unread sectors are read. With `opts.multipass` and nothing
+/// left unread, the pass is a [`patch`] of the damaged sectors. An image with nothing left to
+/// do is left as it is. One written in the other raw/decrypt mode is overwritten; one known to
+/// be another disc's is refused (E6011). [`copy_with`] takes a stop token.
 pub fn copy(
     disc: &libfreemkv::Disc,
     reader: &mut dyn SectorSource,
@@ -1793,10 +1799,11 @@ pub struct CopyResult {
     pub bytes_unreadable: u64,
     pub bytes_pending: u64,
     pub recovered_this_pass: u64,
-    /// Nothing pending AND nothing permanently lost AND not interrupted.
-    /// Derived by [`CopyResult::new`] — never set independently, so it can
-    /// never contradict the byte counts it ships beside.
-    /// A recovery's copy is also incomplete when the recovery is.
+    /// Nothing pending AND nothing permanently lost AND not interrupted, as
+    /// [`CopyResult::new`] derives it from the counts. May be narrowed after that, never
+    /// widened: also false when a staged rip's titles miss sectors outside its scope (or that
+    /// cannot be told), or when the recovery it belongs to is incomplete. Read it; do not work
+    /// it out again from the counts.
     pub complete: bool,
     pub halted: bool,
 }
