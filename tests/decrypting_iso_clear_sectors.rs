@@ -777,8 +777,13 @@ fn an_hd_dvd_sweep_decrypts_a_non_title_evo() {
 #[test]
 fn an_unreadable_stream_map_fails_loud() {
     let fx = bd(Some((&UNIT_KEY, true)));
-    let mut reader = MemDisc::new(&fx.source);
-    reader.fail_at = Some((256, || Error::DecryptFailed)); // the UDF anchor
+    // The UDF anchor fails, and the backup in the last sector is gone: no way in is left.
+    let mut image = fx.source.clone();
+    let last = image.len() - SECTOR;
+    assert_eq!(image[last..last + 2], [2, 0], "fixture: a backup anchor");
+    image[last..].fill(0);
+    let mut reader = MemDisc::new(&image);
+    reader.fail_at = Some((256, || Error::DecryptFailed));
     let e = keyed(&disc(&fx), &mut reader).map(|_| ()).unwrap_err();
     assert_eq!(e.code(), Error::DecryptFailed.code(), "{e}");
 
