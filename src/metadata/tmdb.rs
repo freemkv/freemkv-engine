@@ -27,6 +27,7 @@ pub struct Client<'a> {
     api_key: &'a str,
     sink: &'a dyn crate::Sink,
     problem: std::cell::Cell<Option<Problem>>,
+    bad_key_warned: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 /// Why TMDB did not answer, in terms an operator can act on.
@@ -50,6 +51,7 @@ impl<'a> Client<'a> {
             api_key,
             sink,
             problem: std::cell::Cell::new(None),
+            bad_key_warned: std::cell::Cell::new(None),
         }
     }
     pub fn lookup(&self, label: &str) -> Result<Option<TmdbResult>, LookupFailed> {
@@ -308,7 +310,7 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
             }
         },
         Err(ureq::Error::StatusCode(401)) => {
-            warn_bad_key_throttled(sink);
+            warn_bad_key_throttled(client);
             failed(Problem::BadKey, Failure::Stop)
         }
         Err(ureq::Error::StatusCode(code)) => {
@@ -327,41 +329,18 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
     }
 }
 
-/// One-per-minute warning that the configured TMDB API key was rejected.
-fn warn_bad_key_throttled(sink: &dyn crate::Sink) {
-    if bad_key_warning_due() {
-        tracing::warn!("tmdb: API key rejected (HTTP 401)");
-        sink.log(crate::Level::Warn, "TMDB API key rejected (HTTP 401)");
+/// One-per-minute warning, per client, that the configured TMDB API key was rejected.
+fn warn_bad_key_throttled(client: &Client) {
+    let now = std::time::Instant::now();
+    let recent = |at| now.duration_since(at) < std::time::Duration::from_secs(60);
+    if client.bad_key_warned.get().is_some_and(recent) {
+        return;
     }
-}
-
-// True at most once a minute. Per thread under test, so each test starts fresh.
-fn bad_key_warning_due() -> bool {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    fn due(last_warn: &AtomicU64) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let last = last_warn.load(Ordering::Relaxed);
-        now.saturating_sub(last) >= 60
-            && last_warn
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-    }
-    #[cfg(not(test))]
-    {
-        static LAST_WARN_SECS: AtomicU64 = AtomicU64::new(0);
-        due(&LAST_WARN_SECS)
-    }
-    #[cfg(test)]
-    {
-        thread_local! {
-            static LAST_WARN_SECS: AtomicU64 = const { AtomicU64::new(0) };
-        }
-        LAST_WARN_SECS.with(due)
-    }
+    client.bad_key_warned.set(Some(now));
+    tracing::warn!("tmdb: API key rejected (HTTP 401)");
+    client
+        .sink
+        .log(crate::Level::Warn, "TMDB API key rejected (HTTP 401)");
 }
 
 /// Resolve a RAW disc volume `label` to a TMDB movie/TV entry. Cleaning and fallback
