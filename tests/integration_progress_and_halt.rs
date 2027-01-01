@@ -786,7 +786,7 @@ impl WorstTick {
             p.bytes_pending_total,
             p.bytes_retryable_total,
         );
-        let sum = t.0 + t.1 + t.2 + t.3;
+        let sum = t.0 + t.1 + t.2; // pending includes retryable
         let mut w = self.0.lock().unwrap();
         if w.is_none_or(|(s, _)| sum < s) {
             *w = Some((sum, t));
@@ -880,16 +880,18 @@ fn live_progress_never_reports_zero_filled_damage_as_good_bytes() {
     );
 
     // ...and the damage must land in a BUCKET, not merely be absent from
-    // `good`: the four totals partition the disc, so on a tick with nothing
-    // recovered, every byte must be unreadable, retryable, or pending.
+    // `good`: good, unreadable and pending partition the disc
+    // (retryable is a part of pending).
+
     let total = capacity_sectors as u64 * SECTOR_SIZE as u64;
     let (g, u, p, r) = worst.totals().expect("at least one tick");
     assert_eq!(
-        g + u + p + r,
+        g + u + p,
         total,
         "the live totals must account for the whole disc: good={g} \
          unreadable={u} pending={p} retryable={r}, disc={total} — \
          {} bytes are in no bucket at all",
-        total.saturating_sub(g + u + p + r)
+        total.saturating_sub(g + u + p)
     );
+    assert!(r <= p, "retryable={r} is a part of pending={p}");
 }
