@@ -4001,3 +4001,72 @@ fn the_recovery_reports_each_milestone_in_order() {
         ["start 1", "done 1 halted", "patches 3", "stopped 2"]
     );
 }
+
+#[test]
+fn the_first_pass_of_a_staging_starts_from_the_pending_in_its_scope() {
+    #[derive(Default)]
+    struct FirstPass(std::sync::Mutex<Option<u64>>);
+    impl Sink for FirstPass {
+        fn event(&self, e: &crate::sink::Event<'_>) {
+            if let crate::sink::Event::Recovery(RecoveryEvent::PassStart {
+                pass: 1, pending, ..
+            }) = e
+            {
+                *self.0.lock().unwrap() = Some(*pending);
+            }
+        }
+    }
+    let (_dir, iso) = scratch_iso("staged-pass-start");
+    let disc = test_disc(4096, vec![test_title(0, 8)]);
+    let total = disc.capacity_bytes;
+    std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+    let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
+    map.set_raw(true);
+    map.record(0, 4 * 2048, SectorStatus::Finished).unwrap();
+    map.flush().unwrap();
+    drop(map);
+    let (mut reader, _) = stamp_reader(0xB2);
+    let opts = MultipassOpts {
+        max_passes: 1,
+        resume_sweep: Some(true),
+        ..Default::default()
+    };
+    let sink = FirstPass::default();
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None);
+    recover(
+        &disc,
+        &mut ReaderHost(&mut reader),
+        &iso,
+        &raw_job(&iso),
+        &opts,
+        Some(&[(0, 8), (32, 8)]),
+        &sink,
+        &halt,
+    )
+    .expect("a scoped staging");
+    // Sectors 4..8 and 32..40 are what the staging still has to read.
+    assert_eq!(*sink.0.lock().unwrap(), Some(12 * 2048));
+}
+
+#[test]
+fn an_abort_on_the_timed_loss_says_so_beside_a_title_that_cannot_be_timed() {
+    let (_dir, iso) = scratch_iso("timed-loss-logged");
+    let titles = vec![test_title(0, 2000), libfreemkv::DiscTitle::empty()];
+    let disc = test_disc(4096, titles);
+    let job = raw_job(&iso).with_selection(crate::Selection::Titles(vec![0, 1]));
+    let mut reader = never_healing_reader();
+    let opts = MultipassOpts {
+        max_passes: 5,
+        abort_on_lost_secs: 1,
+        ..Default::default()
+    };
+    let sink = HookSink::new("never-logged-trigger", false, Box::new(|| {}));
+    let r = multipass_rip(&disc, &mut reader, &iso, &job, &opts, &sink).expect("a verdict");
+    assert!(r.aborted_for_loss && r.main_lost_ms.is_nan(), "{r:?}");
+    assert!(
+        sink.logged(Level::Warn, "already exceeds 1 seconds"),
+        "{:?}",
+        sink.logs.lock().unwrap()
+    );
+}

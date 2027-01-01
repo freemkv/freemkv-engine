@@ -432,3 +432,30 @@ fn a_staging_over_a_partly_swept_whole_image_is_complete_once_its_scope_is_read(
         assert_eq!(map.stats().bytes_pending, 48 * 2048);
     }
 }
+
+// A single pass told to resume, with no mapfile beside the image, has nothing to resume: the
+// image there is replaced, not written over.
+#[test]
+fn a_staged_single_pass_with_no_mapfile_replaces_the_image() {
+    let tmp = tempfile::tempdir().unwrap();
+    let iso = tmp.path().join("DISC.iso");
+    std::fs::write(&iso, vec![0xA1; (CAPACITY as usize + 16) * SECTOR]).unwrap();
+    let (mut r, _) = reader(false);
+    let opts = freemkv_engine::MultipassOpts {
+        max_passes: 0,
+        resume_sweep: Some(true),
+        ..mp_opts()
+    };
+    freemkv_engine::multipass_rip_staged(
+        &disc(),
+        &mut r,
+        &iso,
+        &raw_job(&iso),
+        &opts,
+        Some(SCOPE),
+        &freemkv_engine::NoopSink,
+    )
+    .expect("a scoped single pass");
+    let len = std::fs::metadata(&iso).unwrap().len();
+    assert_eq!(len, CAPACITY as u64 * SECTOR as u64);
+}
