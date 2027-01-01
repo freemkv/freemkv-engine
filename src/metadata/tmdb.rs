@@ -914,6 +914,53 @@ fn joined_number(tok: &str) -> Option<(&str, &str, bool)> {
         .then_some((word, number, certain))
 }
 
+// Whether a token's leading number may be the title's ("2THESTREETS", "48HRS", "2BD", "2D1"):
+// not in a format ("3D", "4KUHD", "1080P"), a unit ("10BIT") or a disc count ("2DISC", "1OF2").
+fn starts_with_title_number(tok: &str) -> bool {
+    let tok = tok.trim_start_matches(|c: char| !c.is_alphanumeric());
+    if !tok.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let word = tok.trim_start_matches(|c: char| !c.is_alphabetic());
+    let after = word.trim_start_matches(char::is_alphabetic);
+    let letters = &word[..word.len() - after.len()];
+    let digit_next = after.starts_with(|c: char| c.is_ascii_digit());
+    let packaging = match letters.to_lowercase().as_str() {
+        "" | "bit" | "ch" | "fps" | "gb" | "hz" => true,
+        // "3D2D": both versions.
+        "d" if after.eq_ignore_ascii_case("2d") => true,
+        "d" | "disc" | "discs" | "disk" | "disks" => !digit_next,
+        "of" => digit_next,
+        l if l.chars().count() == 1 => true,
+        l => l
+            .strip_prefix(['d', 'k', 'p', 'i'])
+            .is_some_and(is_code_word),
+    };
+    !packaging
+}
+
+// "50TH ANNIVERSARY", "2ND EDITION", or a bare round "75TH": the number is the edition's.
+fn is_edition_number(tok: &str, next: Option<&&str>) -> bool {
+    let low = tok
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    let suffix = low.trim_start_matches(|c: char| c.is_ascii_digit());
+    let Ok(n) = low[..low.len() - suffix.len()].parse::<u32>() else {
+        return false;
+    };
+    let named = next.is_some_and(|w| {
+        let w = w
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        matches!(w.as_str(), "anniversary" | "edition")
+    });
+    match suffix {
+        "th" => named || (n >= 10 && n % 5 == 0),
+        "st" | "nd" | "rd" => named,
+        _ => false,
+    }
+}
+
 // May this TRAILING token be safely peeled off a disc label? Edition/region/ format words and
 // obvious codes — but NEVER a bare number or roman numeral, which are sequel markers ("Alien
 // 3", "Rocky II").
@@ -1025,7 +1072,9 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
                 break;
             }
         }
-        if kept == 1 || !is_junk(last) || variants.len() >= MAX_QUERY_VARIANTS {
+        let titles_own =
+            sure && starts_with_title_number(last) && !is_edition_number(last, toks.get(kept));
+        if kept == 1 || titles_own || !is_junk(last) || variants.len() >= MAX_QUERY_VARIANTS {
             break;
         }
         end = kept - 1;
