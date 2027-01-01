@@ -602,9 +602,9 @@ where
     }
 }
 
-// An abandoned writer can rename its old map back after a fresh sweep removed it.
+// An abandoned writer can rename its old map back after a fresh sweep replaced it.
 #[test]
-fn a_fresh_sweep_ignores_a_map_put_back_after_it_removed_the_old_one() {
+fn a_fresh_sweep_ignores_a_map_put_back_after_it_replaced_the_old_one() {
     use tracing_subscriber::layer::SubscriberExt as _;
     let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let dir = tempfile::tempdir().unwrap();
@@ -621,7 +621,7 @@ fn a_fresh_sweep_ignores_a_map_put_back_after_it_removed_the_old_one() {
         .unwrap();
     old.flush().unwrap();
     drop(old);
-    // A non-empty directory cannot be removed: the warning fires between removal and load.
+    // A non-empty directory cannot be removed: the warning fires once the old map is replaced.
     let undo = dir.path().join("put-back.iso.names-undo");
     std::fs::create_dir(&undo).unwrap();
     std::fs::write(undo.join("keep"), b"x").unwrap();

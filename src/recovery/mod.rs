@@ -461,6 +461,14 @@ pub(crate) fn stale_mapfile_removed(r: std::io::Result<()>) -> Result<()> {
     }
 }
 
+// Removes the decrypted-name undo of an image a fresh sweep replaces. One left behind no longer
+// matches the new image, and settling drops it.
+fn drop_names_undo(path: &std::path::Path) {
+    if let Err(e) = names::remove_names_undo(path) {
+        tracing::warn!(target: "freemkv::udf", error = %e, "stale decrypted-name undo not removed");
+    }
+}
+
 // The batch size a sweep reads in, before AACS unit alignment. `None` means
 // "the mode's default" (skip-on-error: one ECC block; clean: the larger
 // optical batch). A zero request is clamped to 1 so `pos` keeps advancing.
@@ -1218,34 +1226,6 @@ fn sweep_linked(
             Err(e) => return Err(Error::from(e)),
         }
     }
-    let skip = if !resume {
-        // A fresh sweep MUST start from an empty mapfile: if the stale file survives,
-        // open_or_create loads it and the new disc inherits old Finished ranges →
-        // silently zero-filled ISO. ENOENT is fine; any other error aborts.
-        stale_mapfile_removed(std::fs::remove_file(&mapfile_path))?;
-        // A stale undo left behind no longer matches the new image, and settling drops it.
-        if let Err(e) = names::remove_names_undo(path) {
-            tracing::warn!(target: "freemkv::udf", error = %e, "stale decrypted-name undo not removed");
-        }
-        Vec::new()
-    } else {
-        // An interrupted rename is settled before this pass reads around it.
-        names::settle_before_pass(path)
-    };
-    // A fresh sweep never loads: an abandoned writer may have put its old map back since the
-    // removal, and `create` replaces it under the commit lock.
-    let mut map = if resume {
-        mapfile::Mapfile::open_or_create(&mapfile_path, total_bytes, MAPFILE_CREATOR)
-    } else {
-        mapfile::Mapfile::create(&mapfile_path, total_bytes, MAPFILE_CREATOR)
-    }
-    .map_err(Error::from)?;
-
-    // The disc's identity for a later resume (KU §4.1): its hash and VID fingerprint only,
-    // never a key byte or a raw VID (J6).
-    mapfile::stamp_identity(&mut map, disc, opts.keys.as_ref());
-    map.set_raw(!opts.decrypt);
-
     // ISO file: resume + Finished ranges opens existing; otherwise creates fresh,
     // pre-sized to total_bytes. `is_regular` MUST come from the open handle, not a
     // pre-create `metadata(path)` stat error, which unwrap_or(false) would truncate.
@@ -1253,6 +1233,69 @@ fn sweep_linked(
         IsoLen::Missing => None,
         IsoLen::Len(n) => Some(n),
     };
+    // Opened before its map is replaced, not yet emptied: an image that cannot be written keeps
+    // its map. The handle is kept, as a pipe or device is opened only once.
+    let mut opened = match (resume, existing_len) {
+        (false, Some(_)) => Some(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(Error::from)?,
+        ),
+        _ => None,
+    };
+    // A Stop already asked for replaces nothing. With no image or map to lose the pass goes on
+    // and leaves an empty map to resume.
+    if !resume && halt.is_cancelled() {
+        let replaces = existing_len.is_some_and(|n| n > 0)
+            || mapfile_path.try_exists().map_err(Error::from)?;
+        if replaces {
+            let pending: u64 = match &scope {
+                Some(s) => {
+                    let s = mapfile::merge_byte_ranges(&mut s.clone());
+                    let within = mapfile::intersect(&s, &[(0, total_bytes)]);
+                    within.iter().map(|r| r.1).sum()
+                }
+                None => total_bytes,
+            };
+            return Ok(CopyResult::new(total_bytes, 0, 0, pending, 0, true));
+        }
+    }
+    let skip = if resume {
+        // An interrupted rename is settled before this pass reads around it.
+        names::settle_before_pass(path)
+    } else {
+        Vec::new()
+    };
+    // A fresh sweep never loads the old map, whose ranges would pass for read on the new image:
+    // `create` replaces the file in one step under the commit lock, or fails and leaves it.
+    let mut map = if resume {
+        mapfile::Mapfile::open_or_create(&mapfile_path, total_bytes, MAPFILE_CREATOR)
+            .map_err(Error::from)?
+    } else {
+        let create = || mapfile::Mapfile::create(&mapfile_path, total_bytes, MAPFILE_CREATOR);
+        match create() {
+            // A full volume: the old map and undo make room for the new map.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                ) =>
+            {
+                stale_mapfile_removed(std::fs::remove_file(&mapfile_path))?;
+                drop_names_undo(path);
+                create()
+            }
+            made => made,
+        }
+        .map_err(Error::from)?
+    };
+
+    // The disc's identity for a later resume (KU §4.1): its hash and VID fingerprint only,
+    // never a key byte or a raw VID (J6).
+    mapfile::stamp_identity(&mut map, disc, opts.keys.as_ref());
+    map.set_raw(!opts.decrypt);
+
     // Asked before the image is emptied: a writer an earlier run abandoned that is gone by now
     // cannot write into it, while one still alive may at any moment, so the pass never trusts
     // the image to read zero.
@@ -1276,25 +1319,34 @@ fn sweep_linked(
     } else {
         // Leave the abandoned writer its old file: this pass gets a new one that its open
         // handle cannot reach. (Windows cannot unlink an open file.)
-        if late_writer
-            && cfg!(unix)
-            && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
-            && let Err(e) = std::fs::remove_file(path)
-        {
-            tracing::warn!(
-                target: "freemkv::disc",
-                phase = "late_writer",
-                error = %e,
-                "could not replace the image an abandoned writer still holds"
-            );
+        if late_writer && cfg!(unix) && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            match std::fs::remove_file(path) {
+                // The handle held is of the file just unlinked.
+                Ok(()) => opened = None,
+                Err(e) => tracing::warn!(
+                    target: "freemkv::disc",
+                    phase = "late_writer",
+                    error = %e,
+                    "could not replace the image an abandoned writer still holds"
+                ),
+            }
         }
-        let f = std::fs::File::create(path).map_err(Error::from)?;
+        let f = match opened.take() {
+            Some(f) => f,
+            None => std::fs::File::create(path).map_err(Error::from)?,
+        };
         let reg = output_is_regular(f.metadata());
         if reg {
+            // To zero first: what the old image held must not survive.
+            f.set_len(0).map_err(Error::from)?;
             f.set_len(total_bytes).map_err(Error::from)?;
         }
         (f, reg, reg && !late_writer)
     };
+    // The undo described the image just emptied.
+    if !resume {
+        drop_names_undo(path);
+    }
 
     // Wrap the raw `File` in our bounded-cache `WritebackFile` (drains dirty
     // pages continuously instead of bursting; see `libfreemkv::io`). It moves
