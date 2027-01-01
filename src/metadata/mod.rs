@@ -79,7 +79,8 @@ impl MediaMetadata {
     /// TMDB mismatched to a film stays TV, unless the film's title has that season marker); else
     /// TMDB's; else none. Season and disc read the first label that names one, only for TV. A
     /// Movie carries no season, disc or first episode, so an operator Movie overrides a
-    /// season-marked label. Title and year never come from labels. `tmdb: None` is no match.
+    /// season-marked label. Title and year never come from labels. A matched id is kept only when
+    /// the kind stays the match's. `tmdb: None` is no match.
     pub fn resolve(operator: &Self, tmdb: Option<&Self>, labels: &[&str]) -> Self {
         let matched = tmdb.cloned().unwrap_or_default();
         let label = |read: fn(&str) -> Option<u16>| labels.iter().find_map(|label| read(label));
@@ -108,10 +109,13 @@ impl MediaMetadata {
             } else {
                 matched.year
             },
+            // Films and shows are numbered apart: an id counts only for the kind it came with.
             tmdb_id: if operator.tmdb_id > 0 {
                 operator.tmdb_id
-            } else {
+            } else if matched.kind.is_none() || matched.kind == kind {
                 matched.tmdb_id
+            } else {
+                0
             },
             season: (!movie)
                 .then(|| operator.season.or(matched.season))
