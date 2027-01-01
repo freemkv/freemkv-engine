@@ -1726,6 +1726,13 @@ fn a_3_d_title_is_its_3d_label() {
         2003
     ));
     assert_eq!(norm("Jaws 3-D"), "jaws 3d");
+    // A "3D" TMDB does not echo is still the packaging's.
+    let heat = lookup_using("HEAT_3D", |q| match q {
+        "Heat 3d" => Ok(results_for("Heat Wave 3D", "2011-01-01", "movie")),
+        "Heat" => Ok(results_for("Heat", "1995-12-15", "movie")),
+        _ => Err(Failure::Stop),
+    });
+    assert_eq!(heat.unwrap().unwrap().title, "Heat");
 }
 
 #[test]
@@ -1748,6 +1755,20 @@ fn an_apostrophe_is_missing_or_a_space_in_a_label() {
     let one = [result("Ocean's Eleven", 2001, MediaKind::Movie, 1)];
     let hit = exact_match(&one, "Oceans Eleven", MediaKind::Movie, 0);
     assert_eq!(hit.map(|r| r.tmdb_id), Some(1));
+    for (label, title, year) in [
+        ("SCHINDLER_S_LIST", "Schindler's List", 1993),
+        ("DON_T_BREATHE", "Don't Breathe", 2016),
+    ] {
+        assert!(is_confident_match(label, title, year), "{label}");
+    }
+    assert!(!is_confident_match("OCEANS_ELEVEN", "Ocean's Twelve", 2004));
+    // The name as typed wins over one that differs by an apostrophe.
+    let both = [
+        result("Ocean's Eleven", 2001, MediaKind::Movie, 1),
+        result("Oceans Eleven", 2010, MediaKind::Movie, 2),
+    ];
+    let hit = exact_match(&both, "Ocean's Eleven", MediaKind::Movie, 0);
+    assert_eq!(hit.map(|r| r.tmdb_id), Some(1));
 }
 
 #[test]
@@ -1761,4 +1782,9 @@ fn a_capacity_code_is_no_disc_number() {
         assert_eq!(disc_from_label(label), None, "{label}");
     }
     assert_eq!(disc_from_label("SHOW_S1_BD50_D2"), Some(2));
+    assert_eq!(disc_from_label("BD1"), Some(1));
+    assert_eq!(disc_from_label("SHOW_S1_BD24"), Some(24));
+    assert_eq!(disc_from_label("FARGO_S2BD3"), Some(3));
+    assert_eq!(season_from_label("SHOW_S1_BD50"), Some(1));
+    assert_eq!(season_from_label("FARGO_S2BD50"), Some(2));
 }
