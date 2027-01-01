@@ -3604,8 +3604,8 @@ fn a_recovered_transport_is_retried_only_up_to_the_attempt_cap() {
 fn a_stopped_run_does_not_ask_the_host_to_recover_the_transport() {
     let (r, calls) = sweep_over_a_dead_transport(true, false);
     assert!(
-        r.is_err_and(|e| e.is_scsi_transport_failure()),
-        "the read failed on the dead bus, not on a Stop seen before it"
+        r.as_ref().is_ok_and(|r| r.halted && !r.complete),
+        "a Stop ends as a Stop: {r:?}"
     );
     assert_eq!(calls, 0);
 }
@@ -4052,20 +4052,22 @@ fn the_recovery_reports_each_milestone_in_order() {
     );
 }
 
-#[test]
-fn the_first_pass_of_a_staging_starts_from_the_pending_in_its_scope() {
-    #[derive(Default)]
-    struct FirstPass(std::sync::Mutex<Option<u64>>);
-    impl Sink for FirstPass {
-        fn event(&self, e: &crate::sink::Event<'_>) {
-            if let crate::sink::Event::Recovery(RecoveryEvent::PassStart {
-                pass: 1, pending, ..
-            }) = e
-            {
-                *self.0.lock().unwrap() = Some(*pending);
-            }
+// The pending bytes the sweep reports as it starts.
+#[derive(Default)]
+struct FirstPass(std::sync::Mutex<Option<u64>>);
+impl Sink for FirstPass {
+    fn event(&self, e: &crate::sink::Event<'_>) {
+        if let crate::sink::Event::Recovery(RecoveryEvent::PassStart {
+            pass: 1, pending, ..
+        }) = e
+        {
+            *self.0.lock().unwrap() = Some(*pending);
         }
     }
+}
+
+#[test]
+fn the_first_pass_of_a_staging_starts_from_the_pending_in_its_scope() {
     let (_dir, iso) = scratch_iso("staged-pass-start");
     let disc = test_disc(4096, vec![test_title(0, 8)]);
     let total = disc.capacity_bytes;
@@ -4554,4 +4556,91 @@ fn a_stopped_staging_does_not_read_its_mapfile_back() {
 fn the_sweep_start_reports_only_what_the_image_still_holds() {
     assert_eq!(first_pass_start_over(None, true, 0), 0);
     assert_eq!(first_pass_start_over(None, true, 64), 64 * 2048);
+}
+
+// A stopped run rates all the damage it found, the part still retryable included.
+#[test]
+fn a_stopped_run_scores_its_retryable_damage() {
+    for max_passes in [3, 0] {
+        let (_dir, iso) = scratch_iso("stopped-severity");
+        let disc = test_disc(4096, vec![test_title(0, 4096)]);
+        let total = disc.capacity_bytes;
+        std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+        let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
+        map.set_raw(true);
+        map.record(0, 2000 * 2048, SectorStatus::Finished).unwrap();
+        map.record(1000 * 2048, 600 * 2048, SectorStatus::NonTrimmed)
+            .unwrap();
+        map.flush().unwrap();
+        drop(map);
+        let opts = MultipassOpts {
+            max_passes,
+            is_iso_output: true,
+            ..Default::default()
+        };
+        let op = libfreemkv::Halt::new();
+        op.cancel();
+        let halt = crate::EngineHalt::new(&op, None);
+        let r = recover(
+            &disc,
+            &mut ReaderHost(&mut ZeroReader { capacity: 4096 }),
+            &iso,
+            &raw_job(&iso),
+            &opts,
+            None,
+            &crate::sink::NoopSink,
+            &halt,
+        )
+        .expect("a partial result");
+        assert!(r.halted, "{r:?}");
+        assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
+        assert_eq!(r.lost_bytes, 600 * 2048, "{r:?}");
+    }
+}
+
+#[test]
+fn a_wedged_run_scores_its_retryable_damage() {
+    let damage = 600 * 2048;
+    let r = wedged_result(&crate::sink::NoopSink, 1, 0, 0, damage, damage);
+    assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
+}
+
+// A sweep over a staged image reads the whole disc when none is asked for, and adds an asked
+// scope to the staged one: its first figures count that.
+#[test]
+fn a_first_pass_over_a_staged_image_counts_what_the_sweep_will_read() {
+    let disc = test_disc(4096, vec![test_title(0, 8)]);
+    let total = disc.capacity_bytes;
+    let asked: &[(u32, u32)] = &[(32, 8)];
+    for (scope, want) in [(None, total - 8 * 2048), (Some(asked), 8 * 2048)] {
+        let (_dir, iso) = scratch_iso("staged-first-figures");
+        std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+        let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
+        map.set_raw(true);
+        map.set_scope(vec![(0, 8 * 2048)]);
+        map.record(0, 8 * 2048, SectorStatus::Finished).unwrap();
+        map.flush().unwrap();
+        drop(map);
+        let (mut reader, _) = stamp_reader(0xB2);
+        let opts = MultipassOpts {
+            max_passes: 1,
+            resume_sweep: Some(true),
+            ..Default::default()
+        };
+        let sink = FirstPass::default();
+        let op = libfreemkv::Halt::new();
+        let halt = crate::EngineHalt::new(&op, None);
+        recover(
+            &disc,
+            &mut ReaderHost(&mut reader),
+            &iso,
+            &raw_job(&iso),
+            &opts,
+            scope,
+            &sink,
+            &halt,
+        )
+        .expect("a pass over a staged image");
+        assert_eq!(*sink.0.lock().unwrap(), Some(want), "asked {scope:?}");
+    }
 }

@@ -1812,3 +1812,30 @@ fn only_volume_descriptors_name_a_disc() {
     assert!(!names_volume(32, &udf), "an integrity descriptor");
     assert!(!names_volume(16, &[0u8; 2048]));
 }
+
+// An image that cannot be read is not checked against the disc, and the log says so. A
+// directory opens and then fails its read, for any user.
+#[cfg(unix)]
+#[test]
+fn an_image_whose_descriptors_cannot_be_read_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image.iso");
+    std::fs::create_dir(&path).unwrap();
+    let total = 200 * 2048u64;
+    let mut map = mapfile::Mapfile::create(&dir.path().join("image.map"), total, "t").unwrap();
+    map.record(0, total, mapfile::SectorStatus::Finished)
+        .unwrap();
+    let mut reader = Labelled {
+        label: b'B',
+        sectors: 200,
+        before: Box::new(|_, _| None),
+    };
+    let text = crate::recovery::sweep_contract_tests::logged(|| {
+        refuse_another_disc(&path, &map, &mut reader, &EngineHalt::legacy(None), false)
+            .expect("the pass goes on");
+    });
+    assert!(
+        text.contains("volume descriptors could not be read"),
+        "{text}"
+    );
+}

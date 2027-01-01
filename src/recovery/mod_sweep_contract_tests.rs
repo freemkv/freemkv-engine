@@ -1095,3 +1095,261 @@ fn a_unit_attention_at_the_start_of_a_resumed_sweep_ends_it() {
     let e = res.expect_err("a drive reset");
     assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{e:?}");
 }
+
+// A mapfile of a 64-sector image, every sector read, and a decrypted-name undo beside it.
+fn finished_map_and_undo(mf: &std::path::Path, undo: &std::path::Path) {
+    let mut m = mapfile::Mapfile::create(mf, 64 * 2048, "t").unwrap();
+    m.record(0, 64 * 2048, mapfile::SectorStatus::Finished)
+        .unwrap();
+    m.flush().unwrap();
+    std::fs::write(undo, b"x").unwrap();
+}
+
+// An image that cannot be written keeps its mapfile: a directory in its place here, which
+// does not open for writing even for root.
+#[cfg(unix)]
+#[test]
+fn a_fresh_sweep_that_cannot_open_its_image_keeps_the_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("dir.iso");
+    std::fs::create_dir(&iso).unwrap();
+    let d = disc(64);
+    let mf = d.mapfile_for(&iso);
+    let undo = dir.path().join("dir.iso.names-undo");
+    finished_map_and_undo(&mf, &undo);
+    let before = std::fs::read(&mf).unwrap();
+
+    let r = sweep(&d, &mut reader(64, |_| None), &iso, &opts(false, true));
+    assert!(r.is_err(), "{r:?}");
+    assert!(
+        std::fs::read(&mf).unwrap() == before,
+        "the map was replaced"
+    );
+    assert!(undo.exists(), "the undo was removed");
+}
+
+// A Stop already asked for replaces neither an image nor its mapfile.
+#[test]
+fn a_stop_before_a_fresh_sweep_keeps_the_old_image() {
+    for mapped in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("old.iso");
+        let d = disc(64);
+        let mf = d.mapfile_for(&iso);
+        let undo = dir.path().join("old.iso.names-undo");
+        std::fs::write(&iso, vec![0x5Au8; 64 * 2048]).unwrap();
+        if mapped {
+            finished_map_and_undo(&mf, &undo);
+        }
+        let map_before = std::fs::read(&mf).ok();
+        // With no map a resume has nothing to resume, and is a fresh sweep too.
+        let mut o = opts(!mapped, true);
+        o.halt = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+
+        let res = sweep(&d, &mut reader(64, |_| None), &iso, &o).expect("a stop is not an error");
+        assert!(res.halted && !res.complete, "mapped={mapped}: {res:?}");
+        assert!(
+            std::fs::read(&iso).unwrap() == vec![0x5Au8; 64 * 2048],
+            "mapped={mapped}: the image was changed"
+        );
+        assert!(
+            std::fs::read(&mf).ok() == map_before,
+            "mapped={mapped}: the map was changed"
+        );
+        assert_eq!(undo.exists(), mapped, "mapped={mapped}: the undo");
+    }
+}
+
+// A Stop pressed while the read finds the bus dead ends the sweep as a Stop.
+#[test]
+fn a_stop_during_a_dead_bus_read_ends_the_sweep_halted() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("dead.iso");
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raised = flag.clone();
+    let mut r = reader(64, move |_| {
+        raised.store(true, std::sync::atomic::Ordering::SeqCst);
+        Some(Error::ScsiError {
+            opcode: libfreemkv::scsi::SCSI_READ_10,
+            status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        })
+    });
+    let mut o = opts(false, true);
+    o.halt = Some(flag);
+    let res = sweep(&disc(64), &mut r, &iso, &o);
+    assert!(res.as_ref().is_ok_and(|r| r.halted), "{res:?}");
+}
+
+// A resumed pass stamps the drive's disc on the map only when it was shown to be the
+// image's: not after a Stop, a dead bus or a descriptor that does not read.
+#[test]
+fn an_unproven_disc_is_not_stamped_on_a_resumed_map() {
+    let mut d = disc(8192);
+    let mut aacs = libfreemkv::test_util::aacs_state().version(2).build();
+    aacs.disc_hash = "b".repeat(40);
+    d.aacs = Some(aacs);
+    let stamped = |label: u8, stop: bool, before: Before| {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("unproven.iso");
+        let mut image = vec![0u8; 8192 * 2048];
+        image[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'A'));
+        std::fs::write(&iso, &image).unwrap();
+        let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), d.capacity_bytes, "t").unwrap();
+        m.record(0, 100 * 2048, mapfile::SectorStatus::Finished)
+            .unwrap();
+        m.flush().unwrap();
+        drop(m);
+        let mut r = Labelled {
+            label,
+            sectors: 8192,
+            before,
+        };
+        let mut o = opts(true, true);
+        o.halt = stop.then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let res = sweep(&d, &mut r, &iso, &o);
+        let map = mapfile::Mapfile::load(&d.mapfile_for(&iso)).unwrap();
+        (res, map.disc_hash().map(str::to_string))
+    };
+
+    let (res, hash) = stamped(b'B', true, Box::new(|_, _| None));
+    assert!(res.as_ref().is_ok_and(|r| r.halted), "{res:?}");
+    assert_eq!(hash, None, "after a Stop");
+
+    let dead: Before = Box::new(|_, _| {
+        Some(Error::ScsiError {
+            opcode: libfreemkv::scsi::SCSI_READ_10,
+            status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        })
+    });
+    let (res, hash) = stamped(b'B', false, dead);
+    assert!(res.is_err(), "{res:?}");
+    assert_eq!(hash, None, "over a dead bus");
+
+    let unreadable: Before = Box::new(|lba, count| {
+        (lba == 16 && count == 1).then_some(Error::DiscRead {
+            sector: 16,
+            status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+            sense: Some(libfreemkv::scsi::ScsiSense {
+                sense_key: 0x03,
+                asc: 0x11,
+                ascq: 0x00,
+            }),
+        })
+    });
+    let (res, hash) = stamped(b'B', false, unreadable);
+    res.expect("the pass goes on");
+    assert_eq!(hash, None, "with a descriptor that does not read");
+
+    let (res, hash) = stamped(b'A', false, Box::new(|_, _| None));
+    res.expect("the same disc");
+    assert_eq!(
+        hash,
+        Some("b".repeat(40)),
+        "the disc shown to be the image's"
+    );
+}
+
+// A Stop with a hung output reports the saved counts: of this pass's scope, not of the
+// whole disc or of an earlier staging.
+#[test]
+fn a_hung_output_reports_the_pending_of_its_own_scope() {
+    use std::time::Duration;
+    for resume in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("hung.iso");
+        let d = disc(4096);
+        if resume {
+            std::fs::write(&iso, vec![0u8; d.capacity_bytes as usize]).unwrap();
+            let mut m =
+                mapfile::Mapfile::create(&d.mapfile_for(&iso), d.capacity_bytes, "t").unwrap();
+            m.set_scope(vec![(0, 64 * 2048)]);
+            m.record(0, 64 * 2048, mapfile::SectorStatus::Finished)
+                .unwrap();
+            m.flush().unwrap();
+        }
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let raise = flag.clone();
+        let mut r = reader(4096, move |lba| {
+            if lba == 1056 {
+                raise.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            None
+        });
+        let mut o = opts(resume, true);
+        o.batch_sectors = Some(32);
+        o.halt = Some(flag);
+        sweep::SLOW_CONSUMER.with(|c| c.set(Some((Duration::from_secs(12), Duration::ZERO))));
+        let res = sweep_scoped(&d, &mut r, &iso, &o, &[(1024, 64)]);
+        sweep::SLOW_CONSUMER.with(|c| c.set(None));
+        let res = res.expect("a stop is not an error");
+        assert!(res.halted, "resume={resume}");
+        assert_eq!(res.bytes_pending, 64 * 2048, "resume={resume}");
+    }
+}
+
+// A mapfile that is empty or cut short says nothing of the image past it: that part may
+// never have been read.
+#[test]
+fn a_mapfile_that_ends_before_its_image_does_not_make_it_whole() {
+    let mut d = disc(64);
+    d.titles = [0, 32]
+        .into_iter()
+        .map(|start_lba| {
+            let mut t = libfreemkv::DiscTitle::empty();
+            t.extents = vec![libfreemkv::disc::Extent {
+                start_lba,
+                sector_count: 16,
+            }];
+            t
+        })
+        .collect();
+    let scoped = |r: Result<()>| matches!(r, Err(Error::ImageScoped { .. }));
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("cut-map.iso");
+    // A sparse image of `len` zeros with the mapfile text `map`.
+    let pair = |map: &str, len: u64| {
+        std::fs::File::create(&iso).unwrap().set_len(len).unwrap();
+        std::fs::write(mapfile::mapfile_path_for(&iso), map).unwrap();
+    };
+    let image = 64 * 2048u64;
+    let heading = "# Mapfile. Created by GNU ddrescue version 1.27\n0x0 + 1\n";
+    let whole = format!("{heading}0x0 0x20000 +\n");
+    let longer = format!("{heading}0x0 0x40000 +\n");
+
+    pair("", image);
+    assert!(scoped(ensure_whole_image(&iso)), "empty map");
+    assert!(may_lack_titles(&iso).unwrap(), "empty map");
+    assert!(scoped(ensure_titles_staged(&iso, &d, &[0])), "empty map");
+    assert!(scoped(ensure_titles_staged(&iso, &d, &[1])), "empty map");
+
+    pair("0x0 0x8000 +\n", 0x8000 + (32 << 20) + 2048);
+    assert!(scoped(ensure_whole_image(&iso)), "cut map");
+    assert!(may_lack_titles(&iso).unwrap(), "cut map");
+    ensure_titles_staged(&iso, &d, &[0]).expect("a title the map holds");
+    assert!(scoped(ensure_titles_staged(&iso, &d, &[1])), "cut map");
+
+    for (name, map) in [("ddrescue", &whole), ("longer than the image", &longer)] {
+        pair(map, image);
+        ensure_whole_image(&iso).expect(name);
+        assert!(!may_lack_titles(&iso).unwrap(), "{name}");
+        ensure_titles_staged(&iso, &d, &[0]).expect(name);
+        ensure_titles_staged(&iso, &d, &[1]).expect(name);
+    }
+
+    pair(&whole, image + 512);
+    ensure_whole_image(&iso).expect("a tail shorter than a sector");
+    pair(&whole, image + (1 << 20));
+    ensure_whole_image(&iso).expect("zero padding");
+    pair(&whole, image + (33 << 20));
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new().write(true).open(&iso).unwrap();
+        f.seek(SeekFrom::End(-2048)).unwrap();
+        f.write_all(&[0x77u8; 2048]).unwrap();
+    }
+    ensure_whole_image(&iso).expect("data appended after the disc");
+}

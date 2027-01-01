@@ -2073,3 +2073,17 @@ fn a_bad_byte_in_a_data_line_still_refuses_the_map() {
     let _ = std::fs::remove_file(&p);
     assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
+
+// A line this long that is not text is no comment: refused rather than decoded.
+#[test]
+fn a_long_line_that_is_not_text_is_refused() {
+    let p = tmpfile("odd-line");
+    let mut bytes = vec![0xFFu8; (1 << 20) + 2];
+    bytes[0] = b'#';
+    bytes.extend_from_slice(b"\n0x0 0x800 +\n");
+    std::fs::write(&p, bytes).unwrap();
+    let mf = Mapfile::load(&p);
+    let _ = std::fs::remove_file(&p);
+    let e = mf.expect_err("refused");
+    assert_eq!(invalid_kind(&e), Some("too_large"));
+}

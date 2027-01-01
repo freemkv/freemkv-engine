@@ -91,3 +91,38 @@ fn a_title_without_extents_may_hold_all_the_damage() {
     assert_eq!(snap.bytes_bad_in_main_title, 50 * 2048);
     assert!(snap.located.main_at_risk_ms > 0.0);
 }
+
+// A title whose size the disc does not state is timed from its extents, not given no time.
+#[test]
+fn a_title_of_unknown_size_still_has_time_at_risk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mf = dir.path().join("snap.map");
+    let total = 250u64 * 2048;
+    {
+        let mut map = mapfile::Mapfile::create(&mf, total, "test").unwrap();
+        map.record(0, 150 * 2048, mapfile::SectorStatus::Finished)
+            .unwrap();
+        map.record(150 * 2048, 50 * 2048, mapfile::SectorStatus::Unreadable)
+            .unwrap();
+        map.flush().unwrap();
+    }
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.duration_secs = 7200.0;
+    title.size_bytes = 0;
+    title.extents = vec![libfreemkv::disc::Extent {
+        start_lba: 0,
+        sector_count: 250,
+    }];
+    let snap = progress_snapshot_from_mapfile(
+        &mf,
+        Some(&title),
+        libfreemkv::progress::PassKind::Sweep,
+        total,
+    )
+    .expect("a readable mapfile");
+    assert!(snap.located.main_at_risk_ms > 0.0);
+    assert_eq!(
+        snap.located.main_at_risk_ms,
+        crate::multipass::lost_ms_in_title(&title, 50 * 2048)
+    );
+}
