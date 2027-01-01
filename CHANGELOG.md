@@ -202,6 +202,12 @@ project follows semantic versioning.
 - A retry pass no longer gives the drive up as stuck when it does answer but the sector read to warm it up cannot be decrypted.
 - `OpenedImage::trace` lists the key sources asked when an image opens with the drive's keys because no forensic keys were found.
 - A new rip to a linked image that an earlier, stuck rip still holds open logs a warning.
+- A rip retried after the drive dropped off the bus no longer starts over and empties the image when its mapfile cannot be checked for a moment; it resumes, or stops with the error and keeps what was read.
+- Stop now works while a staged remux waits for a hung network share to remove an old partial file or to open the copy for its final sync.
+- Muxing titles out of an image that was cut short is refused at the start (E6015) when the image holds none of them whole.
+- When the finished image cannot be examined for the decrypted-name step, this is logged and reported instead of passing silently.
+- Progress keeps showing current damage figures while the output is slower than the drive.
+- The language tag `ksh-oecher` (Aachen dialect) is accepted.
 
 ## [1.8.15] — 2026-12-30
 
