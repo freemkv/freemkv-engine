@@ -368,7 +368,7 @@ fn bad_key_warning_due() -> bool {
 /// trimming live here, so the lookup and the auto-file gate ([`is_confident_match`]) never
 /// disagree on what was searched: the cleaned label, then, with no confident match, with
 /// junk-shaped trailing tokens peeled one at a time (`query_variants`). Returns the first
-/// confident match (exact title + year), else the best guess; a failed query with no
+/// exact title with an agreeing year, else the best guess; a failed query with no
 /// confident match is an error, not "no match".
 fn lookup_with(label: &str, client: &Client) -> Result<Option<TmdbResult>, LookupFailed> {
     if client.api_key.is_empty() {
@@ -398,12 +398,15 @@ fn lookup_using(
     // ("… Season 5") means TV — bias the pick so it can't be outranked.
     let prefer_tv = season_from_label(label).is_some();
     let (_, years) = strip_paren_year(label);
-    let mut fallback: Option<TmdbResult> = None;
+    // A loose hit, and whether its query kept the label's season marker.
+    let mut fallback: Option<(TmdbResult, bool)> = None;
     let mut failed = false;
     for variant in query_variants(label) {
         if variant.trim().is_empty() {
             continue;
         }
+        // The title with its marker is an extra query: the one without still answers for it.
+        let marked = strip_trailing_season(&variant.to_lowercase()).is_some();
         let resp = match fetch(&variant) {
             Ok(resp) => resp,
             Err(Failure::Stop) => {
@@ -411,27 +414,29 @@ fn lookup_using(
                 break;
             }
             Err(Failure::Next) => {
-                failed = true;
+                failed |= !marked;
                 continue;
             }
         };
         let Some(results) = resp["results"].as_array() else {
-            failed = true;
+            failed |= !marked;
             continue;
         };
         if let Some(best) = pick_best(&variant, results, prefer_tv, &years) {
             // Confidence also requires every explicit label year to agree.
-            if norm(&best.title) == norm(&variant)
-                && is_confident_match(label, &best.title, best.year)
-            {
+            // An exact title ends the search, confident or not: shorter ones only guess worse.
+            if year_matches(best.year, &years) && norm(&best.title) == norm(&variant) {
                 return Ok(Some(best));
             }
-            if fallback.is_none() {
-                fallback = Some(best);
+            if fallback
+                .as_ref()
+                .is_none_or(|&(_, kept_marked)| kept_marked && !marked)
+            {
+                fallback = Some((best, marked));
             }
         }
     }
-    match fallback {
+    match fallback.map(|(best, _)| best) {
         Some(best) if is_confident_match(label, &best.title, best.year) => Ok(Some(best)),
         found if failed => Err(LookupFailed(found)),
         found => Ok(found),
