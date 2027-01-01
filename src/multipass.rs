@@ -785,10 +785,10 @@ pub enum AfterWedge {
 /// reached, then apply the end-of-recovery promotion and the abort-on-loss
 /// gate. Damage is measured over the titles `job.selection` picks.
 ///
-/// `opts.max_passes == 0` takes the single-pass branch: one `recovery::copy`
-/// dispatch, no retry loop. Otherwise Pass 1 is a `recovery::sweep` (resuming the
-/// image's mapfile when one exists), followed by up to `opts.max_passes`
-/// `recovery::patch` passes.
+/// `opts.max_passes == 0` is a single pass with no retry loop: one `recovery::copy`
+/// dispatch, or a fresh sweep when `opts.resume_sweep` is `Some(false)`. Otherwise Pass 1
+/// is a `recovery::sweep` (resuming the image's mapfile when one exists), followed by up
+/// to `opts.max_passes` `recovery::patch` passes.
 pub fn multipass_rip(
     disc: &libfreemkv::Disc,
     reader: &mut dyn libfreemkv::SectorSource,

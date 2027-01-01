@@ -3,8 +3,9 @@
 //!
 //! `mapfile.rs` (the ddrescue-format damage record), `read_error.rs` (the read-error
 //! policy), `section_recover.rs` and `patch.rs` (the patch passes), `whole_disc.rs` (the
-//! decrypting whole-disc reader) and the private `sweep.rs` consumer; the sweep producer,
-//! the copy dispatch and the resume/identity/raw-mode/scope rules live here.
+//! decrypting whole-disc reader), `names.rs` (the decrypted-name rename of a finished image,
+//! and its undo) and the private `sweep.rs` consumer; the sweep producer, the copy dispatch
+//! and the resume/identity/raw-mode/scope rules live here.
 
 use crate::engine_halt::{EngineHalt, EngineOutcome};
 use libfreemkv::disc::{bytes_bad_in_title, locate_ranges};
@@ -801,8 +802,8 @@ fn patch_internal(
 /// the sweep keeps going (jumping ahead through dense damage); without it,
 /// the first read failure aborts.
 ///
-/// One of the two flat verbs the library exposes for rip orchestration;
-/// multipass + retry decisions are the caller's job — see [`PatchOptions`].
+/// One pass only: [`copy()`] picks between this and [`patch()`] from the mapfile, and
+/// [`crate::multipass_rip`] runs the whole sweep-and-patch loop.
 /// A resume over a scoped (MKV-staging) mapfile widens it to the whole disc.
 pub fn sweep(
     disc: &libfreemkv::Disc,

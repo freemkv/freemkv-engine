@@ -1,7 +1,7 @@
-//! Producer / consumer split for `Disc::patch`.
+//! Producer / consumer split for `recovery::patch`.
 //!
 //! A consumer thread owns the [`libfreemkv::io::WritebackFile`] and the
-//! [`super::mapfile::Mapfile`]. The producer thread (`Disc::patch`) keeps
+//! [`super::mapfile::Mapfile`]. The producer thread (`recovery::patch`) keeps
 //! the [`libfreemkv::sector::SectorSource`], the wedge streak and decrypt, so the channel carries clean cleartext bytes. It runs over
 //! a depth-1 channel ([`libfreemkv::io::pipeline::WRITE_THROUGH_DEPTH`]) so
 //! back-pressure kicks in immediately.
@@ -590,7 +590,7 @@ pub(super) fn build_outcome(
         final_bytes_unreadable = stats.bytes_unreadable,
         final_bytes_pending = stats.bytes_pending,
         total_ranges_processed = num_ranges,
-        "Disc::patch returning"
+        "patch returning"
     );
 
     PatchOutcome {
@@ -605,7 +605,7 @@ pub(super) fn build_outcome(
     }
 }
 
-// Per-pass loop state inside `Disc::patch`, on the producer thread.
+// Per-pass loop state inside `recovery::patch`, on the producer thread.
 pub(super) struct PatchLoopState {
     // How the pass ended.
     pub halted: bool,
@@ -671,7 +671,7 @@ pub(super) enum RegionOutcome {
     TransportFault,
 }
 
-// Per-pass coordination state for one `Disc::patch` run. `state` carries
+// Per-pass coordination state for one `recovery::patch` run. `state` carries
 // ACROSS ranges; per-range scratch is reset at the top of `recover_section`.
 struct PatchCtx<'a, 'o> {
     disc: &'a libfreemkv::Disc,
@@ -1552,7 +1552,7 @@ fn patch_linked(
         num_ranges = bad_ranges.len(),
         work_total,
         bytes_good_start = bytes_good_before,
-        "Disc::patch entered"
+        "patch entered"
     );
 
     // Drive the recovery: build the per-pass context, then walk the ordered bad

@@ -261,12 +261,9 @@ where
         }
 
         let is_feature = idx == 0;
-        // Keep the rendered cause alive past the classification: the error
-        // itself is consumed by `classify_title_error` and was then dropped,
-        // taking the only description of WHY the title failed with it.
+        // The failure as the log lines and `RipOutcome::Failed` carry it; `failure` keeps the
+        // error itself for `TitleFailed`.
         let mut fail_detail = String::new();
-        // The code has to be taken here too: `classify_title_error` consumes
-        // the error into a coarse verdict, and the typed cause is gone after.
         let mut fail_code = None;
         let mut fail_kind = std::io::ErrorKind::Other;
         let mut fail_data = String::new();

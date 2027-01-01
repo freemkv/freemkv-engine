@@ -1,6 +1,6 @@
 //! The sweep producer's consumer-side `Sink<WorkItem>`.
 //!
-//! A producer/consumer split overlaps the SCSI read with decrypt +
+//! A producer/consumer split overlaps the SCSI read, which decrypts as it reads, with
 //! file-write + mapfile fsync on the generic [`libfreemkv::io::Pipeline`] +
 //! [`libfreemkv::io::Sink`] primitive. This module is the sweep-specific
 //! `Sink` impl; the producer-side state machine stays with the producer —
