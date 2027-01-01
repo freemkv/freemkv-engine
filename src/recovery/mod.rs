@@ -1292,6 +1292,9 @@ fn sweep_linked(
     let mut resume = opts.resume && mapfile_path.try_exists().map_err(Error::from)?;
     // Whether the drive's disc may be recorded as the image's.
     let mut proven = true;
+    // Whether bytes past the disc's end may go: the image was shown to be of this disc, or this
+    // pass writes into it anyway.
+    let mut may_cut = true;
     if resume {
         match mapfile::Mapfile::load(&mapfile_path) {
             Ok(mut existing) => {
@@ -1339,6 +1342,8 @@ fn sweep_linked(
                         let check =
                             patch::refuse_another_disc(path, &existing, reader, halt, reads)?;
                         proven = check != patch::DiscCheck::Open;
+                        may_cut =
+                            check == patch::DiscCheck::Same || (reads && !halt.is_cancelled());
                     }
                     if image.is_short() && claims_progress {
                         let kept = image.len / 2048 * 2048;
@@ -1489,7 +1494,7 @@ fn sweep_linked(
             .open(path)
             .map_err(Error::from)?;
         let must_sync = output_must_sync(f.metadata());
-        cut_long_image(&f, total_bytes)?;
+        cut_if_checked(path, &image_state(path, total_bytes)?, may_cut)?;
         (f, must_sync, false)
     } else {
         // Leave the abandoned writer its old file: this pass gets a new one that its open
