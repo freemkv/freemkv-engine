@@ -1524,6 +1524,12 @@ fn sweep_linked(
                     "could not replace the image an abandoned writer still holds"
                 ),
             }
+        } else if late_writer && existing_len.is_some() {
+            tracing::warn!(
+                target: "freemkv::disc",
+                phase = "late_writer",
+                "an abandoned writer still holds this image and it is not replaced; a late write from it could overwrite new data"
+            );
         }
         let f = match opened.take() {
             Some(f) => f,
