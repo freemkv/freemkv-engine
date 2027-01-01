@@ -7,7 +7,7 @@ use crate::image::{ImageSource, OpenedImage};
 use crate::mux::{
     RipOutcome, TitleResult, classify_title_error, mux_iso_title, mux_title, run_titles,
 };
-use crate::sink::{Event, Level, Sink};
+use crate::sink::{Event, Level, Sink, Tap};
 use libfreemkv::keys::KeyRing;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -60,8 +60,13 @@ pub(super) fn mux_titles(
     run_titles(&plan.titles, plan.explicit_selection, sink, |idx| {
         let dest = dest(idx);
         sink.event(&Event::TitleStart { idx, dest: &dest });
-        let watch = OpenedWatch::new(sink, &dest);
-        let result = mux(idx, plan.selection_for(idx), &dest, &watch);
+        let watch = OpenedWatch::new(&dest);
+        let note = |e: &Event<'_>| watch.note(e);
+        let watched = Tap {
+            event: Some(&note),
+            ..Tap::over(sink)
+        };
+        let result = mux(idx, plan.selection_for(idx), &dest, &watched);
         let result = result.and_then(|outcome| finished(outcome, idx, halt));
         let left = match result.is_err().then(|| watch.still_opened()) {
             Some(Ok(Some(path))) => std::fs::remove_file(path).err().map(|e| ("removed", e)),
@@ -118,20 +123,24 @@ pub(crate) fn output_file(dest: &str) -> Option<PathBuf> {
     }
 }
 
-// A title's sink that notes the identity of the file the mux opened, as `Event::OutputOpened`
+// Notes the identity of the file the mux opened, as `Event::OutputOpened`
 // reports it from the mux's own handle (no path I/O here): the run's evidence of its own file.
-pub(super) struct OpenedWatch<'a> {
-    inner: &'a dyn Sink,
+pub(super) struct OpenedWatch {
     path: Option<PathBuf>,
     pub(super) opened: std::sync::OnceLock<Option<(u64, u64)>>,
 }
 
-impl<'a> OpenedWatch<'a> {
-    pub(super) fn new(inner: &'a dyn Sink, dest: &str) -> Self {
+impl OpenedWatch {
+    pub(super) fn new(dest: &str) -> Self {
         OpenedWatch {
-            inner,
             path: output_file(dest),
             opened: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(super) fn note(&self, e: &Event<'_>) {
+        if let Event::OutputOpened { file, .. } = e {
+            self.opened.get_or_init(|| *file);
         }
     }
 
@@ -151,30 +160,6 @@ impl<'a> OpenedWatch<'a> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
-    }
-}
-
-impl Sink for OpenedWatch<'_> {
-    fn log(&self, level: Level, msg: &str) {
-        self.inner.log(level, msg)
-    }
-    fn title_opened(&self, title: &libfreemkv::DiscTitle) {
-        self.inner.title_opened(title)
-    }
-    fn progress(&self, p: &crate::sink::Progress) {
-        self.inner.progress(p)
-    }
-    fn completed(&self, outcome: &crate::Outcome) {
-        self.inner.completed(outcome)
-    }
-    fn event(&self, e: &Event<'_>) {
-        if let Event::OutputOpened { file, .. } = e {
-            self.opened.get_or_init(|| *file);
-        }
-        self.inner.event(e)
-    }
-    fn should_cancel(&self) -> bool {
-        self.inner.should_cancel()
     }
 }
 

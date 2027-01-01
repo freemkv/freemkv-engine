@@ -255,9 +255,9 @@ impl Sink for Seen {
 fn the_halt_sink_forwards_log_title_and_completion_to_the_inner_sink() {
     let inner = Seen::default();
     let halt = EngineHalt::new(&Halt::new(), None);
-    let sink = HaltSink {
-        inner: &inner,
-        halt: &halt,
+    let sink = crate::sink::Tap {
+        halt: Some(&halt),
+        ..crate::sink::Tap::over(&inner)
     };
     sink.log(crate::sink::Level::Info, "hello");
     sink.title_opened(&libfreemkv::DiscTitle::empty());

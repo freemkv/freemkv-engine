@@ -4,7 +4,7 @@ use super::landing::remove_stale_partial;
 use super::output_file;
 use super::rio::{RemuxIo, create_new_file};
 use crate::engine_halt::EngineHalt;
-use crate::sink::{Event, Level, Sink};
+use crate::sink::{Progress, Sink, Tap};
 use libfreemkv::halt::WAIT_SLICE;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,57 +17,27 @@ pub(super) fn with_mux_beat<R>(
     rio: &dyn RemuxIo,
     mux: impl FnOnce(&dyn Sink) -> R,
 ) -> R {
-    let beat = MuxBeat {
-        inner: sink,
-        path: output_file(dest),
-        every: rio.timing().lock_beat,
-        touch: rio.toucher(),
-        beat: Default::default(),
+    let (path, timing, touch) = (output_file(dest), rio.timing(), rio.toucher());
+    let beat = std::sync::Mutex::new(None::<LockBeat>);
+    // The mux's last flush changes neither size nor mtime: its `"sync"` progress beats the file
+    // it writes for a lock waiter (T10).
+    let beats = |p: &Progress| {
+        if p.pass == "sync"
+            && let Some(path) = &path
+        {
+            let mut beat = beat.lock().unwrap_or_else(|e| e.into_inner());
+            beat.get_or_insert_with(|| LockBeat::at(path.clone(), timing.lock_beat, touch))
+                .progressed();
+        }
     };
-    let r = mux(&beat);
-    if let Some(b) = beat.beat.into_inner().unwrap_or_else(|e| e.into_inner()) {
+    let r = mux(&Tap {
+        progress: Some(&beats),
+        ..Tap::over(sink)
+    });
+    if let Some(b) = beat.into_inner().unwrap_or_else(|e| e.into_inner()) {
         b.stop(halt);
     }
     r
-}
-
-// The mux's sink, whose `"sync"` progress also beats the file the mux writes.
-struct MuxBeat<'a> {
-    inner: &'a dyn Sink,
-    path: Option<PathBuf>,
-    every: Duration,
-    touch: fn(&std::fs::File),
-    beat: std::sync::Mutex<Option<LockBeat>>,
-}
-
-impl Sink for MuxBeat<'_> {
-    fn log(&self, level: Level, msg: &str) {
-        self.inner.log(level, msg)
-    }
-    fn title_opened(&self, title: &libfreemkv::DiscTitle) {
-        self.inner.title_opened(title)
-    }
-    fn progress(&self, p: &crate::sink::Progress) {
-        self.inner.progress(p);
-        // The mux's last flush changes neither size nor mtime: its progress beats the file
-        // for a lock waiter (T10).
-        if p.pass == "sync"
-            && let Some(path) = &self.path
-        {
-            let mut beat = self.beat.lock().unwrap_or_else(|e| e.into_inner());
-            beat.get_or_insert_with(|| LockBeat::at(path.clone(), self.every, self.touch))
-                .progressed();
-        }
-    }
-    fn completed(&self, outcome: &crate::Outcome) {
-        self.inner.completed(outcome)
-    }
-    fn event(&self, e: &Event<'_>) {
-        self.inner.event(e)
-    }
-    fn should_cancel(&self) -> bool {
-        self.inner.should_cancel()
-    }
 }
 
 // A staged remux writes elsewhere, and a waiter on `<target>.lock` watches `<target>.partial`:

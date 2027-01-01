@@ -13,7 +13,7 @@ use crate::job::{Selection, StreamChoice};
 use crate::keys::KeyParams;
 use crate::multipass::{MultipassOpts, MultipassResult, PassHost};
 use crate::recovery::CopyResult;
-use crate::sink::{Event, Sink};
+use crate::sink::{Event, Sink, Tap};
 use std::path::PathBuf;
 
 /// One rip request: what to read, what to write, and how. Pure data.
@@ -559,36 +559,6 @@ fn whole_source<'a>(
     }
 }
 
-// The Sink, with each pass report also given to the front end's own listener.
-struct Tee<'a> {
-    sink: &'a dyn Sink,
-    events: Option<std::sync::Arc<dyn libfreemkv::Events>>,
-}
-
-impl Sink for Tee<'_> {
-    fn log(&self, level: crate::Level, msg: &str) {
-        self.sink.log(level, msg)
-    }
-    fn title_opened(&self, title: &libfreemkv::DiscTitle) {
-        self.sink.title_opened(title)
-    }
-    fn progress(&self, p: &crate::sink::Progress) {
-        self.sink.progress(p)
-    }
-    fn completed(&self, outcome: &crate::Outcome) {
-        self.sink.completed(outcome)
-    }
-    fn event(&self, e: &Event<'_>) {
-        if let (Event::Pass(p), Some(own)) = (e, &self.events) {
-            own.event(&libfreemkv::Event::Pass(p));
-        }
-        self.sink.event(e)
-    }
-    fn should_cancel(&self) -> bool {
-        self.sink.should_cancel()
-    }
-}
-
 // A null read test reads the whole disc each time, so an earlier one's map goes first. Its folder
 // is the library's, one per process, and a front end may have removed it: made again, private.
 fn fresh_null_map(map: &std::path::Path) -> crate::Result<()> {
@@ -674,8 +644,16 @@ fn image(
         events,
         ..
     } = with;
-    let tee = Tee { sink, events };
-    let sink: &dyn Sink = &tee;
+    // Each pass report also goes to the front end's own listener.
+    let own = |e: &Event<'_>| {
+        if let (Event::Pass(p), Some(own)) = (e, &events) {
+            own.event(&libfreemkv::Event::Pass(p));
+        }
+    };
+    let sink: &dyn Sink = &Tap {
+        event: Some(&own),
+        ..Tap::over(sink)
+    };
     let ring = keys.as_ref().filter(|_| !plan.raw);
     let mut source = whole_source(plan, held, scope, ring, sources, halt, sink)?;
     // The image and its mapfile are held under `<image>.lock` for the whole write (stop

@@ -24,14 +24,14 @@ use landing::{land_verified, refuse_existing, refuse_own_source};
 use mux_titles::{mux_opened_title, mux_titles, refused_up_front, utf8_source};
 use rio::OsRemuxIo;
 
-use crate::engine_halt::{EngineHalt, HaltSink};
+use crate::engine_halt::EngineHalt;
 use crate::image::{ImageSource, OpenImageOptions, OpenedImage, probe_image};
 use crate::job::{StreamChoice, StreamFilter};
 use crate::keys::{KeyParams, key_source_factory};
 use crate::mux::RipOutcome;
 #[cfg(doc)]
 use crate::mux::run_titles;
-use crate::sink::{Event, Sink};
+use crate::sink::{Event, Sink, Tap};
 use libfreemkv::Halt;
 use libfreemkv::keys::KeyScope;
 use std::io;
@@ -141,9 +141,9 @@ fn mux_image_titles_then(
 ) -> RipOutcome {
     let _awake = crate::KeepAwake::acquire();
     let halt = EngineHalt::new(halt, None).with_sink(sink);
-    let sink = &HaltSink {
-        inner: sink,
-        halt: &halt,
+    let sink = &Tap {
+        halt: Some(&halt),
+        ..Tap::over(sink)
     };
     // A raw mux reads the ciphertext: no key is asked for or needed.
     let keys = match plan.mux.raw {
@@ -274,9 +274,9 @@ fn remux_opening(
     // §4.2: "cancellation is `EngineHalt::is_cancelled() = op.is_cancelled() || extra ||
     // sink.should_cancel()`".
     let halt = EngineHalt::new(halt, None).with_sink(sink);
-    let sink = &HaltSink {
-        inner: sink,
-        halt: &halt,
+    let sink = &Tap {
+        halt: Some(&halt),
+        ..Tap::over(sink)
     };
     refuse_existing(job)?;
     refuse_own_source(job, staged_partial)?;
