@@ -182,6 +182,11 @@ project follows semantic versioning.
 - A Stop pressed during a read that then fails ends the sweep as a Stop, not as a read error.
 - An image that lost part of its last sector is refused as a whole disc (E6015) instead of giving a disc one sector short.
 - The warning about data that could not be decrypted says "up to 6144 bytes" a unit: on a DVD a unit can be a single 2048-byte pack.
+- A title's output is always announced as opened before its first progress report; rarely, a progress report came first.
+- An image whose earlier scan hit a read error on its AACS key file (a network share that failed for a moment) is scanned again when opened. It was refused as having no key until the caller scanned anew.
+- The language names "Dimli" and "Kirmanjki" select tracks tagged `zza` (Zaza), as "Zazaki" and "Dimili" already did.
+- A disc label ending in "(3-D)" is looked up without it, as one ending in "(3D)" is.
+- When an image's length cannot be read, the warning names the image, no longer its mapfile.
 
 ## [1.8.15] — 2026-12-30
 
