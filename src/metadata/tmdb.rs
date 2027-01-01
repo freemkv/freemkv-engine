@@ -886,6 +886,27 @@ fn is_roman_numeral(s: &str) -> bool {
             .all(|c| matches!(c, 'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'))
 }
 
+// Letters that start a packaging code ("UPT1", "HDR10"), beside the format, region and edition
+// words. Any other word of two letters or more is the title's, so an unknown one is reviewed.
+const CODE_PREFIXES: &[&str] = &[
+    "ac", "cd", "dd", "disc", "disk", "dts", "hdr", "mpeg", "upt",
+];
+
+// Words that number the parts of one title: part 1 is often filed under the title alone.
+const PART_WORDS: &[&str] = &["part", "pt", "vol", "volume", "chapter"];
+
+// A title word with its number run on ("PART2", "Vol.2", "STORY3", "PART2DISC1"), as the two.
+fn joined_number(tok: &str) -> Option<(&str, &str)> {
+    let tok = tok.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let rest = tok.trim_start_matches(char::is_alphabetic);
+    let word = &tok[..tok.len() - rest.len()];
+    let digits = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let after = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+    let number = &digits[..digits.len() - after.len()];
+    let code = is_known_junk(word) || CODE_PREFIXES.contains(&word.to_lowercase().as_str());
+    (word.chars().count() >= 2 && !number.is_empty() && !code).then_some((word, number))
+}
+
 // May this TRAILING token be safely peeled off a disc label? Edition/region/ format words and
 // obvious codes — but NEVER a bare number or roman numeral, which are sequel markers ("Alien
 // 3", "Rocky II").
@@ -908,6 +929,7 @@ fn is_known_junk(tok: &str) -> bool {
         return true;
     }
     // Mixed-alphanumeric packaging/format code: BD3, UPT1, G51, D2, 3D, 4K.
+    // A title word with its number run on is taken out first (`joined_number`).
     let has_alpha = tok.chars().any(|c| c.is_ascii_alphabetic());
     let has_digit = tok.chars().any(|c| c.is_ascii_digit());
     if has_alpha && has_digit {
@@ -936,6 +958,8 @@ fn query_variants(label: &str) -> Vec<String> {
 
 // [`query_variants`]; `sure`: only those whose peeled tokens are certainly not title words.
 fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
+    // Peeling stops at this many queries. The last step may add two (a title with its season
+    // marker and without), so a label sends at most six.
     const MAX_QUERY_VARIANTS: usize = 5;
     // Same separator/year normalization clean_title applies, but WITHOUT the
     // case folding, so junk detection keeps the label's original casing.
@@ -964,7 +988,27 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
                 }
             }
         }
-        if variants.len() >= MAX_QUERY_VARIANTS || kept <= 1 || !is_junk(toks[kept - 1]) {
+        if variants.len() >= MAX_QUERY_VARIANTS || kept <= 1 {
+            break;
+        }
+        let last = toks[kept - 1];
+        let head = toks[..kept - 1].join(" ");
+        // A sequel's number run on: ask with the space TMDB's titles have, and peel no further.
+        // After a season marker it numbers the show's discs, and is peeled as before.
+        if season_from_label(&head).is_none()
+            && let Some((word, number)) = joined_number(last)
+        {
+            let spaced = clean_label(&format!("{head} {word} {number}"), true);
+            if !variants.contains(&spaced) {
+                variants.push(spaced);
+            }
+            let first_part = number.trim_start_matches('0') == "1"
+                && PART_WORDS.contains(&word.to_lowercase().as_str());
+            if !first_part {
+                break;
+            }
+        }
+        if !is_junk(last) || variants.len() >= MAX_QUERY_VARIANTS {
             break;
         }
         end = kept - 1;
