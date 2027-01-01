@@ -1750,6 +1750,45 @@ fn a_full_volume_leaves_no_image_without_its_map() {
     }
 }
 
+// On a full volume the image is emptied before its new map is made: the user is told then, once.
+#[test]
+fn a_full_volume_says_an_other_mode_image_is_overwritten() {
+    #[derive(Default)]
+    struct Lines(std::sync::Mutex<Vec<String>>);
+    impl crate::sink::Sink for Lines {
+        fn log(&self, _: crate::sink::Level, msg: &str) {
+            self.0.lock().unwrap().push(msg.to_string());
+        }
+    }
+    // Full once: the emptied image made room. Full twice: the pass fails, the image is gone.
+    for full in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("full.iso");
+        let d = disc(64);
+        std::fs::write(&iso, vec![0x5Au8; 64 * 2048]).unwrap();
+        drop(mapfile::Mapfile::create(&d.mapfile_for(&iso), 64 * 2048, "t").unwrap());
+        let sink = Lines::default();
+        let op = libfreemkv::Halt::new();
+        let halt = EngineHalt::new(&op, None).with_sink(&sink);
+        halt.note_other_mode();
+        mapfile::CREATE_FULL.set(full);
+        let mut r = reader(64, |_| None);
+        let res = sweep_in(&d, &mut r, &iso, &opts(false, true), None, &halt);
+        mapfile::CREATE_FULL.set(0);
+        assert_eq!(res.is_ok(), full == 1, "{full}: {res:?}");
+        assert_ne!(
+            std::fs::read(&iso).unwrap(),
+            vec![0x5Au8; 64 * 2048],
+            "{full}"
+        );
+        let lines = sink.0.lock().unwrap();
+        let said = lines
+            .iter()
+            .filter(|m| m.contains("other raw/decrypt mode"));
+        assert_eq!(said.count(), 1, "{full}");
+    }
+}
+
 // A Stop that gives up on the output reports the undecryptable units of the map it last saved.
 #[test]
 fn a_stop_on_an_abandoned_output_reports_the_blanked_units_it_saved() {

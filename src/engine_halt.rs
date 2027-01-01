@@ -41,6 +41,9 @@ pub struct EngineHalt<'a> {
     retryable: AtomicU64,
     // Undecryptable units in the image, as last reported.
     blanked: AtomicU64,
+    // The image at the output is in the other raw/decrypt mode, and the user was not told yet
+    // that it is replaced.
+    other_mode: AtomicBool,
 }
 
 impl std::fmt::Debug for EngineHalt<'_> {
@@ -56,6 +59,7 @@ impl std::fmt::Debug for EngineHalt<'_> {
             .field("output_hung", &self.output_hung)
             .field("retryable", &self.retryable)
             .field("blanked", &self.blanked)
+            .field("other_mode", &self.other_mode)
             .finish()
     }
 }
@@ -74,6 +78,7 @@ impl EngineHalt<'static> {
             output_hung: AtomicBool::new(false),
             retryable: AtomicU64::new(0),
             blanked: AtomicU64::new(0),
+            other_mode: AtomicBool::new(false),
         }
     }
 
@@ -90,6 +95,7 @@ impl EngineHalt<'static> {
             output_hung: AtomicBool::new(false),
             retryable: AtomicU64::new(0),
             blanked: AtomicU64::new(0),
+            other_mode: AtomicBool::new(false),
         }
     }
 }
@@ -111,6 +117,7 @@ impl<'a> EngineHalt<'a> {
             output_hung: self.output_hung,
             retryable: self.retryable,
             blanked: self.blanked,
+            other_mode: self.other_mode,
         }
     }
 
@@ -206,6 +213,22 @@ impl<'a> EngineHalt<'a> {
     // `blanked` in bytes: damage to score, though no pass can recover it.
     pub(crate) fn blanked_bytes(&self) -> u64 {
         self.blanked().saturating_mul(BLANKED_UNIT_BYTES)
+    }
+
+    pub(crate) fn note_other_mode(&self) {
+        self.other_mode.store(true, Ordering::Release);
+    }
+
+    // The sweep is replacing the image: if it is in the other mode, tell the user, once.
+    pub(crate) fn image_replaced(&self) {
+        if self.other_mode.swap(false, Ordering::AcqRel)
+            && let Some(sink) = self.sink
+        {
+            sink.log(
+                crate::sink::Level::Warn,
+                "multipass_rip: the existing image is in the other raw/decrypt mode; overwriting it",
+            );
+        }
     }
 
     /// The caller's op token (a private, never-cancelled one for a legacy entry).

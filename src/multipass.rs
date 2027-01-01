@@ -1133,7 +1133,7 @@ pub(crate) fn recover(
     let _awake = crate::KeepAwake::acquire();
     let plan = plan_passes(opts.max_passes.min(u8::MAX as u32) as u8);
 
-    // The recovery sweeps an image of the other raw/decrypt mode fresh; say so where users see it.
+    // The sweep replaces an image of the other raw/decrypt mode, and says so when it does.
     // A missing or corrupt map starts fresh; an unreadable one (EIO, EACCES) fails the run.
     let mapfile_path = disc.mapfile_for(iso_path);
     let prior = match Mapfile::load(&mapfile_path) {
@@ -1150,10 +1150,7 @@ pub(crate) fn recover(
     };
     let map_mode = prior.as_ref().and_then(|m| m.is_raw());
     if map_mode.is_some_and(|r| r != job.raw) {
-        sink.log(
-            Level::Warn,
-            "multipass_rip: the existing image is in the other raw/decrypt mode; overwriting it",
-        );
+        halt.note_other_mode();
     }
     let empty_title = libfreemkv::DiscTitle::empty();
     let titles = measured_titles(disc, job, &empty_title);

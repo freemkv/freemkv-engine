@@ -1465,6 +1465,8 @@ fn sweep_linked(
     } else {
         Vec::new()
     };
+    // Data at the output that this pass replaces. When in doubt, there is some.
+    let replaces_image = !resume && !no_image(path).unwrap_or(false);
     // A fresh sweep never loads the old map, whose ranges would pass for read on the new image:
     // `create` replaces the file in one step under the commit lock, or fails and leaves it.
     let mut map = if resume {
@@ -1488,6 +1490,9 @@ fn sweep_linked(
                 if let Some(f) = &opened
                     && output_is_regular(f.metadata())
                 {
+                    if replaces_image {
+                        halt.image_replaced();
+                    }
                     f.set_len(0).map_err(Error::from)?;
                 }
                 stale_mapfile_removed(std::fs::remove_file(&mapfile_path))?;
@@ -1501,6 +1506,9 @@ fn sweep_linked(
     // The undo describes the image this pass replaces: its statuses must not reach the new map.
     if !resume {
         drop_names_undo(path);
+    }
+    if replaces_image {
+        halt.image_replaced();
     }
 
     // The disc's identity for a later resume (KU §4.1): its hash and VID fingerprint only,
