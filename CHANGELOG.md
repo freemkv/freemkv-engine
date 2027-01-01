@@ -175,6 +175,13 @@ project follows semantic versioning.
 - A title run from a staged or partly copied image is no longer refused because its mapfile could not be read a second time.
 - Discs labelled "3-D" with a hyphen (`AVATAR_3-D`) are identified like those labelled `3D`.
 - Episode suggestions no longer spend excessive time on discs with thousands of duplicate playlists.
+- A rip whose image holds data that could not be decrypted no longer reports 0 ms of lost playback: the loss is reported as unknown (`main_lost_ms` is NaN), as a single pass already did.
+- A rip that is stopped, or cut short by a drive fault, counts data that could not be decrypted in its severity. It could be rated Clean.
+- Data that could not be decrypted is also reported and scored when the retry pass that read it failed, and when a Stop gives up on a hung output.
+- A Stop pressed while an already finished copy is checked against the disc ends as a Stop, not as a finished copy.
+- A Stop pressed during a read that then fails ends the sweep as a Stop, not as a read error.
+- An image that lost part of its last sector is refused as a whole disc (E6015) instead of giving a disc one sector short.
+- The warning about data that could not be decrypted says "up to 6144 bytes" a unit: on a DVD a unit can be a single 2048-byte pack.
 
 ## [1.8.15] — 2026-12-30
 
