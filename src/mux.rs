@@ -568,13 +568,15 @@ pub(crate) fn with_mux_watcher_for<T>(
                 // Read `done` BEFORE draining (Acquire pairs with SignalDone's Release): once
                 // it reads true, the drain below sees every send, and the loop ends after it.
                 let finished = watcher_done.load(Ordering::Acquire);
-                // The opening first: it precedes every write-progress tick.
-                while let Ok((title, file)) = opened_rx.try_recv() {
-                    opened(&title, file);
-                }
+                // Read last stage first: whatever was sent before an event seen here is then
+                // found by the reads after it, so the opening is always reported before its ticks.
+                let flushed: Vec<(u64, u64)> = flush_rx.try_iter().collect();
                 // Only the LATEST tick since the last drain, sampled ONCE: sampling per
                 // frame would measure `dt` in microseconds, yielding absurd speeds.
                 let tick = latest_written.take().filter(|&t| Some(t) != last_tick);
+                while let Ok((title, file)) = opened_rx.try_recv() {
+                    opened(&title, file);
+                }
                 if let Some((done_b, total_b)) = tick {
                     last_tick = tick;
                     let (speed_bps, eta_secs) = speed.sample(done_b, total_b);
@@ -589,7 +591,6 @@ pub(crate) fn with_mux_watcher_for<T>(
                     sink.progress(&p);
                 }
                 // One sample per drain, as for the mux ticks; still one call per event.
-                let flushed: Vec<(u64, u64)> = flush_rx.try_iter().collect();
                 let rate = flushed.last().map(|&(d, t)| flush_speed.sample(d, t));
                 let (speed_bps, eta_secs) = rate.unwrap_or_default();
                 for (done_b, total_b) in flushed {
