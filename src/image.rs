@@ -830,7 +830,7 @@ fn key_file_unread(
 
 // The image's sidecar mapfile, read-only. Absent is no identity; an unparseable one is
 // refused (MapfileInvalid, judgement 6), and one that cannot be read is an I/O error.
-fn load_sidecar(src: &ImageSource) -> crate::Result<Option<Mapfile>> {
+pub(crate) fn load_sidecar(src: &ImageSource) -> crate::Result<Option<Mapfile>> {
     let path = crate::mapfile_path_for(src.path());
     match Mapfile::load(&path) {
         Ok(map) => Ok(Some(map)),

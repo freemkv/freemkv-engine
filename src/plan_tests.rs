@@ -641,8 +641,8 @@ fn an_image_title_run_selection_does_not_change_its_checks() {
                 row[0], row[1],
                 "{image}, {keying:?}: MainMovie vs Titles([{main}])"
             );
-            // A raw run keeping every stream of an explicit title opens nothing (no sidecar
-            // read), so neither selection reads it: the BD image's ciphertext mux, MuxEmpty.
+            // A raw run keeping every stream of an explicit title opens nothing, so a bad
+            // sidecar only warns: the BD image's ciphertext mux, MuxEmpty.
             // A refusal of the open never reaches the mux.
             let want = match (expect, keying) {
                 (Expect::ClipFails, _) => ("MkvInvalid", true),

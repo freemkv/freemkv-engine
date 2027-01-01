@@ -1064,6 +1064,7 @@ fn url_source(
             }
         };
         refuse_unstaged(&src, scanned.as_ref(), idx, &halt)?;
+        warn_unreadable_map(&src, watch.sink);
         return Ok((idx, None, None));
     }
     let opts = crate::OpenImageOptions {
@@ -1105,7 +1106,7 @@ fn url_source(
 
 // E6022 when `src` is an image that does not hold all of title `idx`. Only an image whose
 // mapfile leaves room for that is scanned for it (`disc`: the scan in hand); a sidecar that
-// does not load is the open's to refuse.
+// does not load is the open's to refuse, or `warn_unreadable_map`'s to report.
 pub(crate) fn refuse_unstaged(
     src: &crate::ImageSource,
     disc: Option<&libfreemkv::Disc>,
@@ -1124,6 +1125,21 @@ pub(crate) fn refuse_unstaged(
             let (disc, _) = crate::image::scan_image_halted(src, Some(halt))?;
             crate::ensure_titles_staged(path, &disc, &[idx])
         }
+    }
+}
+
+// A run that opens nothing is not refused for a mapfile that does not load: say that sectors
+// the copy never read cannot be told from good ones.
+fn warn_unreadable_map(src: &crate::ImageSource, sink: &dyn Sink) {
+    if !matches!(src, crate::ImageSource::Iso(_)) {
+        return;
+    }
+    if let Err(e) = crate::image::load_sidecar(src) {
+        let line = format!(
+            "the image's mapfile cannot be read ({e}): sectors its copy never read would be \
+             muxed as zeros"
+        );
+        sink.log(crate::Level::Warn, &crate::mux::log_safe(&line));
     }
 }
 
