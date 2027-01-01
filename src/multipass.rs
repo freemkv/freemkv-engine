@@ -238,15 +238,14 @@ pub fn abort_lost_ms(
 
 /// The pass plan for a rip, derived purely from `max_retries`.
 ///
-/// Pins the loop's pass ordering: multipass (`max_retries > 0`) runs exactly one
-/// Pass-1 sweep (disc → ISO) followed by `max_retries` patch passes, and the UI
-/// counts `max_retries + 2` total passes (sweep + N patch + mux). Single-pass
-/// (`max_retries == 0`) is the direct disc → MKV stream: no sweep pass, no patch
-/// passes, no ISO intermediate, and a `total_passes` of 0 (the mux-progress
-/// helper falls through to mux-pct passthrough).
+/// Pins the loop's pass ordering: multipass (`max_retries > 0`) runs exactly one Pass-1 sweep
+/// (disc → ISO) followed by `max_retries` patch passes, and the UI counts `max_retries + 2` total
+/// passes (sweep + N patch + mux). Single-pass (`max_retries == 0`) plans no sweep or patch passes
+/// and a `total_passes` of 0: [`multipass_rip`] then makes one sweep-or-resume pass into the
+/// image, with no retries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PassPlan {
-    /// True when the rip goes through the ISO intermediate + recovery loop.
+    /// True when the rip runs the recovery loop: a sweep, then patch passes.
     pub multipass: bool,
     /// Number of Pass-1 sweep passes (1 in multipass, 0 in single-pass).
     pub sweep_passes: u8,
