@@ -959,6 +959,17 @@ pub(crate) fn scope_of_pass(
     }
 }
 
+// The byte ranges a sweep over `map` covers: what the run asked for with what was staged before,
+// or `None`, the whole disc. (A patch works inside the map's own scope: `scope_of_pass`.)
+pub(crate) fn sweep_scope(
+    map: &mapfile::Mapfile,
+    asked: Option<&[(u64, u64)]>,
+) -> Option<Vec<(u64, u64)>> {
+    let mut all = asked?.to_vec();
+    all.extend_from_slice(map.scope().unwrap_or(&[]));
+    Some(mapfile::merge_byte_ranges(&mut all))
+}
+
 // The damage and unread bytes of `map` outside [`scope_of_pass`]: not that pass's work, so in
 // none of its figures (see `MapStats::less`).
 pub(crate) fn outside_scope(
@@ -1365,18 +1376,13 @@ fn sweep_linked(
     // resuming a whole-disc map with progress reads its scope but leaves the map whole.
     let resumes_whole =
         resume && map.scope().is_none() && map.stats().bytes_nontried != map.total_size();
-    let pass_scope = match scope {
-        Some(mut s) if resumes_whole => Some(mapfile::merge_byte_ranges(&mut s)),
-        Some(mut s) => {
-            s.extend_from_slice(map.scope().unwrap_or(&[]));
-            map.set_scope(s);
-            map.scope().map(<[_]>::to_vec)
+    let pass_scope = sweep_scope(&map, scope.as_deref());
+    if !resumes_whole {
+        match &pass_scope {
+            Some(s) => map.set_scope(s.clone()),
+            None => map.clear_scope(),
         }
-        None => {
-            map.clear_scope();
-            None
-        }
-    };
+    }
     let outside = outside_scope(&map, pass_scope.as_deref());
 
     // Pre-compute NonTried regions before handing the mapfile to the consumer

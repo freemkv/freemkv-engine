@@ -1070,7 +1070,7 @@ fn resumed_progress(
             total
         },
     )];
-    let within = crate::recovery::scope_of_pass(map, scope).unwrap_or_else(|| vec![(0, total)]);
+    let within = crate::recovery::sweep_scope(map, scope).unwrap_or_else(|| vec![(0, total)]);
     let within = intersect(&within, &[(0, total)]);
     let tried = intersect(&within, &held);
     let len = |ranges: &[(u64, u64)]| ranges.iter().map(|r| r.1).sum::<u64>();
