@@ -1210,7 +1210,7 @@ fn refuse_unstaged(
     };
     match crate::recovery::titles_staged_in(&map, path, disc, &[idx]) {
         // The image's length cannot be read any more: nothing to judge by.
-        Err(libfreemkv::Error::IoError { source }) => Ok(Some(source)),
+        Err(e @ libfreemkv::Error::IoError { .. }) => Ok(Some(e.into())),
         judged => judged.map(|()| None),
     }
 }
