@@ -78,16 +78,21 @@ impl<'a> Coverage<'a> {
         {
             _work.shared_calls += 1;
         }
-        let mut sum = 0;
-        for &(unit, start, end) in &self.spans {
-            for &(theirs, other_start, other_end) in &other.spans {
-                #[cfg(test)]
-                {
-                    _work.span_steps += 1;
-                }
-                if unit == theirs {
-                    sum += end.min(other_end).saturating_sub(start.max(other_start));
-                }
+        // Both lists are sorted and merged: the span that ends first can meet nothing further.
+        let (mut sum, mut at, mut other_at) = (0u64, 0, 0);
+        while let (Some(&(unit, start, end)), Some(&(theirs, other_start, other_end))) =
+            (self.spans.get(at), other.spans.get(other_at))
+        {
+            #[cfg(test)]
+            {
+                _work.span_steps += 1;
+            }
+            if unit == theirs {
+                sum += end.min(other_end).saturating_sub(start.max(other_start));
+            }
+            match (unit, end) <= (theirs, other_end) {
+                true => at += 1,
+                false => other_at += 1,
             }
         }
         sum
@@ -133,6 +138,14 @@ impl DisjointPairs {
             rows,
             mask: vec![0; words],
         }
+    }
+
+    // Whether titles `a` and `b`, both initial representatives, share nothing.
+    fn disjoint(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (self.slots[&a], self.slots[&b]);
+        self.rows[a]
+            .get(b / 64)
+            .is_some_and(|word| word & (1u64 << (b % 64)) != 0)
     }
 
     fn has_pair(&mut self, inner: &[usize], _work: &mut Work) -> bool {
@@ -227,7 +240,9 @@ impl SelectionModel<'_> {
                 let (Some(x), Some(y)) = (&coverage[live[a]], &coverage[live[b]]) else {
                     continue;
                 };
-                if x.shared(y, work).saturating_mul(2) >= x.weight.min(y.weight) {
+                if !pairs.disjoint(live[a], live[b])
+                    && x.shared(y, work).saturating_mul(2) >= x.weight.min(y.weight)
+                {
                     let (ra, rb) = (root(&mut group, a), root(&mut group, b));
                     group[ra.max(rb)] = ra.min(rb);
                 }
