@@ -688,12 +688,13 @@ const LETTER_VARIANTS: &[&str] = &[
     "hepburn", "heploc", "hognorsk", "hsistemo", "huett", "ijekavsk", "itihasa", "ivanchov",
     "jauer", "jyutping", "kkcor", "kleinsch", "kociewie", "kscor", "laukika", "leidentr",
     "lemosin", "lengadoc", "lipaw", "lycopol", "mdcegyp", "mdctrans", "mesokem", "metelko",
-    "moderat", "monoton", "ndyuka", "nedis", "newfound", "nicard", "njiva", "nulik", "osojs",
-    "oxendict", "pamaka", "peano", "pehoeji", "pinyin", "polyton", "provenc", "puter", "radikalt",
-    "rigik", "rozaj", "rumgr", "sahidic", "saigon", "scotland", "scouse", "simple", "slepe",
-    "solba", "sotav", "spanglis", "stadi", "surmiran", "sursilv", "sutsilv", "synnejyl", "taglish",
-    "tailo", "tarask", "tongyong", "tunumiit", "uccor", "ucrcor", "ulster", "unifon", "vaidika",
-    "valbadia", "valencia", "vallader", "vecdruka", "viennese", "vivaraup", "wadegile", "xsistemo",
+    "moderat", "monoton", "ndyuka", "nedis", "newfound", "nicard", "njiva", "nulik", "oecher",
+    "osojs", "oxendict", "pamaka", "peano", "pehoeji", "pinyin", "polyton", "provenc", "puter",
+    "radikalt", "rigik", "rozaj", "rumgr", "sahidic", "saigon", "scotland", "scouse", "simple",
+    "slepe", "solba", "sotav", "spanglis", "stadi", "surmiran", "sursilv", "sutsilv", "synnejyl",
+    "taglish", "tailo", "tarask", "tongyong", "tunumiit", "uccor", "ucrcor", "ulster", "unifon",
+    "vaidika", "valbadia", "valencia", "vallader", "vecdruka", "viennese", "vivaraup", "wadegile",
+    "xsistemo",
 ];
 
 // The languages whose tag an extended language subtag may follow ("zh-yue"), as ISO 639-3.
