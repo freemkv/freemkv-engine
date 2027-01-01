@@ -59,8 +59,7 @@ pub(crate) struct ReadCtx {
     /// uses a small value (1 — jump on the first outer failure; see
     /// the 2026-05-11 rewrite in `for_sweep`) so we don't spend ~40
     /// minutes grinding to fill a 16-block window before the first jump
-    /// on a damage zone we entered cleanly. Pass N uses a larger value
-    /// because Pass N's whole job IS to grind on the bad ranges.
+    /// on a damage zone we entered cleanly.
     pub(crate) fast_jump_threshold: u64,
     /// Multiplier applied to damage-jump distance. Doubles each jump,
     /// resets to 1 after `damage_window_max` consecutive good reads.
@@ -74,15 +73,6 @@ pub(crate) struct ReadCtx {
     pub(crate) absent_run: u32,
     /// Bridge-degradation cooldowns used so far.
     pub(crate) bridge_degradation_count: u32,
-    /// Which pass this context belongs to: `false` = Pass 1 sweep,
-    /// `true` = a Pass N patch (`for_patch`, test-only today: the shipped Pass N
-    /// reads through `section_recover`). It selects the wedge-skip distance
-    /// (Pass 1 jumps `WEDGE_JUMP_SECTORS`; Pass N only
-    /// `WEDGE_PASS_N_SKIP_SECTORS`, because it is already grinding a
-    /// single known-bad range), exempts Pass N from the zone-entry
-    /// cooldown (being inside damage is its normal state, not a
-    /// transition worth a 30s pause), and labels the wedge logs.
-    pub(crate) patch_pass: bool,
     /// Count of consecutive firmware-wedge responses (HARDWARE_ERROR
     /// or ILLEGAL_REQUEST sense keys) since the last successful read.
     /// Pass 1 uses this to drive the wedge-skip path: each wedge
@@ -154,44 +144,6 @@ impl ReadCtx {
             not_ready_retries: 0,
             absent_run: 0,
             bridge_degradation_count: 0,
-            patch_pass: false,
-            wedge_count: 0,
-            last_success_at: None,
-            last_error_at: None,
-            last_error_family: None,
-            total_errors: 0,
-            total_reads_ok: 0,
-            zones_entered: 0,
-            jumps_taken: 0,
-            in_damage_zone: false,
-            long_pause_escalations: 0,
-            marginal_recovered: 0,
-        }
-    }
-
-    /// Initial context for a Pass 2-N patch: `batch` sectors per read. The fast-jump threshold
-    /// is loose (window-based jump only) since Pass N exists to recover scattered sectors Pass
-    /// 1 skipped, and `damage_threshold_pct` uses [`PATCH_DAMAGE_THRESHOLD_PCT`] (6%, tighter
-    /// than Pass 1's 12%) to converge faster on bad sub-zones. Tests only: Pass N does not
-    /// route here (`section_recover` owns it), so this pins the `patch_pass` branches.
-    #[cfg(test)]
-    pub(crate) fn for_patch(batch: u16) -> Self {
-        Self {
-            batch,
-            consecutive_good: 0,
-            consecutive_failures: 0,
-            consecutive_outer_failures: 0,
-            damage_window: Vec::with_capacity(16),
-            damage_window_max: 16,
-            damage_threshold_pct: PATCH_DAMAGE_THRESHOLD_PCT,
-            // Pass N is allowed to grind: window-based jump only,
-            // matching the historical behaviour for patch passes.
-            fast_jump_threshold: u64::MAX,
-            jump_multiplier: 1,
-            not_ready_retries: 0,
-            absent_run: 0,
-            bridge_degradation_count: 0,
-            patch_pass: true,
             wedge_count: 0,
             last_success_at: None,
             last_error_at: None,
@@ -329,19 +281,6 @@ const WEDGE_PAUSE_SECS: u64 = 30;
 // them — generous enough for real damage clusters, bounded enough to
 // not loop forever on a permanently bricked drive.
 const WEDGE_ABORT_THRESHOLD: u64 = 16;
-
-// Pass-N wedge-skip distance: small, unlike WEDGE_JUMP_SECTORS, because
-// Pass N targets specific NonTrimmed sectors and a 1 GB skip would blow
-// past the current range and abandon recoverable sectors.
-const WEDGE_PASS_N_SKIP_SECTORS: u64 = 64;
-
-/// Single source of truth for the Pass-N damage-window threshold.
-/// [`ReadCtx::for_patch`] reads this for the damage-skip threshold: with
-/// a 16-entry sliding window, 6% fires once 1/16 recent reads failed.
-/// Twice as eager as Pass 1's 12% (`damage_threshold_pct` on
-/// `for_sweep`), since patch's job is to converge on bad sub-zones.
-#[cfg(test)]
-pub(crate) const PATCH_DAMAGE_THRESHOLD_PCT: usize = 6;
 
 // Damage classifications on this thread (EK11: an on-arrival side read never lands here).
 #[cfg(test)]
@@ -503,9 +442,8 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
         ctx.zones_entered += 1;
     }
 
-    // 4. Hardware error / illegal request — the firmware-wedge family; same
-    //    pacing+skip response both passes. Pass 1 jumps 1 GB, Pass N jumps just
-    //    past the sector (not abandoning its target range); both share the abort budget.
+    // 4. Hardware error / illegal request, the firmware-wedge family: jump 1 GB and pause,
+    //    within the abort budget.
     if sense_key == scsi::SENSE_KEY_HARDWARE_ERROR || sense_key == scsi::SENSE_KEY_ILLEGAL_REQUEST {
         // Count every wedge — this is what carries the pass toward
         // WEDGE_ABORT_THRESHOLD instead of burning a 30s cooldown per read
@@ -517,28 +455,21 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
                 phase = "wedge_abort",
                 wedge_count = ctx.wedge_count,
                 threshold = WEDGE_ABORT_THRESHOLD,
-                pass = if ctx.patch_pass { "N" } else { "1" },
                 "wedge-skip exhausted — drive appears permanently stuck"
             );
             return ReadAction::AbortPass;
         }
-        let jump_sectors = if ctx.patch_pass {
-            WEDGE_PASS_N_SKIP_SECTORS
-        } else {
-            WEDGE_JUMP_SECTORS
-        };
         tracing::warn!(
             target: "freemkv::disc",
             phase = "wedge_skip",
-            pass = if ctx.patch_pass { "N" } else { "1" },
             wedge_count = ctx.wedge_count,
-            jump_sectors,
+            jump_sectors = WEDGE_JUMP_SECTORS,
             pause_secs = WEDGE_PAUSE_SECS,
             "wedge detected — skipping ahead and pausing for drive cooldown"
         );
         ctx.jumps_taken += 1;
         return ReadAction::JumpAhead {
-            sectors: jump_sectors,
+            sectors: WEDGE_JUMP_SECTORS,
             pause_secs: WEDGE_PAUSE_SECS,
         };
     }
@@ -579,8 +510,7 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     // Inter-error pause — wedge prevention via pacing. Zone entry (first error
     // after a clean run) gets the long ZONE_ENTRY_COOLDOWN_SECS pause (a
     // 2026-05-11 wedge hit after ~7 errors in 6.5s); others get the standard 5s.
-    let is_zone_entry = is_zone_entry_transition && !ctx.patch_pass;
-    let pause_secs = if is_zone_entry {
+    let pause_secs = if is_zone_entry_transition {
         ZONE_ENTRY_COOLDOWN_SECS
     } else if ctx.consecutive_failures >= CONSECUTIVE_FAIL_LONG_PAUSE_THRESHOLD {
         ctx.long_pause_escalations += 1;
@@ -591,7 +521,7 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
 
     // 6. Damage-jump: too many failures → skip ahead by an escalating gap,
     //    capped at MAX_JUMP_MULTIPLIER, sized to clear 100+ MB clusters in ~2
-    //    jumps via fast-entry (Pass 1) or window (Pass N).
+    //    jumps via fast-entry or the window.
     let fast_trigger = ctx.consecutive_outer_failures >= ctx.fast_jump_threshold;
     let window_trigger =
         ctx.damage_window.len() >= ctx.damage_window_max && bad_pct >= ctx.damage_threshold_pct;

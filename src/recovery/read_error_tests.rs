@@ -50,6 +50,14 @@ fn recovered_err() -> Error {
     }
 }
 
+// Past the zone entry, with the first-failure jump off: skips and pauses alone.
+fn in_zone(batch: u16) -> ReadCtx {
+    let mut ctx = ReadCtx::for_sweep(batch);
+    ctx.fast_jump_threshold = u64::MAX;
+    ctx.in_damage_zone = true;
+    ctx
+}
+
 // KU §2.4: "No held key opens U → loud stop: E7022 (title) or E7032 (image or folder)".
 // U was read, so the stop is never damage: no retry, skip, jump or count.
 #[test]
@@ -61,22 +69,21 @@ fn a_key_stop_aborts_the_pass_and_leaves_the_damage_state_untouched() {
         Error::WholeDiscKeyMissing,
     ];
     for err in stops {
-        for mut ctx in [ReadCtx::for_sweep(32), ReadCtx::for_patch(32)] {
-            assert_eq!(
-                handle_read_error(&err, &mut ctx),
-                ReadAction::AbortPass,
-                "{err}"
-            );
-            assert_eq!(ctx.total_errors, 0, "{err}: not counted as a read error");
-            assert_eq!(ctx.consecutive_failures, 0);
-            assert_eq!(ctx.consecutive_outer_failures, 0);
-            assert!(
-                ctx.damage_window.is_empty(),
-                "{err}: no damage-window entry"
-            );
-            assert_eq!((ctx.jumps_taken, ctx.wedge_count), (0, 0));
-            assert!(ctx.last_error_at.is_none());
-        }
+        let mut ctx = ReadCtx::for_sweep(32);
+        assert_eq!(
+            handle_read_error(&err, &mut ctx),
+            ReadAction::AbortPass,
+            "{err}"
+        );
+        assert_eq!(ctx.total_errors, 0, "{err}: not counted as a read error");
+        assert_eq!(ctx.consecutive_failures, 0);
+        assert_eq!(ctx.consecutive_outer_failures, 0);
+        assert!(
+            ctx.damage_window.is_empty(),
+            "{err}: no damage-window entry"
+        );
+        assert_eq!((ctx.jumps_taken, ctx.wedge_count), (0, 0));
+        assert!(ctx.last_error_at.is_none());
     }
 }
 
@@ -170,19 +177,6 @@ fn a_transport_failure_does_not_consume_the_zone_entry() {
 }
 
 #[test]
-fn recovered_error_skips_block_pass_n_too() {
-    // Pass N sees the same: a recovered read is distrusted → SkipBlock (the
-    // outer patch loop re-reads the range with FUA).
-    let mut ctx = ReadCtx::for_patch(1);
-    let action = handle_read_error(&recovered_err(), &mut ctx);
-    assert!(
-        matches!(action, ReadAction::SkipBlock { .. }),
-        "got {action:?}"
-    );
-    assert_eq!(ctx.marginal_recovered, 1);
-}
-
-#[test]
 fn many_recovered_errors_never_jump() {
     // Even a run of recovered errors must never escalate to a damage-jump —
     // they're marginal reads, not a hard-damage cluster.
@@ -210,7 +204,7 @@ fn pass_1_marginal_jumps_immediately() {
 
 #[test]
 fn medium_error_with_batch_1_skips() {
-    let mut ctx = ReadCtx::for_patch(1);
+    let mut ctx = in_zone(1);
     let action = handle_read_error(&medium_err(), &mut ctx);
     match action {
         ReadAction::SkipBlock { pause_secs } => assert!(pause_secs >= 1),
@@ -232,39 +226,11 @@ fn pass_1_jumps_immediately_on_first_outer_failure() {
 }
 
 #[test]
-fn pass_n_does_not_fast_jump() {
-    // Pass N's fast-entry trigger must stay OFF (it grinds on bad ranges),
-    // however long the run gets. Suppress the window trigger (unsatisfiable
-    // density) and run a long streak, since 4 failures never filled the window.
-    let mut ctx = ReadCtx::for_patch(32);
-    assert_eq!(
-        ctx.fast_jump_threshold,
-        u64::MAX,
-        "Pass N's fast-entry trigger must be disabled outright, not merely \
-             set high"
-    );
-    ctx.damage_threshold_pct = 101;
-    for i in 1..=256 {
-        let a = handle_read_error(&medium_err(), &mut ctx);
-        assert!(
-            !matches!(a, ReadAction::JumpAhead { .. }),
-            "Pass N must not fast-jump, and did on failure {i}: {a:?}"
-        );
-    }
-    assert_eq!(ctx.jumps_taken, 0, "no jump of any kind should have fired");
-    assert_eq!(
-        ctx.consecutive_outer_failures, 256,
-        "the outer-failure counter must keep climbing — a reset would mean \
-             a jump fired and the assertions above were vacuous"
-    );
-}
-
-#[test]
 fn outer_success_resets_consecutive_outer_failures() {
     // `on_success` must clear the outer-failure counter, or scattered
-    // failures across clean regions would fire a fast-entry jump. Use a Pass
-    // N ctx (fast-jump off, window suppressed) so the counter stays non-zero.
-    let mut ctx = ReadCtx::for_patch(1);
+    // failures across clean regions would fire a fast-entry jump. Fast-jump off
+    // and window suppressed, so the counter stays non-zero.
+    let mut ctx = in_zone(1);
     ctx.damage_threshold_pct = 101; // no window jump; nothing else resets it
     for _ in 0..3 {
         handle_read_error(&medium_err(), &mut ctx);
@@ -341,42 +307,6 @@ fn pass_1_good_read_resets_wedge_count() {
 }
 
 #[test]
-fn pass_n_hardware_error_also_skips_not_aborts() {
-    // 2026-05-11 reframe: skip+pause+continue applies to Pass N too
-    // (previously it AbortPass'd on first wedge, same bug Pass 1 had).
-    // Pass N's skip is smaller than Pass 1's 1 GB — over-skipping would abandon its target range.
-    let mut ctx = ReadCtx::for_patch(1);
-    let action = handle_read_error(&hardware_err(), &mut ctx);
-    match action {
-        ReadAction::JumpAhead {
-            sectors,
-            pause_secs,
-        } => {
-            // Literals, per `pass_1_hardware_error_jumps_ahead_not_aborts`.
-            // 64 sectors is "past the bricked LBA + small buffer", deliberately
-            // not the 1 GiB Pass-1 jump, which would blow past Pass N's target range.
-            assert_eq!(sectors, 64);
-            assert_eq!(pause_secs, 30);
-        }
-        other => panic!("expected JumpAhead, got {other:?}"),
-    }
-    assert_eq!(ctx.wedge_count, 1);
-}
-
-#[test]
-fn pass_n_hardware_error_aborts_after_threshold() {
-    // Same threshold as Pass 1 — after WEDGE_ABORT_THRESHOLD
-    // consecutive wedges with no good read in between, give up.
-    let mut ctx = ReadCtx::for_patch(1);
-    for _ in 0..WEDGE_ABORT_THRESHOLD - 1 {
-        let action = handle_read_error(&hardware_err(), &mut ctx);
-        assert!(matches!(action, ReadAction::JumpAhead { .. }));
-    }
-    let action = handle_read_error(&hardware_err(), &mut ctx);
-    assert_eq!(action, ReadAction::AbortPass);
-}
-
-#[test]
 fn pass_1_illegal_request_also_routes_to_wedge_skip() {
     // ILLEGAL_REQUEST is the other half of the wedge family:
     // drive saying "I won't parse your CDB" after entering the
@@ -387,11 +317,9 @@ fn pass_1_illegal_request_also_routes_to_wedge_skip() {
 }
 
 #[test]
-fn long_failure_streak_extends_pause_on_pass_n() {
-    // Pass N keeps the cooldown behaviour: pauses extend after many
-    // consecutive failures. Pass 1 pays MORE, not less (it alone takes the
-    // 30s zone-entry cooldown); see the two tests named below for both sides.
-    let mut ctx = ReadCtx::for_patch(1);
+fn long_failure_streak_extends_the_pause() {
+    // Pauses extend after many consecutive failures.
+    let mut ctx = in_zone(1);
     for _ in 0..15 {
         handle_read_error(&medium_err(), &mut ctx);
     }
@@ -470,25 +398,8 @@ fn pass_1_subsequent_in_zone_errors_skip_long_cooldown() {
     );
 }
 
-#[test]
-fn pass_n_pauses_uniformly_on_failed_read() {
-    // Pass N is exempt from the zone-entry long pause — it retries single
-    // sectors on already-known-bad LBAs, and a 30s pause per failure would
-    // pointlessly slow recovery. Keeps the standard 5s FAIL_PAUSE_SECS.
-    let mut ctx = ReadCtx::for_patch(1);
-    let action = handle_read_error(&medium_err(), &mut ctx);
-    // Literals, like the rest of this module's pause assertions: written
-    // against `FAIL_PAUSE_SECS` these held for any value of it, INCLUDING
-    // 0 — and 0 is precisely the un-paced hammering that wedged the BU40N.
-    match action {
-        ReadAction::SkipBlock { pause_secs } => assert_eq!(pause_secs, 5),
-        ReadAction::JumpAhead { pause_secs, .. } => assert_eq!(pause_secs, 5 + 2),
-        other => panic!("expected pausing action, got {other:?}"),
-    }
-}
-
 // The WINDOW trigger, isolated from the fast-entry trigger: disable the fast path
-// (`u64::MAX`, as Pass N does) so only the window can fire, then pin both
+// (`u64::MAX`) so only the window can fire, then pin both
 // no-jump-while-short and jump-on-fill.
 #[test]
 fn damage_window_fills_then_jumps() {
@@ -567,31 +478,10 @@ fn bridge_degradation_count_resets_on_success() {
     // After a good read the bridge recovered; the 15s-cooldown retry
     // budget must be available again instead of staying saturated
     // for the whole pass.
-    let mut ctx = ReadCtx::for_patch(1);
+    let mut ctx = ReadCtx::for_sweep(1);
     ctx.bridge_degradation_count = BRIDGE_DEGRADATION_MAX_RETRIES;
     ctx.on_success();
     assert_eq!(ctx.bridge_degradation_count, 0);
-}
-
-#[test]
-fn wedge_abort_threshold_is_reachable() {
-    // A permanently wedged drive must reach the abort threshold
-    // rather than burning a WEDGE_PAUSE cooldown per read forever.
-    let mut ctx = ReadCtx::for_patch(32);
-    let mut aborted = false;
-    for _ in 0..WEDGE_ABORT_THRESHOLD {
-        if matches!(
-            handle_read_error(&hardware_err(), &mut ctx),
-            ReadAction::AbortPass
-        ) {
-            aborted = true;
-            break;
-        }
-    }
-    assert!(
-        aborted,
-        "a permanently wedged drive must reach the abort threshold"
-    );
 }
 
 #[test]
@@ -665,7 +555,7 @@ fn not_ready_retries_capped_at_three_then_falls_through() {
     // Step 3 of `handle_read_error`: NOT READY -> pause 3s, retry
     // up to 3x (NOT_READY_MAX_RETRIES), then mark NonTrimmed. The 1st-3rd
     // must Retry, the 4th must fall through to skip.
-    let mut ctx = ReadCtx::for_patch(1);
+    let mut ctx = ReadCtx::for_sweep(1);
     for i in 0..NOT_READY_MAX_RETRIES {
         let a = handle_read_error(&not_ready_err(), &mut ctx);
         assert!(
@@ -682,19 +572,13 @@ fn not_ready_retries_capped_at_three_then_falls_through() {
 }
 
 #[test]
-fn transport_failure_aborts_on_both_passes() {
+fn transport_failure_aborts_the_pass() {
     // Step 1 of `handle_read_error`: transport failure (bridge
-    // crash, status 0xFF) aborts the pass to re-enumerate the bridge — must
-    // hold on both passes, not get swallowed into a JumpAhead by wedge-skip.
-    let mut ctx = ReadCtx::for_patch(32);
+    // crash, status 0xFF) aborts the pass to re-enumerate the bridge, not
+    // swallowed into a JumpAhead by wedge-skip.
+    let mut ctx = ReadCtx::for_sweep(32);
     assert_eq!(
         handle_read_error(&transport_failure_err(), &mut ctx),
-        ReadAction::AbortPass
-    );
-    // And on a fresh Pass 1 context, still AbortPass.
-    let mut ctx1 = ReadCtx::for_sweep(32);
-    assert_eq!(
-        handle_read_error(&transport_failure_err(), &mut ctx1),
         ReadAction::AbortPass
     );
 }
@@ -709,12 +593,6 @@ fn unit_attention_aborts_the_pass_not_treated_as_a_bad_sector() {
         handle_read_error(&unit_attention_err(), &mut ctx),
         ReadAction::AbortPass
     );
-    // Pass N too: the wedge/jump arms must not swallow it into a JumpAhead.
-    let mut ctx_n = ReadCtx::for_patch(32);
-    assert_eq!(
-        handle_read_error(&unit_attention_err(), &mut ctx_n),
-        ReadAction::AbortPass
-    );
 }
 
 #[test]
@@ -722,7 +600,7 @@ fn bridge_degradation_retries_to_budget_then_falls_through() {
     // Bridge-degradation cooldown retry is bounded by
     // BRIDGE_DEGRADATION_MAX_RETRIES (=5): first 5 errors Retry with the
     // long cooldown, the 6th falls through rather than retrying forever.
-    let mut ctx = ReadCtx::for_patch(1);
+    let mut ctx = ReadCtx::for_sweep(1);
     for i in 0..BRIDGE_DEGRADATION_MAX_RETRIES {
         let a = handle_read_error(&bridge_degradation_err(), &mut ctx);
         match a {
@@ -768,7 +646,7 @@ fn not_ready_04_3e_does_not_take_bridge_branch() {
         "04/3E arrives as CHECK CONDITION (0x02); it is not bridge degradation"
     );
 
-    let mut ctx = ReadCtx::for_patch(1);
+    let mut ctx = ReadCtx::for_sweep(1);
     match handle_read_error(&err, &mut ctx) {
         ReadAction::Retry { pause_secs } => {
             assert_eq!(
@@ -874,7 +752,7 @@ fn the_first_damage_jump_clears_exactly_64_mib() {
 // observable/pinnable at all.
 #[test]
 fn the_long_streak_escalation_fires_at_its_threshold() {
-    let mut ctx = ReadCtx::for_patch(1);
+    let mut ctx = in_zone(1);
     ctx.damage_threshold_pct = 101; // window jumps off; pause path only
 
     // Failures 1..=9 are ordinary: the standard 5 s pause, no escalation.
