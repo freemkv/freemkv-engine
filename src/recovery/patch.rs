@@ -1793,7 +1793,7 @@ fn patch_linked(
     let (mut sink, shared) = PatchSink::new(
         path,
         map,
-        is_regular,
+        super::output_must_sync(std::fs::metadata(path)),
         super::progress_title(disc, main_title).cloned(),
     )?;
     // Spans are at most one handler read (64 KiB); a few spares cover the depth-1 queue.

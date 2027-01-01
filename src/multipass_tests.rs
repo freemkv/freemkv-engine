@@ -5088,3 +5088,39 @@ fn a_timed_loss_stays_timed_beside_undecryptable_units() {
     assert!(r.main_lost_ms.is_finite() && r.main_lost_ms > 0.0, "{r:?}");
     assert!(!r.aborted_for_loss, "{r:?}");
 }
+
+// A staged single pass that cannot load its mapfile to check the titles says why.
+#[test]
+fn a_staged_single_pass_says_why_its_titles_cannot_be_checked() {
+    let (_dir, iso) = scratch_iso("staged-unreadable-map");
+    let disc = test_disc(4096, vec![test_title(0, 4096)]);
+    let victim = disc.mapfile_for(&iso);
+    // The units line follows the pass's last save.
+    let sink = HookSink::new(
+        "could not be decrypted",
+        false,
+        Box::new(move || {
+            let _ = std::fs::remove_file(&victim);
+            std::fs::create_dir_all(&victim).expect("sabotage: mapfile -> directory");
+        }),
+    );
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None).with_sink(&sink);
+    crate::recovery::FIRST_BLANKED.set(1);
+    let r = recover(
+        &disc,
+        &mut ReaderHost(&mut ZeroReader { capacity: 4096 }),
+        &iso,
+        &raw_job(&iso),
+        &MultipassOpts::default(),
+        Some(&[(0, 4096)]),
+        &sink,
+        &halt,
+    );
+    crate::recovery::FIRST_BLANKED.set(0);
+    let r = r.expect("an unreadable mapfile is not an Err");
+    assert!(sink.did_fire(), "the sabotage never ran");
+    assert!(!r.complete, "{r:?}");
+    assert!(sink.milestones.lock().unwrap().is_empty());
+    assert!(sink.logged(Level::Error, "mapfile could not be loaded"));
+}

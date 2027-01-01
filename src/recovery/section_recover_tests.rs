@@ -1973,3 +1973,72 @@ fn the_handlers_step_by_whole_units() {
         assert_eq!(failed.len(), 2, "dead {dead}: {failed:?}");
     }
 }
+
+// `disc`, but a read covering sector `at` answers `err`.
+struct Refusing {
+    disc: FakeDisc,
+    at: u32,
+    err: fn() -> Error,
+}
+
+impl PatchReader for Refusing {}
+
+impl SectorSource for Refusing {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> Result<usize> {
+        self.read_sectors_fua(lba, count, buf, recovery, false)
+    }
+
+    fn read_sectors_fua(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+        fua: bool,
+    ) -> Result<usize> {
+        if (lba..lba + u32::from(count)).contains(&self.at) {
+            return Err((self.err)());
+        }
+        self.disc.read_sectors_fua(lba, count, buf, recovery, fua)
+    }
+}
+
+// `handler` over the bad sectors `[first, first + count)`, with sector `at` refused with `err`
+// and `dead` unreadable. Returns the outcome and whether an error was left to fail the pass.
+fn run_refused(
+    handler: &mut dyn SectionHandler,
+    (first, count): (u64, u64),
+    dead: &[u32],
+    at: u32,
+    err: fn() -> Error,
+) -> (HandlerOutcome, bool) {
+    let (h, disc) = Harness::build(dead, None, Duration::from_millis(1));
+    let mut reader = Refusing { disc, at, err };
+    let mut sink = RecordSink::default();
+    let now = h.now_fn();
+    let mut ctx = ctx!(reader, sink, now);
+    let mut bad = SubRanges::from_section(first * SECTOR, count * SECTOR);
+    let deadline = (ctx.now)() + Duration::from_secs(10);
+    let out = handler.recover(&mut ctx, &mut bad, deadline);
+    (out, ctx.fatal.is_some())
+}
+
+#[test]
+fn a_warm_up_sector_no_key_opens_does_not_end_the_chain() {
+    let errors: [fn() -> Error; 2] = [|| Error::DecryptFailed, || Error::WholeDiscKeyMissing];
+    for err in errors {
+        let params = ReadParams::fast();
+        let below = run_refused(&mut CachePrime { params }, (16, 1), &[], 15, err);
+        assert_eq!(below, (HandlerOutcome::Complete, false), "{}", err());
+        let below = run_refused(&mut Oscillate { params }, (16, 1), &[], 15, err);
+        assert_eq!(below, (HandlerOutcome::Complete, false), "{}", err());
+        let above = run_refused(&mut Oscillate { params }, (16, 1), &[16], 17, err);
+        assert_eq!(above, (HandlerOutcome::Remaining, false), "{}", err());
+    }
+}

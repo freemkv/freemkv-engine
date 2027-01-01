@@ -439,6 +439,11 @@ pub(crate) fn output_is_regular(m: std::io::Result<std::fs::Metadata>) -> bool {
     m.map(|md| md.file_type().is_file()).unwrap_or(true)
 }
 
+// Whether a failed sync of the output means lost data.
+pub(crate) fn output_must_sync(m: std::io::Result<std::fs::Metadata>) -> bool {
+    output_is_regular(m)
+}
+
 // A fresh sweep MUST start from an empty mapfile: if the stale file
 // survives, the NEW disc inherits the OLD disc's `Finished` ranges and the
 // ISO is silently zero-filled there. `NotFound` is fine; anything else aborts.
@@ -1437,7 +1442,7 @@ fn sweep_linked(
     // A resume opens the image as it is; any other pass empties and pre-sizes it. `is_regular` MUST
     // come from the open handle: a failed `metadata(path)` would pass for a pipe. `fresh`: a regular
     // image this pass emptied, so it reads zero until written.
-    let (file, is_regular, fresh) = if resume && existing_len.is_some_and(|len| len > 0) {
+    let (file, must_sync, fresh) = if resume && existing_len.is_some_and(|len| len > 0) {
         if late_writer {
             tracing::warn!(
                 target: "freemkv::disc",
@@ -1449,9 +1454,9 @@ fn sweep_linked(
             .write(true)
             .open(path)
             .map_err(Error::from)?;
-        let reg = output_is_regular(f.metadata());
+        let must_sync = output_must_sync(f.metadata());
         cut_long_image(&f, total_bytes)?;
-        (f, reg, false)
+        (f, must_sync, false)
     } else {
         // Leave the abandoned writer its old file: this pass gets a new one that its open
         // handle cannot reach. (Windows cannot unlink an open file.)
@@ -1477,7 +1482,8 @@ fn sweep_linked(
             f.set_len(0).map_err(Error::from)?;
             f.set_len(total_bytes).map_err(Error::from)?;
         }
-        (f, reg, reg && !late_writer)
+        let must_sync = output_must_sync(f.metadata());
+        (f, must_sync, reg && !late_writer)
     };
     // Wrap the raw `File` in our bounded-cache `WritebackFile` (drains dirty
     // pages continuously instead of bursting; see `libfreemkv::io`). It moves
@@ -1531,7 +1537,7 @@ fn sweep_linked(
     // `map_disown` is taken BEFORE `map` moves into the sink: it's the only way left
     // to stop an abandoned consumer writing a stale mapfile over a resumed pass.
     let map_disown = map.disown_handle();
-    let (mut sink, prog_rx) = SweepSink::new(file, map, is_regular);
+    let (mut sink, prog_rx) = SweepSink::new(file, map, must_sync);
     if fresh {
         sink.image_is_fresh();
     }

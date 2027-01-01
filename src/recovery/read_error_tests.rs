@@ -823,3 +823,18 @@ fn a_bridge_fault_restarts_the_not_ready_retries() {
     let spent = handle_read_error(&not_ready_err(), &mut ctx);
     assert!(!matches!(spent, ReadAction::Retry { .. }), "{spent:?}");
 }
+
+#[test]
+fn an_escalation_warning_names_its_count_as_the_pass_s_total() {
+    let text = crate::recovery::sweep_contract_tests::logged(|| {
+        let mut ctx = ReadCtx::for_sweep(32);
+        handle_read_error(&medium_err(), &mut ctx);
+        handle_read_error(&hardware_err(), &mut ctx);
+    });
+    let line = text
+        .lines()
+        .find(|l| l.contains("fastfail_escalation"))
+        .expect("the escalation is logged");
+    assert!(line.contains("total_errors=2"), "{line}");
+    assert!(!line.contains("errors_in_zone"), "{line}");
+}
