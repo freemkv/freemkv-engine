@@ -589,6 +589,17 @@ const ALT: [u8; 16] = *b"\x07KU-E1 alternate";
 /// 2's odd units also open with F2, so only `Phase::Verify` decrypts them (KU §5.3).
 /// Titles: [0], [1], [0, 1].
 pub(crate) fn fmts_image_with(verify: bool) -> Fx {
+    fmts_image_of(&[(1, 0, 16), (2, 20, 36)], verify)
+}
+
+/// An FMTS disc whose one segment, index 1 over units 40..56, lies behind the units that prove
+/// K2: a drive that cannot read the segment table still keys the clip.
+pub(crate) fn late_fmts_image() -> Fx {
+    fmts_image_of(&[(1, 40, 56)], false)
+}
+
+// [`fmts_image_with`] over `segs`: (index, first unit, end unit).
+fn fmts_image_of(segs: &[(u16, u32, u32)], verify: bool) -> Fx {
     let files = [
         BdFile::new("BDMV/STREAM/00001.m2ts", 30, Some(K1)),
         BdFile::new("BDMV/STREAM/00002.fmts", 180, Some(K2)),
@@ -596,12 +607,11 @@ pub(crate) fn fmts_image_with(verify: bool) -> Fx {
     ];
     let uk_ro = libfreemkv::test_util::unit_key_ro(AacsVersion::V10, &[[0xEE; 16]; 2], &[1; 3]);
     let mut img = encrypted_bd_image(&files, &uk_ro);
-    let segs = [(1u16, 0u32, 16u32), (2, 20, 36)];
     let mut tbl = Vec::new();
     tbl.extend_from_slice(&0x0100_0000u32.to_be_bytes());
     tbl.extend_from_slice(&(segs.len() as u16).to_be_bytes());
     tbl.extend_from_slice(&16u16.to_be_bytes());
-    for &(index, a, b) in &segs {
+    for &(index, a, b) in segs {
         tbl.extend_from_slice(&0x0100_0000u32.to_be_bytes());
         tbl.extend_from_slice(&index.to_be_bytes());
         tbl.extend_from_slice(&1u16.to_be_bytes());
@@ -611,7 +621,7 @@ pub(crate) fn fmts_image_with(verify: bool) -> Fx {
     let at = img.files[2].0 as usize * 2048;
     img.image[at..at + tbl.len()].copy_from_slice(&tbl);
     let clip = img.files[1].0;
-    for &(index, a, b) in &segs {
+    for &(index, a, b) in segs {
         let ours = if index == 1 { F1 } else { F2 };
         for u in a..b {
             let alt = if verify && index == 2 { ours } else { ALT };

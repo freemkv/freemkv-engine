@@ -6,7 +6,7 @@ use crate::recovery::mapfile::vid_fingerprint;
 use crate::remux::MuxPlan;
 use crate::test_fixtures::{
     Answer, Calls, Damage, Drive, F1, F2, Fx, K1, K2, VID, bd_image, bd_image_sized, factory,
-    fmts_factory, fmts_image, fmts_image_with, resolve,
+    fmts_factory, fmts_image, fmts_image_with, late_fmts_image, resolve,
 };
 use crate::{Mapfile, RipOutcome, mapfile_path_for, mux_image_titles};
 use libfreemkv::error::{E_AACS_VID_NEEDS_DISC, E_NO_DISC_KEY};
@@ -233,7 +233,7 @@ fn known_set_makes_no_key_request_fmts() {
 // leaves the drive's set in use.
 #[test]
 fn a_segment_table_only_the_image_has_is_resolved_from_it() {
-    let fx = fmts_image();
+    let fx = late_fmts_image();
     let (table, _) = fx.img.files[2];
     let drive = Drive::new(&fx.img.image);
     drive.set(Damage::Range(table, table + 1));
@@ -257,7 +257,7 @@ fn a_segment_table_only_the_image_has_is_resolved_from_it() {
     let open = |specs: &[(Answer, &[[u8; 16]])], fmts: &[[u8; 16]]| {
         let f = fmts_factory(specs, fmts, &Calls::default());
         let opts = OpenImageOptions {
-            disc: Some(fmts_image().disc),
+            disc: Some(late_fmts_image().disc),
             scope: Some(scope.clone()),
             ..OpenImageOptions::seeded(f, set.clone())
         };
