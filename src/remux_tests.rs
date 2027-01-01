@@ -482,7 +482,7 @@ fn a_lost_worker_is_its_code_naming_the_op() {
     let sink = Events::default();
     let halt = EngineHalt::new(&token, None).with_sink(&sink);
     let timing = RemuxTiming::default();
-    let beat = LockBeat::new(None, timing.lock_beat);
+    let beat = LockBeat::new(None, timing.lock_beat, OsRemuxIo.toucher());
     let moved = AtomicU64::new(0);
     let report = |n: u64| activity("verify", n, 1);
     let e = watch_worker(
@@ -1730,7 +1730,8 @@ fn lock_beat_refreshes_the_mtime_at_most_once_per_interval() {
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
     file.set_modified(old).unwrap();
-    let mut beat = LockBeat::new(file.try_clone().ok(), Duration::from_secs(3600));
+    let (touch, every) = (OsRemuxIo.toucher(), Duration::from_secs(3600));
+    let mut beat = LockBeat::new(file.try_clone().ok(), every, touch);
     beat.progressed();
     let first = std::fs::metadata(&path).unwrap().modified().unwrap();
     assert!(first > old, "the first beat refreshes");
@@ -2465,4 +2466,194 @@ fn a_stop_during_the_last_title_is_halted_not_written() {
     assert!(stop.load(Ordering::SeqCst), "the output was opened");
     assert_eq!(r, RipOutcome::Halted);
     assert!(!out.exists(), "no truncated file is kept");
+}
+
+// A remux that lost data still replaces its target, but says so while the old file is there.
+#[test]
+fn a_lossy_remux_is_announced_before_it_replaces_the_target() {
+    struct AtWarn(PathBuf, Mutex<Vec<(String, Vec<u8>)>>);
+    impl Sink for AtWarn {
+        fn log(&self, level: Level, msg: &str) {
+            if level == Level::Warn {
+                let held = std::fs::read(&self.0).unwrap();
+                self.1.lock().unwrap().push((msg.to_string(), held));
+            }
+        }
+    }
+    let clean = outcome(true);
+    let lossy = libfreemkv::MuxOutcome {
+        errors: 2,
+        lost_bytes: 12288,
+        ..outcome(true)
+    };
+    let dropped = libfreemkv::MuxOutcome {
+        undelivered_streams: vec![1],
+        ..outcome(true)
+    };
+    for (muxed, warns) in [(clean, 0), (lossy, 1), (dropped, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Movie.mkv");
+        std::fs::write(&target, b"old").unwrap();
+        let sink = AtWarn(target.clone(), Mutex::default());
+        let mux = |dest: &str| -> io::Result<libfreemkv::MuxOutcome> {
+            let path = dest.strip_prefix("mkv://").unwrap();
+            std::fs::write(path, mkv(600.0, Some(598), 1))?;
+            Ok(muxed)
+        };
+        let r = land(&job(target.clone(), true), 0, &title(600.0), &sink, mux).unwrap();
+        assert!(r.replaced);
+        let said = sink.1.lock().unwrap();
+        let loss: Vec<_> = said.iter().filter(|l| l.0.contains("not whole")).collect();
+        assert_eq!(loss.len(), warns, "{said:?}");
+        let name = target.display().to_string();
+        assert!(loss.iter().all(|l| l.0.contains(&name) && l.1 == b"old"));
+    }
+}
+
+// A failed title whose file cannot even be looked at is named too.
+#[cfg(unix)]
+#[test]
+fn a_failed_titles_file_that_cannot_be_checked_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("out");
+    std::fs::create_dir(&folder).unwrap();
+    let out = folder.join("t0.mkv");
+    let mode = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&folder, permissions).unwrap();
+    };
+    mode(0o555);
+    let root = std::fs::File::create(folder.join("probe")).is_ok();
+    mode(0o755);
+    if root {
+        return;
+    }
+    let dest = |_: usize| format!("mkv://{}", out.display());
+    let plan = MuxPlan::new(vec![0]);
+    let (token, sink) = (Halt::new(), Warns::default());
+    let halt = EngineHalt::new(&token, None).with_sink(&sink);
+    let failed = |_, _, dest: &str, sink: &dyn Sink| {
+        let path = Path::new(dest.strip_prefix("mkv://").unwrap());
+        std::fs::write(path, b"half a title").unwrap();
+        sink.event(&Event::OutputOpened {
+            dest,
+            title: &libfreemkv::DiscTitle::empty(),
+            file: file_id(path),
+        });
+        mode(0o000);
+        Err(io::Error::other("E6000: 12"))
+    };
+    let r = mux_titles(&plan, &dest, &sink, &halt, failed);
+    mode(0o755);
+    assert!(matches!(r, RipOutcome::Failed { .. }), "{r:?}");
+    let warned = sink.0.lock().unwrap().clone();
+    let path = out.display().to_string();
+    assert!(
+        warned
+            .iter()
+            .any(|l| l.contains("could not be checked") && l.contains(&path)),
+        "{warned:?}"
+    );
+}
+
+// Primitives whose no-replace publication fails with libfreemkv's `Fault`.
+struct FaultyPublish(libfreemkv::io::publish::Fault);
+impl RemuxIo for FaultyPublish {
+    fn publish(&self, _: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::other(self.0))
+    }
+    fn sync(&self, f: &std::fs::File, h: &Halt, p: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
+        OsRemuxIo.sync(f, h, p)
+    }
+    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
+        OsRemuxIo.open_read(path)
+    }
+    fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
+        OsRemuxIo.create_new(path)
+    }
+    fn timing(&self) -> RemuxTiming {
+        RemuxTiming::default()
+    }
+}
+
+// A publication that may have left a file at the target says so, naming it.
+#[test]
+fn a_publish_fault_names_what_it_may_have_left() {
+    use libfreemkv::io::publish::Fault;
+    for (fault, says) in [
+        (Fault::ClaimLeft, "empty file"),
+        (Fault::SizeMismatch, "may already be there"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Movie.mkv");
+        let sink = Warns::default();
+        let halt = EngineHalt::new(&Halt::new(), None).with_sink(&sink);
+        let mux = writes(mkv(600.0, Some(598), 1), true);
+        let j = job(target.clone(), false);
+        let rio = FaultyPublish(fault);
+        let e = land_verified(&j, 0, &title(600.0), &sink, &halt, &rio, None, mux).unwrap_err();
+        assert_eq!(crate::error_code(&e), Some(libfreemkv::error::E_IO_ERROR));
+        let warned = sink.0.lock().unwrap().clone();
+        let name = target.display().to_string();
+        assert!(
+            warned.iter().any(|l| l.contains(says) && l.contains(&name)),
+            "{fault:?}: {warned:?}"
+        );
+    }
+}
+
+#[test]
+fn a_verify_failed_on_its_runtime_reports_that_runtime() {
+    #[derive(Default)]
+    struct Verdicts(Mutex<Vec<(bool, Option<f64>)>>);
+    impl Sink for Verdicts {
+        fn event(&self, e: &Event<'_>) {
+            if let Event::Verify {
+                ok, runtime_secs, ..
+            } = e
+            {
+                self.0.lock().unwrap().push((*ok, *runtime_secs));
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sink = Verdicts::default();
+    let j = job(dir.path().join("Movie.mkv"), true);
+    let short = writes(mkv(600.0, Some(120), 1), true);
+    assert!(land(&j, 0, &title(600.0), &sink, short).is_err());
+    assert_eq!(*sink.0.lock().unwrap(), [(false, Some(120.0))]);
+}
+
+// A default language that no track of the title has, or that is no language, is said.
+#[test]
+fn a_default_language_no_track_has_is_reported() {
+    use crate::test_fixtures::{Answer, Calls, K1, add_german_audio, bd_image};
+    let mut fx = bd_image(&[Some(K1)], 1);
+    let keydb = [(Answer::Keydb, &[K1][..])];
+    let scope = KeyScope::Titles(vec![0]);
+    let keys = crate::test_fixtures::resolve(&fx, scope, &keydb, &Calls::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "d.iso");
+    add_german_audio(&mut fx.disc.titles[0]);
+    let cases = [("Germn", true), ("French", true), ("German", false)];
+    for (n, (asked, warns)) in cases.into_iter().enumerate() {
+        let mut disc = bd_image(&[Some(K1)], 1).disc;
+        disc.titles = fx.disc.titles.clone();
+        let opts = OpenImageOptions {
+            disc: Some(disc),
+            ..OpenImageOptions::known(keys.clone())
+        };
+        let job = RemuxJob {
+            iso: ImageSource::Iso(iso.clone()),
+            title: Some(0),
+            default_audio_language: Some(asked.to_string()),
+            ..job(dir.path().join(format!("{n}.mkv")), false)
+        };
+        let sink = Warns::default();
+        remux_opening(&job, opts, &sink, &Halt::new(), None).expect("remuxes");
+        let warned = sink.0.lock().unwrap().clone();
+        let said = warned.iter().any(|l| l.contains(asked));
+        assert_eq!(said, warns, "{asked}: {warned:?}");
+    }
 }

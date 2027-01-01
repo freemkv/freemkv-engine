@@ -70,6 +70,7 @@ struct FakeIo {
     read: ReadPlan,
     write: WritePlan,
     remover: fn(&Path) -> io::Result<()>,
+    toucher: fn(&std::fs::File),
     dir_sync: DirSync,
     // The folder sync saw the cancel through its halt.
     dir_halted: AtomicBool,
@@ -92,6 +93,9 @@ impl FakeIo {
             read,
             write: WritePlan::default(),
             remover: |path| std::fs::remove_file(path),
+            toucher: |file| {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            },
             dir_sync: DirSync::default(),
             dir_halted: AtomicBool::new(false),
             in_sync: AtomicBool::new(false),
@@ -205,6 +209,9 @@ impl RemuxIo for FakeIo {
 
     fn remover(&self) -> fn(&Path) -> io::Result<()> {
         self.remover
+    }
+    fn toucher(&self) -> fn(&std::fs::File) {
+        self.toucher
     }
 }
 
@@ -1431,4 +1438,37 @@ fn remux_sync_and_verify_report_their_speed() {
             .all(|p| p.pass != "verify" || p.eta_secs.is_none()),
         "{ticks:?}"
     );
+}
+
+// A share that holds the mtime bump (it writes back first) holds neither a Stop nor the stall
+// timer, in the sync and in the verify.
+#[test]
+fn a_stop_is_seen_while_a_lock_beat_hangs() {
+    for pass in ["sync", "verify"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, mtime) = old_target(dir.path());
+        let slow_sync = SyncPlan {
+            pieces: if pass == "sync" { 200 } else { 0 },
+            gap: Duration::from_millis(10),
+            ..SyncPlan::default()
+        };
+        let slow_read = ReadPlan {
+            chunk: 8,
+            delay: Duration::from_millis(20),
+            block_after: None,
+        };
+        let mut rio = FakeIo::new(slow_sync, slow_read);
+        rio.toucher = |_| std::thread::sleep(Duration::from_secs(3));
+        let op = Halt::new();
+        let stop = op.clone();
+        let after = Duration::from_millis(100);
+        let t0 = Instant::now();
+        cancel_later(move || stop.cancel(), after);
+        let sink = Watch::default();
+        let e = run(&target, &sink, &op, &rio, writes(good(), true)).unwrap_err();
+        let took = t0.elapsed();
+        assert!(libfreemkv::is_halt(&e), "{pass}: {e}");
+        assert!(took < after + STOP_LATENCY, "{pass}: took {took:?}");
+        untouched(&target, mtime);
+    }
 }

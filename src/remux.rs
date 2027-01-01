@@ -921,6 +921,12 @@ pub(crate) trait RemuxIo: Sync {
     fn remover(&self) -> fn(&Path) -> io::Result<()> {
         |path| std::fs::remove_file(path)
     }
+    /// How a beat bumps the mtime of the file it works on; a test seam for a share that hangs.
+    fn toucher(&self) -> fn(&std::fs::File) {
+        |file| {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+    }
     /// Move `landing` to `target` only if `target` is absent.
     fn publish(&self, landing: &Path, target: &Path) -> io::Result<()> {
         libfreemkv::io::publish::no_replace(landing, target)
@@ -1216,7 +1222,7 @@ fn copy_staged(
         })?;
     let speed = std::cell::RefCell::new(file_speed());
     let report = |done: u64| rated(&mut speed.borrow_mut(), "copy", done, total);
-    let beat = LockBeat::new(None, timing.lock_beat);
+    let beat = LockBeat::new(None, timing.lock_beat, rio.toucher());
     let watched = watch_worker(
         &rx,
         &copied,
@@ -1392,13 +1398,15 @@ struct LockBeat {
     file: Option<std::fs::File>,
     every: Duration,
     last: Option<Instant>,
+    touch: fn(&std::fs::File),
 }
 
 impl LockBeat {
-    fn new(file: Option<std::fs::File>, every: Duration) -> Self {
+    fn new(file: Option<std::fs::File>, every: Duration, touch: fn(&std::fs::File)) -> Self {
         Self {
             file,
             every,
+            touch,
             last: None,
         }
     }
@@ -1408,7 +1416,7 @@ impl LockBeat {
             return;
         }
         if let Some(f) = &self.file {
-            let _ = f.set_modified(std::time::SystemTime::now());
+            (self.touch)(f);
         }
         self.last = Some(Instant::now());
     }
@@ -1430,7 +1438,7 @@ fn durable_sync(
         .open(partial)?;
     let mut every = Activity::new(timing.activity_every);
     let mut speed = file_speed();
-    let mut beat = LockBeat::new(file.try_clone().ok(), timing.lock_beat);
+    let mut beat = LockBeat::new(file.try_clone().ok(), timing.lock_beat, rio.toucher());
     let synced = halt.linked(|h| {
         rio.sync(&file, h, &mut |done, total| {
             beat.progressed();
@@ -1507,7 +1515,7 @@ fn verify_watched(
             let _ = tx.send(libfreemkv::probe_mkv_with_cues(reader));
         })?;
     let beat_file = std::fs::OpenOptions::new().write(true).open(path).ok();
-    let beat = LockBeat::new(beat_file, timing.lock_beat);
+    let beat = LockBeat::new(beat_file, timing.lock_beat, rio.toucher());
     let speed = std::cell::RefCell::new(file_speed());
     // The probe reads the header and the index only, never `total` bytes: no time left.
     let report = |done: u64| crate::sink::Progress {

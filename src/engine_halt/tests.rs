@@ -207,6 +207,7 @@ fn is_wired_unless_only_a_private_token_can_cancel() {
 fn debug_names_the_view() {
     let h = EngineHalt::new(&Halt::new(), None);
     assert!(format!("{h:?}").contains("EngineHalt"));
+    assert!(format!("{h:?}").contains("sink_watched"));
 }
 
 #[test]

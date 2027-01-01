@@ -653,6 +653,7 @@ fn a_wedged_result_is_distinguishable_from_a_cancelled_one() {
         sink.logged(Level::Warn, "transport fault"),
         "the operator has to be told the drive needs a power-cycle"
     );
+    assert_eq!(result.lost_bytes, result.pending_bytes, "{result:?}");
     assert!(
         result.main_lost_ms.is_nan(),
         "nothing measured the loss beside {} pending bytes; 0.0 claims none was lost",
@@ -1322,7 +1323,12 @@ fn multipass_rip_scope_bad_bytes_wiring_drives_convergence_by_output_kind() {
             result.passes, 1,
             "muxable scope was already 0 bad bytes — no patch pass ran"
         );
-        assert!(result.unreadable_bytes > 0);
+        assert_eq!(
+            result.unreadable_bytes, 0,
+            "no patch pass tried it: {result:?}"
+        );
+        assert!(result.pending_bytes > 0, "{result:?}");
+        assert!(!result.complete);
         assert_eq!(result.lost_bytes, 0);
         assert!(!result.aborted_for_loss, "loss is entirely out of scope");
     }
@@ -1983,6 +1989,7 @@ fn multipass_rip_cancelled_mid_loop_is_halted_and_never_reported_clean() {
         "a cancel measured no loss beside {} pending bytes; 0.0 claims none was lost",
         result.pending_bytes
     );
+    assert_eq!(result.lost_bytes, result.pending_bytes, "{result:?}");
 }
 
 // The halted exit must score damage it MEASURED, not work not got to — a wide unrecovered
@@ -3128,7 +3135,7 @@ fn a_failed_patch_pass_finishes_the_run_under_the_finish_policy() {
     let r = r.expect("Finish ends the passes and reports what was read");
     assert_eq!(r.passes, 1, "{r:?}");
     assert!(
-        r.aborted_for_loss && r.unreadable_bytes > 0 && r.pending_bytes == 0,
+        r.aborted_for_loss && r.unreadable_bytes == 0 && r.pending_bytes > 0,
         "{r:?}"
     );
     assert_eq!(
@@ -3445,6 +3452,11 @@ fn a_stop_that_lands_as_the_last_pass_ends_is_a_halted_result() {
 
 // First pass-1 start the recovery reports, for a run over `prior` map progress.
 fn first_pass_start_good(resume_sweep: Option<bool>, stamped: bool) -> u64 {
+    first_pass_start_over(resume_sweep, stamped, 256)
+}
+
+// The same, over an image of `image_sectors` (0: none).
+fn first_pass_start_over(resume_sweep: Option<bool>, stamped: bool, image_sectors: usize) -> u64 {
     #[derive(Default)]
     struct Starts(std::sync::Mutex<Vec<(u32, u64)>>);
     impl Sink for Starts {
@@ -3463,7 +3475,9 @@ fn first_pass_start_good(resume_sweep: Option<bool>, stamped: bool) -> u64 {
     let sectors = 256u32;
     let total = sectors as u64 * 2048;
     let disc = test_disc(sectors, vec![]);
-    std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+    if image_sectors > 0 {
+        std::fs::write(&iso, vec![0u8; image_sectors * 2048]).unwrap();
+    }
     {
         let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
         if stamped {
@@ -4222,7 +4236,7 @@ fn a_dead_bus_as_a_patch_pass_starts_ends_the_run_wedged() {
 fn a_continue_policy_finishes_a_dead_bus_at_pass_setup() {
     let (r, failed, _) = setup_fault_run(AfterWedge::Continue, dead_bus, "setup-continue");
     assert!(!r.wedged && r.aborted_for_loss, "{r:?}");
-    assert!(r.unreadable_bytes > 0, "{r:?}");
+    assert!(r.unreadable_bytes == 0 && r.pending_bytes > 0, "{r:?}");
     assert_eq!(failed, 1);
 }
 
@@ -4266,4 +4280,250 @@ fn an_image_that_cannot_be_opened_for_a_retry_pass_is_not_a_wedge() {
         log.patch_failed.load(std::sync::atomic::Ordering::SeqCst),
         1
     );
+}
+
+// A run with no verdict counts the damage on record: all of it, and never the unread rest.
+#[test]
+fn a_run_without_a_verdict_counts_its_recorded_damage() {
+    for (max_passes, stopped) in [(3, true), (0, true), (0, false)] {
+        let (_dir, iso) = scratch_iso("damage-no-verdict");
+        let disc = test_disc(4096, vec![test_title(0, 4096)]);
+        let total = disc.capacity_bytes;
+        std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+        let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
+        map.set_raw(true);
+        let read = if stopped { 2000 * 2048 } else { total };
+        map.record(0, read, SectorStatus::Finished).unwrap();
+        map.record(1000 * 2048, 8 * 2048, SectorStatus::NonTrimmed)
+            .unwrap();
+        map.flush().unwrap();
+        drop(map);
+        let opts = MultipassOpts {
+            max_passes,
+            is_iso_output: true,
+            ..Default::default()
+        };
+        let op = libfreemkv::Halt::new();
+        if stopped {
+            op.cancel();
+        }
+        let halt = crate::EngineHalt::new(&op, None);
+        let r = recover(
+            &disc,
+            &mut ReaderHost(&mut ZeroReader { capacity: 4096 }),
+            &iso,
+            &raw_job(&iso),
+            &opts,
+            None,
+            &crate::sink::NoopSink,
+            &halt,
+        )
+        .expect("a partial result");
+        assert_eq!(r.halted, stopped, "{r:?}");
+        assert_eq!(r.lost_bytes, 8 * 2048, "{r:?}");
+    }
+}
+
+// Two titles that each miss 300 sectors outside a staged scope: both paths count 600.
+#[test]
+fn what_titles_miss_outside_a_scope_is_summed_on_every_path() {
+    for max_passes in [0, 1] {
+        let (_dir, iso) = scratch_iso("scope-missing-sum");
+        let disc = test_disc(4096, vec![test_title(0, 310), test_title(1000, 310)]);
+        let job = Job {
+            selection: crate::Selection::Titles(vec![0, 1]),
+            ..raw_job(&iso)
+        };
+        let opts = MultipassOpts {
+            max_passes,
+            ..Default::default()
+        };
+        let op = libfreemkv::Halt::new();
+        let halt = crate::EngineHalt::new(&op, None);
+        let r = recover(
+            &disc,
+            &mut ReaderHost(&mut ZeroReader { capacity: 4096 }),
+            &iso,
+            &job,
+            &opts,
+            Some(&[(0, 10), (1000, 10)]),
+            &crate::sink::NoopSink,
+            &halt,
+        )
+        .expect("a staging");
+        assert!(!r.complete, "{r:?}");
+        let serious = crate::DamageSeverity::Serious;
+        assert_eq!(r.severity, serious, "max_passes {max_passes}: {r:?}");
+    }
+}
+
+// A patch pass whose output hung: the mapfile on that output is not read again, so the loss
+// is unmeasured, the run aborts and the damage stays retryable.
+#[test]
+fn a_hung_output_ends_the_run_without_reading_its_mapfile() {
+    let (r, log, stats) = patch_failure_run(
+        Some(OnPatchFailure::Finish),
+        || libfreemkv::Error::PipelineJoinTimeout,
+        "patch-hung-output",
+    );
+    let r = r.expect("Finish reports a result");
+    assert!(r.main_lost_ms.is_nan() && r.aborted_for_loss, "{r:?}");
+    assert!(r.pending_bytes > 0 && r.unreadable_bytes == 0, "{r:?}");
+    assert_eq!(stats.bytes_unreadable, 0);
+    assert_eq!(
+        log.patch_failed.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+fn gone_drive() -> libfreemkv::Error {
+    libfreemkv::Error::IoError {
+        source: std::io::Error::from_raw_os_error(19),
+    }
+}
+
+// A drive that vanished as a retry pass is set up fails its reads with an OS error.
+#[test]
+fn a_drive_io_error_as_a_patch_pass_starts_ends_the_run_wedged() {
+    let (r, failed, stats) = setup_fault_run(AfterWedge::Stop, gone_drive, "setup-drive-io");
+    assert!(r.wedged && !r.aborted_for_loss, "{r:?}");
+    assert_eq!(failed, 1);
+    assert_eq!(stats.bytes_unreadable, 0);
+}
+
+// Reads through `reader` and counts the host's transport recoveries.
+struct Asked<R> {
+    reader: R,
+    calls: u32,
+}
+impl<R: libfreemkv::SectorSource> PassHost for Asked<R> {
+    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+        &mut self.reader
+    }
+    fn recover_transport(&mut self, _attempt: u32, _e: &libfreemkv::Error) -> bool {
+        self.calls += 1;
+        true
+    }
+}
+
+// The host is asked to recover the drive for the drive's own I/O error, never the image's.
+#[test]
+fn only_the_drives_io_error_asks_the_host_to_recover_it() {
+    for drive_fails in [false, true] {
+        let (_dir, iso) = scratch_iso("sweep-io-origin");
+        if !drive_fails {
+            // The image cannot be created: its path is a folder.
+            std::fs::create_dir(&iso).unwrap();
+        }
+        let mut host = Asked {
+            reader: PatchBreaker {
+                inner: MultiSpotReader {
+                    capacity: 256,
+                    spots: Vec::new(),
+                },
+                patching: drive_fails,
+                error: gone_drive,
+            },
+            calls: 0,
+        };
+        let opts = MultipassOpts {
+            max_passes: 2,
+            max_sweep_attempts: 2,
+            is_iso_output: true,
+            ..Default::default()
+        };
+        let op = libfreemkv::Halt::new();
+        let halt = crate::EngineHalt::new(&op, None);
+        let r = recover(
+            &test_disc(256, vec![]),
+            &mut host,
+            &iso,
+            &raw_job(&iso),
+            &opts,
+            None,
+            &crate::sink::NoopSink,
+            &halt,
+        );
+        assert!(matches!(r, Err(libfreemkv::Error::IoError { .. })), "{r:?}");
+        assert_eq!(host.calls, if drive_fails { 2 } else { 0 });
+    }
+}
+
+// Presses Stop while the host recovers the drive; `back` is its answer.
+struct StopInRecovery {
+    reader: TransportDown,
+    op: libfreemkv::Halt,
+    back: bool,
+}
+impl PassHost for StopInRecovery {
+    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+        &mut self.reader
+    }
+    fn recover_transport(&mut self, _attempt: u32, _e: &libfreemkv::Error) -> bool {
+        self.op.cancel();
+        self.back
+    }
+}
+
+#[test]
+fn a_stop_during_a_transport_recovery_is_a_stop() {
+    for back in [false, true] {
+        let (_dir, iso) = scratch_iso("stop-in-recovery");
+        let op = libfreemkv::Halt::new();
+        let mut host = StopInRecovery {
+            reader: TransportDown {
+                hard: false,
+                stop: None,
+            },
+            op: op.clone(),
+            back,
+        };
+        let opts = MultipassOpts {
+            max_passes: 2,
+            max_sweep_attempts: 1,
+            is_iso_output: true,
+            ..Default::default()
+        };
+        let halt = crate::EngineHalt::new(&op, None);
+        let r = recover(
+            &test_disc(256, vec![]),
+            &mut host,
+            &iso,
+            &raw_job(&iso),
+            &opts,
+            None,
+            &crate::sink::NoopSink,
+            &halt,
+        );
+        assert!(matches!(r, Err(libfreemkv::Error::Halted)), "{back}: {r:?}");
+    }
+}
+
+#[test]
+fn a_stopped_staging_does_not_read_its_mapfile_back() {
+    let (_dir, iso) = scratch_iso("stopped-staging");
+    let op = libfreemkv::Halt::new();
+    op.cancel();
+    let halt = crate::EngineHalt::new(&op, None);
+    let before = TITLES_READS.with(|n| n.get());
+    let r = recover(
+        &test_disc(4096, vec![test_title(0, 4096)]),
+        &mut ReaderHost(&mut ZeroReader { capacity: 4096 }),
+        &iso,
+        &raw_job(&iso),
+        &MultipassOpts::default(),
+        Some(&[(0, 4096)]),
+        &crate::sink::NoopSink,
+        &halt,
+    )
+    .expect("a Stop is a result");
+    assert!(r.halted && !r.complete, "{r:?}");
+    assert_eq!(TITLES_READS.with(|n| n.get()), before);
+}
+
+// The sweep starts over with no image, and reads a cut image's lost part again.
+#[test]
+fn the_sweep_start_reports_only_what_the_image_still_holds() {
+    assert_eq!(first_pass_start_over(None, true, 0), 0);
+    assert_eq!(first_pass_start_over(None, true, 64), 64 * 2048);
 }

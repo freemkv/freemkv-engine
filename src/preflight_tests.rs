@@ -631,3 +631,15 @@ fn a_pending_forensic_clip_blocks_only_the_titles_that_read_it() {
         "{pf:?}"
     );
 }
+
+// An image copies every title: an empty title list stops only a title rip.
+#[test]
+fn an_empty_title_list_does_not_block_an_image() {
+    let d = disc_with(2, false, false);
+    let job = |dest: &str| Job {
+        selection: Selection::Titles(vec![]),
+        ..Job::new("disc:///dev/sg0", dest)
+    };
+    assert_eq!(preflight(&d, &job("iso:///tmp/o.iso")), Preflight::Ready);
+    assert!(!preflight(&d, &job("mkv:///tmp/o.mkv")).is_ready());
+}
