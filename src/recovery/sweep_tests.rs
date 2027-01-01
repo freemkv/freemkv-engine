@@ -526,6 +526,28 @@ fn a_failed_sync_at_a_persist_keeps_the_map_off_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// A consumer that goes without `close` (abandoned by a Stop, or panicked) saves no batch written
+// since the last sync; what an earlier persist synced stays saved.
+#[test]
+fn a_sink_dropped_without_close_saves_only_synced_batches() {
+    let dir = scratch("drop-unsynced");
+    let (mut sink, img) = mem_sink(&dir, 4 * B);
+    let good = |i: u64| WorkItem::Good {
+        pos: i * B,
+        buf: batch(i),
+    };
+    sink.persist_every = Duration::ZERO;
+    sink.apply(good(0)).unwrap();
+    sink.persist_every = Duration::from_secs(3600);
+    sink.apply(good(1)).unwrap();
+    assert_eq!(img.state().syncs, 1, "the second batch is not synced");
+    assert!(!sink.map.is_disowned());
+    drop(sink);
+    let on_disk = Mapfile::load(&dir.join("out.map")).unwrap();
+    assert_eq!(on_disk.ranges_with(&[SectorStatus::Finished]), vec![(0, B)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Benches: run with `--release -- --ignored bench_`. They print figures and never assert.
 const BENCH_BATCH: u64 = 64 * 1024;
 

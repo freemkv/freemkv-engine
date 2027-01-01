@@ -163,6 +163,44 @@ fn known_set_makes_no_key_request() {
     assert_eq!(err.code(), E_NO_DISC_KEY, "{err}");
 }
 
+/// A `Known` set opens without a scope for the titles it was resolved over, title 0 or not,
+/// and a title it does not cover is still refused.
+#[test]
+fn a_known_set_without_a_scope_opens_for_its_own_titles() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let calls = Calls::default();
+    let set = resolve(
+        &fx,
+        KeyScope::Titles(vec![1]),
+        &[(Answer::Keydb, &[K2])],
+        &calls,
+    )
+    .unwrap();
+    let asked = calls.len();
+    let dir = tempfile::tempdir().unwrap();
+    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
+    let opts = OpenImageOptions {
+        disc: Some(bd_image(&[Some(K1), Some(K2)], 2).disc),
+        ..OpenImageOptions::known(set)
+    };
+    let opened = open_image_with(&src, opts).expect("opens for title 1");
+    mux_all(&opened, vec![1], dir.path());
+    let out = mux_image_titles(
+        &opened,
+        &MuxPlan::new(vec![0]),
+        &mkv_dest(dir.path()),
+        &crate::NoopSink,
+    );
+    assert!(
+        matches!(
+            out,
+            RipOutcome::Failed { title_index: 0, .. } | RipOutcome::NoKey
+        ),
+        "{out:?}"
+    );
+    assert_eq!(calls.len(), asked, "0 requests");
+}
+
 /// EK14, FMTS (KS-25, KS-26: evidence, no public spec): a set carrying the forensic keys
 /// is used with 0 requests; a set whose forensic keys are Pending, `Seeded`, makes exactly
 /// the one anchor request from the image, with the seed's in-memory VID.
@@ -226,6 +264,51 @@ fn known_set_makes_no_key_request_fmts() {
         Some(VID),
         "with the seed's in-memory VID (coord 3)"
     );
+}
+
+/// A `Known` set whose forensic keys are Pending opens for what does not read the forensic clip,
+/// as `preflight` says, and is refused (E7026) for what does.
+#[test]
+fn a_pending_known_set_opens_only_outside_the_forensic_clip() {
+    let fx = fmts_image();
+    let (clip, _) = fx.img.files[1];
+    let drive = Drive::new(&fx.img.image);
+    drive.set(Damage::Range(clip, clip + 16 * 3));
+    let f = fmts_factory(&[(Answer::Keydb, &[K1, K2])], &[F1, F2], &Calls::default());
+    let pending = KeyRing::acquire_for_disc(
+        &fx.disc,
+        &mut drive.clone(),
+        KeyScope::Titles(vec![0, 1]),
+        &f,
+        Default::default(),
+        &libfreemkv::Ctx::default(),
+    )
+    .unwrap()
+    .keys;
+    assert!(pending.forensic_pending());
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "uhd.iso");
+    let src = ImageSource::Iso(iso.clone());
+    let open = |scope: Option<KeyScope>| {
+        let opts = OpenImageOptions {
+            disc: Some(fmts_image().disc),
+            scope,
+            ..OpenImageOptions::known(pending.clone())
+        };
+        open_image_with(&src, opts)
+    };
+    let opened = open(titles(&[0])).expect("title 0 reads no forensic clip");
+    let raw = libfreemkv::FileSectorSource::open(&iso).unwrap();
+    assert!(opened.keys.title_reader(&opened.disc, 0, raw).is_ok());
+    open(Some(KeyScope::None)).expect("a raw mux needs no key");
+    for scope in [titles(&[1]), None] {
+        let err = open(scope.clone()).map(|_| ()).unwrap_err();
+        assert_eq!(
+            err.code(),
+            libfreemkv::error::E_FMTS_KEY_MISSING,
+            "{scope:?}: {err}"
+        );
+    }
 }
 
 // The drive could not read the forensic segment table, so its set holds no forensic keys. The

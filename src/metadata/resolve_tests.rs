@@ -344,6 +344,29 @@ fn layout_movie_extension_is_plain() {
     }
 }
 
+// Windows and SMB clients cannot use a name that ends in a period. One inside a name stays.
+#[test]
+fn a_library_name_never_ends_in_a_period() {
+    use MediaKind::{Movie, Tv};
+    let film = |title: &str, year| meta(title, year, Some(Movie));
+    for (title, want) in [
+        ("Monsters, Inc.", "Monsters Inc/Monsters Inc.mkv"),
+        ("Wait . .", "Wait/Wait.mkv"),
+        ("Con.", "Con_/Con_.mkv"),
+    ] {
+        assert_eq!(rel(&film(title, 0), "x.mkv"), want, "{title}");
+    }
+    assert_eq!(
+        rel(&meta("Monsters, Inc.", 0, Some(Tv)), "x.mkv"),
+        "Monsters Inc/Season 01/x.mkv"
+    );
+    assert_eq!(rel(&meta("", 0, None), "x."), "x");
+    assert_eq!(
+        rel(&film("Monsters, Inc.", 2001), "x.mkv"),
+        "Monsters Inc. (2001)/Monsters Inc. (2001).mkv"
+    );
+}
+
 #[test]
 fn media_kind_conversions_and_display_agree() {
     assert_eq!(MediaKind::from("tv"), MediaKind::Tv);
