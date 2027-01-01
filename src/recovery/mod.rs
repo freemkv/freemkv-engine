@@ -1246,9 +1246,13 @@ fn sweep_linked(
                     // Before anything is written, and before a cut image is grown back. A sweep
                     // with nothing to read has no read that would end on a UNIT ATTENTION.
                     if claims_progress {
-                        let outside = outside_scope(&existing, scope.as_deref());
-                        let unread = existing.stats().less(&outside).bytes_nontried;
-                        let reads = image.is_short() || unread > 0;
+                        // What this pass reads, which may reach past the map's own scope.
+                        let unread = existing.ranges_with(&[mapfile::SectorStatus::NonTried]);
+                        let unread = match sweep_scope(&existing, scope.as_deref()) {
+                            Some(s) => mapfile::intersect(&unread, &s),
+                            None => unread,
+                        };
+                        let reads = image.is_short() || !unread.is_empty();
                         proven = patch::refuse_another_disc(path, &existing, reader, halt, reads)?;
                     }
                     if image.is_short() && claims_progress {
