@@ -893,16 +893,43 @@ const CODE_PREFIXES: &[&str] = &[
 // Words that number the parts of one title: part 1 is often filed under the title alone.
 const PART_WORDS: &[&str] = &["part", "pt", "vol", "volume", "chapter"];
 
-// A title word with its number run on ("PART2", "Vol.2", "STORY3", "PART2DISC1"), as the two.
-fn joined_number(tok: &str) -> Option<(&str, &str)> {
+// Letters that are a packaging code, alone or before a number.
+fn is_code_word(word: &str) -> bool {
+    is_known_junk(word) || CODE_PREFIXES.contains(&word.to_lowercase().as_str())
+}
+
+fn is_part_word(word: &str) -> bool {
+    PART_WORDS.contains(&word.to_lowercase().as_str())
+}
+
+// Whether digits run onto a title word are its number, by what follows them: nothing,
+// punctuation, a packaging code or a disc number. In "4K" and "3D" they belong to a format.
+fn ends_number(number: &str, after: &str) -> bool {
+    let rest = after.trim_start_matches(char::is_alphabetic);
+    let letters = &after[..after.len() - rest.len()];
+    letters.is_empty()
+        || is_code_word(letters)
+        // The first half of "Blu-ray" and "Ultra HD".
+        || ["blu", "ultra"].contains(&letters.to_lowercase().as_str())
+        || (letters.eq_ignore_ascii_case("d")
+            && rest.starts_with(|c: char| c.is_ascii_digit())
+            && !number.ends_with('3'))
+}
+
+// A title word with its number run on ("PART2", "Vol.2", "STORY3", "PART2DISC1"), as the two,
+// and whether the number is certain: in "STORY4K" it is not.
+fn joined_number(tok: &str) -> Option<(&str, &str, bool)> {
     let tok = tok.trim_start_matches(|c: char| !c.is_alphanumeric());
     let rest = tok.trim_start_matches(char::is_alphabetic);
     let word = &tok[..tok.len() - rest.len()];
     let digits = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
     let after = digits.trim_start_matches(|c: char| c.is_ascii_digit());
     let number = &digits[..digits.len() - after.len()];
-    let code = is_known_junk(word) || CODE_PREFIXES.contains(&word.to_lowercase().as_str());
-    (word.chars().count() >= 2 && !number.is_empty() && !code).then_some((word, number))
+    let certain = is_part_word(word)
+        || SEASON_WORDS.contains(&word.to_lowercase().as_str())
+        || ends_number(number, after);
+    (word.chars().count() >= 2 && !number.is_empty() && !is_code_word(word))
+        .then_some((word, number, certain))
 }
 
 // May this TRAILING token be safely peeled off a disc label? Edition/region/ format words and
@@ -986,30 +1013,37 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
                 }
             }
         }
-        if variants.len() >= MAX_QUERY_VARIANTS || kept <= 1 {
+        if variants.len() >= MAX_QUERY_VARIANTS || kept == 0 {
             break;
         }
         let last = toks[kept - 1];
         let head = toks[..kept - 1].join(" ");
         // A sequel's number run on: ask with the space TMDB's titles have, and peel no further.
         // Beside a season marker it numbers the show's discs, and is peeled as before.
-        let numbered = joined_number(last).filter(|(word, _)| {
-            let part = PART_WORDS.contains(&word.to_lowercase().as_str());
-            season_from_label(&head).is_none()
+        let numbered = joined_number(last).filter(|&(word, _, certain)| {
+            let part = is_part_word(word);
+            // A lone word must be a title ("PART2" is none) with a certain number ("Se7en").
+            let split = kept > 1 || (certain && !part);
+            split
+                && season_from_label(&head).is_none()
                 && !(part && season_from_label(&toks[kept..].join(" ")).is_some())
         });
-        if let Some((word, number)) = numbered {
-            let spaced = clean_label(&format!("{head} {word} {number}"), true);
-            if !spaced.is_empty() && !variants.contains(&spaced) {
+        if let Some((word, number, certain)) = numbered {
+            // Without a certain number ("STORY4K") the title before it is only a guess.
+            let asked = match certain {
+                true => format!("{head} {word} {number}"),
+                false => format!("{head} {word}"),
+            };
+            let spaced = clean_label(&asked, true);
+            if (certain || !sure) && !spaced.is_empty() && !variants.contains(&spaced) {
                 variants.push(spaced);
             }
-            let first_part = number.trim_start_matches('0') == "1"
-                && PART_WORDS.contains(&word.to_lowercase().as_str());
+            let first_part = number.trim_start_matches('0') == "1" && is_part_word(word);
             if !first_part {
                 break;
             }
         }
-        if !is_junk(last) || variants.len() >= MAX_QUERY_VARIANTS {
+        if kept == 1 || !is_junk(last) || variants.len() >= MAX_QUERY_VARIANTS {
             break;
         }
         end = kept - 1;
