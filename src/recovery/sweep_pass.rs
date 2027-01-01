@@ -6,6 +6,7 @@ use libfreemkv::sector::SectorSource;
 
 #[cfg(test)]
 use super::LONGEST_FILL;
+use super::scope::pass_progress;
 use super::{
     BufPool, CopyResult, FILL_ITEM_BYTES, IsoLen, MAPFILE_CREATOR, MIN_CUT_IMAGE, SendStall,
     SweepOptions, abandoned_writer_alive, classify_pass_abort, cut_if_checked, drop_names_undo,
@@ -42,37 +43,28 @@ impl SweepBar {
         good: u64,
     ) -> libfreemkv::progress::PassProgress {
         let b = &self.base;
+        // Without a snapshot, done-but-not-good bytes are this pass's damage, not lost from view.
+        let mut s = snap.map_or_else(
+            || mapfile::MapStats {
+                bytes_pending: b.bytes_pending.saturating_sub(good),
+                bytes_retryable: b.bytes_retryable.saturating_add(done.saturating_sub(good)),
+                ..*b
+            },
+            |s| s.stats,
+        );
         // The snapshot lags the producer, so good never regresses below its own count.
-        // Without one, done-but-not-good bytes are this pass's damage, not lost from view.
-        let (good, unreadable, pending, retryable) = match snap {
-            Some(s) => (
-                s.stats.bytes_good.max(b.bytes_good.saturating_add(good)),
-                s.stats.bytes_unreadable,
-                s.stats.bytes_pending,
-                s.stats.bytes_retryable,
+        s.bytes_good = s.bytes_good.max(b.bytes_good.saturating_add(good));
+        pass_progress(
+            libfreemkv::progress::PassKind::Sweep,
+            (
+                self.done_before.saturating_add(done).min(self.domain),
+                self.domain,
             ),
-            None => (
-                b.bytes_good.saturating_add(good),
-                b.bytes_unreadable,
-                b.bytes_pending.saturating_sub(good),
-                b.bytes_retryable.saturating_add(done.saturating_sub(good)),
-            ),
-        };
-        libfreemkv::progress::PassProgress {
-            kind: libfreemkv::progress::PassKind::Sweep,
-            work_done: self.done_before.saturating_add(done).min(self.domain),
-            work_total: self.domain,
-            bytes_good_total: good,
-            bytes_unreadable_total: unreadable,
-            bytes_pending_total: pending,
-            bytes_retryable_total: retryable,
-            bytes_total_disc: self.total_bytes,
-            disc_duration_secs: main_title.map(|t| t.duration_secs),
-            bytes_bad_in_main_title: main_title_bad,
-            main_title_duration_secs: main_title.map(|t| t.duration_secs),
-            main_title_size_bytes: main_title.map(|t| t.size_bytes),
-            located: located.clone(),
-        }
+            &s,
+            self.total_bytes,
+            main_title,
+            (main_title_bad, located.clone()),
+        )
     }
 }
 
@@ -836,14 +828,10 @@ pub(super) fn sweep_linked(
         copy_elapsed_ms = copy_t0.elapsed().as_millis() as u64,
         "Pass 1 complete"
     );
-    let mut result = CopyResult::new(
+    Ok(CopyResult::of_map(
         total_bytes,
-        stats.bytes_good,
-        stats.bytes_unreadable,
-        stats.bytes_pending,
-        0,
+        &stats,
         halt_requested,
-    );
-    result.complete &= halt.blanked() == 0;
-    Ok(result)
+        halt,
+    ))
 }

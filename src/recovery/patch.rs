@@ -474,40 +474,30 @@ pub(super) fn report_patch_progress(
     // Both figures come from the snapshot, derived over the COMPLETE damage set.
     // They used to be computed from a range list capped at 8192 entries, which
     // silently under-reported at-risk bytes on a disc fragmented past that cap.
-    let (s, main_title_bad, located, still_bad_work) = {
+    // The drilldown (located ranges, at-risk movie time) is the sink's too, so the client renders
+    // it verbatim and never reads the mapfile.
+    let (s, damage, still_bad_work) = {
         let g = lock_snapshot(shared);
         (
             g.stats.less(&state.outside),
-            g.bad_bytes_in_title,
-            g.located.clone(),
+            (g.bad_bytes_in_title, g.located.clone()),
             g.damage_in_scope,
         )
     };
-    let kind = pass_kind(state.initial_batch, opts.reverse);
     // Progress = bytes RECOVERED, not a per-range counter: breadth-first tiers bring back
     // readable bulk before any range finishes. `still_bad_work` covers the map's own scope;
     // `skipped` takes out of it the damage this run does not work on.
     let recovered = state
         .work_total
         .saturating_sub(still_bad_work.saturating_sub(state.skipped));
-    let pp = libfreemkv::progress::PassProgress {
-        kind,
-        work_done: recovered,
-        work_total: state.work_total,
-        bytes_good_total: s.bytes_good,
-        bytes_unreadable_total: s.bytes_unreadable,
-        bytes_pending_total: s.bytes_pending,
-        bytes_retryable_total: s.bytes_retryable,
-        bytes_total_disc: total_bytes,
-        disc_duration_secs: main_title.map(|t| t.duration_secs),
-        bytes_bad_in_main_title: main_title_bad,
-        main_title_duration_secs: main_title.map(|t| t.duration_secs),
-        main_title_size_bytes: main_title.map(|t| t.size_bytes),
-        // The rendered drilldown — located ranges + at-risk movie time —
-        // derived by the sink from the in-memory bad-range set + title so the
-        // client renders it verbatim and never reads the mapfile.
-        located,
-    };
+    let pp = super::scope::pass_progress(
+        pass_kind(state.initial_batch, opts.reverse),
+        (recovered, state.work_total),
+        &s,
+        total_bytes,
+        main_title,
+        damage,
+    );
     reporter.event(&libfreemkv::Event::Pass(&pp));
     halt.is_cancelled()
 }

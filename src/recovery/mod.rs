@@ -299,16 +299,12 @@ fn without_a_pass(
     let stats = map.stats();
     halt.note_retryable(stats.bytes_retryable);
     halt.note_blanked(map.blanked());
-    let mut result = CopyResult::new(
+    Ok(CopyResult::of_map(
         map.total_size(),
-        stats.bytes_good,
-        stats.bytes_unreadable,
-        stats.bytes_pending,
-        0,
+        &stats,
         halt.is_cancelled(),
-    );
-    result.complete &= halt.blanked() == 0;
-    Ok(result)
+        halt,
+    ))
 }
 
 fn sweep_internal(
@@ -364,16 +360,7 @@ fn patch_internal(
             "Patch completed"
         );
     }
-    let mut result = CopyResult::new(
-        pr.bytes_total,
-        pr.bytes_good,
-        pr.bytes_unreadable,
-        pr.bytes_pending,
-        pr.bytes_recovered_this_pass,
-        pr.halted,
-    );
-    result.complete &= halt.blanked() == 0;
-    Ok(result)
+    Ok(CopyResult::of_patch(&pr, halt))
 }
 
 /// Pass 1 of a multipass rip: walk the disc forward, write every readable
@@ -527,6 +514,23 @@ impl CopyResult {
             complete: bytes_pending == 0 && bytes_unreadable == 0 && !halted,
             halted,
         }
+    }
+
+    // A pass that ended on the map's counts `s`. Units it could not decrypt leave it incomplete.
+    fn of_map(total: u64, s: &mapfile::MapStats, halted: bool, halt: &EngineHalt<'_>) -> Self {
+        let (good, bad, left) = (s.bytes_good, s.bytes_unreadable, s.bytes_pending);
+        let mut copy = Self::new(total, good, bad, left, 0, halted);
+        copy.complete &= halt.blanked() == 0;
+        copy
+    }
+
+    // As `of_map`, for a patch pass.
+    pub(crate) fn of_patch(p: &PatchOutcome, halt: &EngineHalt<'_>) -> Self {
+        let (good, bad, left) = (p.bytes_good, p.bytes_unreadable, p.bytes_pending);
+        let recovered = p.bytes_recovered_this_pass;
+        let mut copy = Self::new(p.bytes_total, good, bad, left, recovered, p.halted);
+        copy.complete &= halt.blanked() == 0;
+        copy
     }
 }
 
@@ -686,26 +690,18 @@ pub fn progress_snapshot_from_mapfile(
     // absent and corrupt may both yield None — but corruption must not pass
     // unremarked, which is what `.ok()?` did.
     let map = mapfile::load_if_present(mapfile_path).ok().flatten()?;
-    let stats = map.stats();
     // MAYBE set = not-yet-good (NonTrimmed/NonScraped/Unreadable), excluding
     // NonTried (the unread remainder) — same set the live patch emitter uses.
     let maybe = map.ranges_with(&mapfile::damage_sector_statuses());
-    let (main_bad, located) = patch::title_damage(title, &maybe, map.scope());
-    Some(libfreemkv::progress::PassProgress {
+    let damage = patch::title_damage(title, &maybe, map.scope());
+    Some(scope::pass_progress(
         kind,
-        work_done: 0,
-        work_total: 0,
-        bytes_good_total: stats.bytes_good,
-        bytes_unreadable_total: stats.bytes_unreadable,
-        bytes_pending_total: stats.bytes_pending,
-        bytes_retryable_total: stats.bytes_retryable,
+        (0, 0),
+        &map.stats(),
         bytes_total_disc,
-        disc_duration_secs: title.map(|t| t.duration_secs),
-        bytes_bad_in_main_title: main_bad,
-        main_title_duration_secs: title.map(|t| t.duration_secs),
-        main_title_size_bytes: title.map(|t| t.size_bytes),
-        located,
-    })
+        title,
+        damage,
+    ))
 }
 
 #[cfg(test)]

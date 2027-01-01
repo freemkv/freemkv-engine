@@ -754,37 +754,26 @@ fn scoped_pass(
         let image = crate::recovery::image_state(path, m.total_size());
         tried(m) && image.is_ok_and(|i| !i.is_short())
     };
-    if multipass && crate::Mapfile::load(&map_path).is_ok_and(|m| patchable(&m)) {
+    let mut copy = if multipass && crate::Mapfile::load(&map_path).is_ok_and(|m| patchable(&m)) {
         let opts = crate::PatchOptions {
             keys: job.keys.clone(),
             ..crate::PatchOptions::for_patch_pass(decrypt, Some(&bridge), None)
         };
         let p =
             crate::recovery::patch_titled(disc, reader, path, &opts, eh, main_title, Some(&scope))?;
-        let mut copy = CopyResult::new(
-            p.bytes_total,
-            p.bytes_good,
-            p.bytes_unreadable,
-            p.bytes_pending,
-            p.bytes_recovered_this_pass,
-            p.halted,
-        );
-        copy.complete = copy.complete
-            && eh.blanked() == 0
-            && crate::multipass::titles_missing(disc, job, &map_path, sink) == Some(0);
-        return Ok(copy);
-    }
-    let opts = crate::SweepOptions {
-        decrypt,
-        resume: map_path.try_exists().map_err(libfreemkv::Error::from)?,
-        batch_sectors: None,
-        skip_on_error: multipass,
-        progress: Some(&bridge),
-        halt: None,
-        keys: job.keys.clone(),
+        CopyResult::of_patch(&p, eh)
+    } else {
+        let opts = crate::SweepOptions {
+            decrypt,
+            resume: map_path.try_exists().map_err(libfreemkv::Error::from)?,
+            batch_sectors: None,
+            skip_on_error: multipass,
+            progress: Some(&bridge),
+            halt: None,
+            keys: job.keys.clone(),
+        };
+        crate::recovery::sweep_titled(disc, reader, path, &opts, Some(scope), eh, main_title)?
     };
-    let mut copy =
-        crate::recovery::sweep_titled(disc, reader, path, &opts, Some(scope), eh, main_title)?;
     copy.complete =
         copy.complete && crate::multipass::titles_missing(disc, job, &map_path, sink) == Some(0);
     Ok(copy)
