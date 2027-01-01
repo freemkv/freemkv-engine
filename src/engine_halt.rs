@@ -189,9 +189,9 @@ impl<'a> EngineHalt<'a> {
             return;
         }
         let line = format!(
-            "{units} unit(s) of 6144 bytes could not be decrypted (no held key opens them, or the \
-             data read is damaged) and are not usable in the image: it is kept but not complete; \
-             a fresh copy, not another pass, is what can change it"
+            "{units} unit(s) of up to 6144 bytes could not be decrypted (no held key opens them, \
+             or the data read is damaged) and are not usable in the image: it is kept but not \
+             complete; a fresh copy, not another pass, is what can change it"
         );
         tracing::warn!(target: "freemkv::disc", units, "{line}");
         if let Some(sink) = self.sink {
