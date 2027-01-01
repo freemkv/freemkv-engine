@@ -1076,10 +1076,9 @@ fn sweep_linked(
 
     // Mapfile: load if resuming, else wipe + recreate.
     let mapfile_path = disc.mapfile_for(path);
-    // covers_disc reconciliation: a resume against a mismatched mapfile size is
-    // unsafe (copy()'s dispatch forces a fresh sweep here too) — under-cover abandons
-    // the tail, over-cover reads past capacity. Same downgrade for direct sweep() calls.
-    // With no map there is nothing to resume: an image there is replaced, not written over.
+    // A map of another size is not resumed, here as in copy()'s dispatch: one too small abandons
+    // the tail, one too large reads past capacity. With no map there is nothing to resume: an
+    // image there is replaced, not written over.
     let mut resume = opts.resume && mapfile_path.try_exists().map_err(Error::from)?;
     if resume {
         match mapfile::Mapfile::load(&mapfile_path) {
