@@ -441,7 +441,7 @@ fn remux_lock_wait_times_out_on_a_frozen_holder() {
     let (target, mtime) = old_target(dir.path());
     let _held = Cleanup {
         partials: Vec::new(),
-        lock: Some(ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()),
+        locks: vec![ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()],
         remove: OsRemuxIo.remover(),
         wait: Duration::from_secs(5),
     };
@@ -634,7 +634,7 @@ fn remux_should_cancel_still_cancels_everywhere() {
     // (c) while waiting for the sidecar lock: no `.partial` is ever created.
     let held = Cleanup {
         partials: Vec::new(),
-        lock: Some(ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()),
+        locks: vec![ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()],
         remove: OsRemuxIo.remover(),
         wait: Duration::from_secs(5),
     };
