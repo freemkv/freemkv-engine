@@ -590,8 +590,28 @@ fn measured_titles<'a>(
 
 #[cfg(test)]
 thread_local! {
-    // How often this thread read a mapfile for `titles_missing`.
+    // How often this thread read a mapfile to check the ripped titles.
     pub(crate) static TITLES_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+// The map at `map_path`, read to check the ripped titles; `None`: it cannot be read, which
+// `sink` is told.
+fn titles_map(map_path: &std::path::Path, sink: &dyn Sink) -> Option<Mapfile> {
+    #[cfg(test)]
+    TITLES_READS.with(|n| n.set(n.get() + 1));
+    match Mapfile::load(map_path) {
+        Ok(map) => Some(map),
+        Err(e) => {
+            tracing::warn!(target: "freemkv::disc", error = %e, "the mapfile could not be loaded to check the ripped titles");
+            sink.log(
+                Level::Error,
+                &format!(
+                    "the mapfile could not be loaded to check the ripped titles — not reported complete ({e})"
+                ),
+            );
+            None
+        }
+    }
 }
 
 // Unread or damaged bytes of the ripped titles in the map at `map_path`; `None`: it cannot be
@@ -602,21 +622,7 @@ pub(crate) fn titles_missing(
     map_path: &std::path::Path,
     sink: &dyn Sink,
 ) -> Option<u64> {
-    #[cfg(test)]
-    TITLES_READS.with(|n| n.set(n.get() + 1));
-    let map = match Mapfile::load(map_path) {
-        Ok(map) => map,
-        Err(e) => {
-            tracing::warn!(target: "freemkv::disc", error = %e, "the mapfile could not be loaded to check the ripped titles");
-            sink.log(
-                Level::Error,
-                &format!(
-                    "the mapfile could not be loaded to check the ripped titles — not reported complete ({e})"
-                ),
-            );
-            return None;
-        }
-    };
+    let map = titles_map(map_path, sink)?;
     let empty = libfreemkv::DiscTitle::empty();
     Some(missing_in(&map, &measured_titles(disc, job, &empty)))
 }
@@ -634,6 +640,35 @@ fn missing_in(map: &Mapfile, titles: &[&libfreemkv::DiscTitle]) -> u64 {
         false => libfreemkv::disc::bytes_bad_in_title(t, &bad),
     });
     missing.fold(0, u64::saturating_add)
+}
+
+// The bad sectors a scoped run is scored by, each counted once: those of status `own` in the
+// scope its passes read, and what `titles` miss anywhere. All recorded damage counts for a
+// title with no extents, and for a `whole` disc output.
+fn scoped_bad_sectors(
+    map: &Mapfile,
+    asked: &[(u64, u64)],
+    own: &[SectorStatus],
+    titles: &[&libfreemkv::DiscTitle],
+    whole: bool,
+) -> u64 {
+    let mut extents: Vec<(u64, u64)> = titles
+        .iter()
+        .flat_map(|t| &t.extents)
+        .map(|e| {
+            let (lba, sectors) = (u64::from(e.start_lba), u64::from(e.sector_count));
+            (lba * SECTOR_BYTES, sectors * SECTOR_BYTES)
+        })
+        .collect();
+    let bad = map.ranges_with(&bad_sector_statuses());
+    let mut counted = intersect(&bad, &merge_byte_ranges(&mut extents));
+    let within = crate::recovery::scope_of_pass(map, Some(asked)).unwrap_or_default();
+    counted.extend(intersect(&map.ranges_with(own), &within));
+    if whole || titles.iter().any(|t| t.extents.is_empty()) {
+        counted.extend(map.ranges_with(&crate::recovery::mapfile::damage_sector_statuses()));
+    }
+    let bytes: u64 = merge_byte_ranges(&mut counted).iter().map(|r| r.1).sum();
+    bytes.div_ceil(SECTOR_BYTES)
 }
 
 // [`measured_scope_bad`] over every measured title: `None` if any is unscopable. ISO scope is
@@ -1573,12 +1608,17 @@ pub(crate) fn recover(
                     }
                 }
                 // A scope narrower than its titles must not hide what they miss.
-                let missing = missing_in(&map, &titles).max(verdict.lost_bytes);
-                let titles_read = missing == 0;
+                let titles_read = missing_in(&map, &titles).max(verdict.lost_bytes) == 0;
                 // What the titles miss outside the scope is not in `stats`.
-                let bad_sectors = match end_of_recovery_bad_sectors(&stats) {
-                    0 if scope.is_some() => missing.div_ceil(SECTOR_BYTES),
-                    n => n,
+                let bad_sectors = match &scope {
+                    Some(asked) => scoped_bad_sectors(
+                        &map,
+                        asked,
+                        &crate::recovery::mapfile::damage_sector_statuses(),
+                        &titles,
+                        opts.is_iso_output,
+                    ),
+                    None => end_of_recovery_bad_sectors(&stats),
                 };
                 (
                     verdict,
@@ -1734,15 +1774,23 @@ fn single_pass(
     // Clean is a claim about the DISC, not the plan. `bytes_pending` is safe here (unlike
     // the aggregate `bad_sector_count` forbids): every un-halted route has read all it
     // covers (the disc, or its scope), so what is pending is retryable damage.
-    let missing = match scope {
-        // A stopped pass is not complete whatever its map says, and its output may hang.
-        Some(_) if !cr.halted => titles_missing(disc, job, &disc.mapfile_for(iso_path), sink),
-        Some(_) => None,
-        None => Some(0),
+    let covered = bad_sector_count(cr.bytes_unreadable, cr.bytes_pending);
+    // A stopped pass is not complete whatever its map says, and its output may hang.
+    let map = match scope {
+        Some(_) if !cr.halted => titles_map(&disc.mapfile_for(iso_path), sink),
+        _ => None,
     };
-    let bad_sectors = match bad_sector_count(cr.bytes_unreadable, cr.bytes_pending) {
-        0 => missing.map_or(1, |b| b.div_ceil(SECTOR_BYTES)),
-        n => n,
+    let (titles_read, bad_sectors) = match (scope, map) {
+        (None, _) => (true, covered),
+        (Some(_), None) => (false, covered.max(1)),
+        (Some(asked), Some(map)) => {
+            let empty = libfreemkv::DiscTitle::empty();
+            let titles = measured_titles(disc, job, &empty);
+            let asked = crate::recovery::sector_scope_to_bytes(asked);
+            let own = bad_sector_statuses();
+            let bad = scoped_bad_sectors(&map, &asked, &own, &titles, false);
+            (missing_in(&map, &titles) == 0, bad.max(covered))
+        }
     };
     // Undecryptable units are damage to score, though no pass can recover them.
     let bad_sectors = bad_sectors.saturating_add(halt.blanked_bytes() / SECTOR_BYTES);
@@ -1775,7 +1823,7 @@ fn single_pass(
         // report: `recovery::copy` aborts the pass on a bridge crash
         // rather than continuing past it.
         wedged: false,
-        complete: cr.complete && missing == Some(0),
+        complete: cr.complete && titles_read,
     })
 }
 
