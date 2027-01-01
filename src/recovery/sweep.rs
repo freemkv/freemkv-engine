@@ -73,8 +73,6 @@ pub(super) struct ConsumerSummary {
     pub stats: MapStats,
     /// A Stop left queued work unwritten and unrecorded ([`STOP_DRAIN`]).
     pub cut_short: bool,
-    /// The map's count of units that could not be decrypted.
-    pub blanked: u64,
 }
 
 /// Drain any pending progress snapshots from the consumer. Returns
@@ -306,7 +304,6 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
         Ok(ConsumerSummary {
             stats: self.map.stats(),
             cut_short: self.cut_short,
-            blanked: self.map.blanked(),
         })
     }
 }

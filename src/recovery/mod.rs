@@ -678,11 +678,13 @@ pub(crate) fn pass_failure<R>(
     }
 }
 
-// Notes an output that stopped taking data, whichever error the pass then ends with.
-fn note_hung_output<R>(finished: &Result<R>, halt: &EngineHalt<'_>) {
+// What a pass's teardown tells the run, however the pass ends: that its output stopped taking
+// data, and the undecryptable units of the last saved map (after a clean close, all of them).
+fn note_teardown<R>(finished: &Result<R>, map: &mapfile::MapfileDisown, halt: &EngineHalt<'_>) {
     if finished.as_ref().is_err_and(crate::multipass::output_hung) {
         halt.mark_output_hung();
     }
+    halt.note_blanked(map.saved_blanked());
 }
 
 // A failed image write/seek: earlier records may cover bytes that never reach disk (a
@@ -1536,7 +1538,6 @@ fn sweep_linked(
     // `map_disown` is taken BEFORE `map` moves into the sink: it's the only way left
     // to stop an abandoned consumer writing a stale mapfile over a resumed pass.
     let map_disown = map.disown_handle();
-    let prior_blanked = map.blanked();
     let (mut sink, prog_rx) = SweepSink::new(file, map, is_regular);
     if fresh {
         sink.image_is_fresh();
@@ -1925,7 +1926,7 @@ fn sweep_linked(
     // `Pipeline::finish` would re-block on the stalled consumer, so Stop never returns.
     let consumer_failed = pipe.consumer_failed();
     let summary = finish_bounded_disowning(pipe, &send_halt, &map_disown);
-    note_hung_output(&summary, halt);
+    note_teardown(&summary, &map_disown, halt);
 
     // The producer's error wins, unless the consumer's apply failed first: then its write
     // error is the cause (see `pass_failure`).
@@ -1948,7 +1949,6 @@ fn sweep_linked(
         Some(stats) => sweep::ConsumerSummary {
             stats,
             cut_short: true,
-            blanked: prior_blanked,
         },
         None => summary?,
     };
@@ -1957,7 +1957,6 @@ fn sweep_linked(
 
     let stats = summary.stats.less(&outside);
     halt.note_retryable(stats.bytes_retryable);
-    halt.note_blanked(summary.blanked);
     tracing::debug!(
         target: "freemkv::disc",
         phase = "sweep_done",
@@ -1997,7 +1996,7 @@ fn sweep_linked(
         0,
         halt_requested,
     );
-    result.complete &= summary.blanked == 0;
+    result.complete &= halt.blanked() == 0;
     Ok(result)
 }
 
