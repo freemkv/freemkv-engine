@@ -139,6 +139,16 @@ project follows semantic versioning.
 - The first progress figures of a run over a staged image now count everything that run will read.
 - An image whose mapfile is empty or cut short is no longer accepted as complete (E6022).
 - On a full volume, a fresh rip that cannot start no longer leaves a partial old image that would pass for a complete one.
+- Two remuxes that are given the same staging file no longer overwrite each other's output; the second waits for the first.
+- A remux waiting for another one on the same file no longer gives up while the first is still writing its last data to disk.
+- A disc label with a number joined to a word (`STEP_UP_2THESTREETS`, `ANOTHER_48HRS`) is no longer matched to the wrong film without review.
+- Disc labels that end in the studio code `UPB1`, `UPB2` and so on are matched by title.
+- The log now says when the TMDB address answers with something that is not TMDB, such as a login page.
+- A drive capture no longer logs a failure for each command the drive does not support.
+- Choosing streams by language name is faster on discs with many streams.
+- Stop now works while an image is checked against its disc, and oversized key files in an image are no longer read.
+- Disc text can no longer break or reorder log lines with line separators, direction marks or escapes.
+- A null read test makes its temp folder private again before it uses it.
 
 ## [1.8.15] — 2026-12-30
 
