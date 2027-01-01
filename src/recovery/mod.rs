@@ -1253,7 +1253,7 @@ fn sweep_linked(
                     }
                     if image.is_short() && claims_progress {
                         let kept = image.len / 2048 * 2048;
-                        if kept == 0 {
+                        if kept < MIN_CUT_IMAGE {
                             tracing::info!(
                                 "sweep: mapfile claims prior progress but the ISO is {} of {total} bytes; forcing fresh sweep",
                                 image.len,
@@ -2090,6 +2090,10 @@ pub(crate) fn sleep_secs_or_halt(secs: u64, halt: &EngineHalt<'_>) -> bool {
 }
 
 const DEFAULT_BATCH_SECTORS_OPTICAL: u16 = 60;
+
+// An image cut shorter than this ends before its volume descriptors do: too little to keep, and
+// nothing tells whose it is.
+pub(crate) const MIN_CUT_IMAGE: u64 = (patch::WITNESS_LBA as u64 + patch::WITNESS_SECTORS) * 2048;
 
 #[cfg(test)]
 mod ku_tests;

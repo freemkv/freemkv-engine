@@ -372,9 +372,9 @@ pub(super) enum AfterChange {
     DeadBus,
 }
 
-// Compares the disc's volume descriptors with the image's. With none to compare it is taken
-// for the same disc; a disc that does not answer is taken for another one. A Stop is left to
-// the caller's own check.
+// Compares the disc's volume descriptors with the image's. With none to compare it is taken for
+// the same disc; a disc that does not answer is taken for another one, nor does an image that
+// could not be read vouch for it. A Stop is left to the caller's own check.
 pub(super) fn disc_after_change<R: SectorSource + ?Sized>(
     reader: &mut R,
     witness: Option<&DiscWitness>,
@@ -383,6 +383,13 @@ pub(super) fn disc_after_change<R: SectorSource + ?Sized>(
     let Some(witness) = witness else {
         return AfterChange::SameDisc;
     };
+    if witness.is_unread() {
+        return if stop() {
+            AfterChange::SameDisc
+        } else {
+            AfterChange::OtherDisc
+        };
+    }
     let (mut failed, mut waited) = (0, 0);
     loop {
         if stop() {

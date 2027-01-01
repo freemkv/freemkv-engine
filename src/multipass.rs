@@ -1050,7 +1050,10 @@ fn resumed_progress(
         return MapStats::default();
     }
     let kept = image.len / SECTOR_BYTES * SECTOR_BYTES;
-    if kept == 0 && map.stats().bytes_nontried != total {
+    if image.is_short()
+        && kept < crate::recovery::MIN_CUT_IMAGE
+        && map.stats().bytes_nontried != total
+    {
         return MapStats::default();
     }
     // Only a cut image loses anything: what it no longer holds is read again.

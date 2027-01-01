@@ -436,7 +436,7 @@ pub(super) fn compute_initial_state(
 
 /// Where a disc says which one it is: the ISO 9660 and UDF volume descriptors.
 pub(super) const WITNESS_LBA: u32 = 16;
-const WITNESS_SECTORS: u64 = 32;
+pub(super) const WITNESS_SECTORS: u64 = 32;
 
 #[cfg(test)]
 thread_local! {
@@ -449,10 +449,25 @@ pub(super) struct DiscWitness {
     image: Vec<u8>,
     // (first sector, sectors) of each held run, counted from WITNESS_LBA.
     held: Vec<(usize, usize)>,
+    // The image holds descriptors that could not be read: no disc can be shown to be its own.
+    unread: bool,
 }
 
 impl DiscWitness {
+    fn unread() -> Self {
+        Self {
+            image: Vec::new(),
+            held: Vec::new(),
+            unread: true,
+        }
+    }
+
+    pub(super) fn is_unread(&self) -> bool {
+        self.unread
+    }
+
     // `None`: no whole sector was read, there is no such image, or those sectors are blank.
+    // `Err`: they could not be read.
     pub(super) fn of_image(path: &std::path::Path, map: &Mapfile) -> std::io::Result<Option<Self>> {
         Self::read(path, map).inspect_err(|e| {
             tracing::warn!(target: "freemkv::scan", error = %e, "the image's volume descriptors could not be read; the disc in the drive is not checked against it");
@@ -497,7 +512,11 @@ impl DiscWitness {
         }
         // Sectors not held stay zero, so this asks about the held ones only.
         let found = image.iter().any(|&b| b != 0);
-        Ok(found.then_some(Self { image, held }))
+        Ok(found.then_some(Self {
+            image,
+            held,
+            unread: false,
+        }))
     }
 
     // Reads each held run into its place; a dead sector between two runs is not read.
@@ -1723,7 +1742,10 @@ fn patch_linked(
     // Logged from the live map before it moves into the sink (no entry copy).
     log_patch_start_snapshot(map.entries(), &initial_stats, bytes_good_before);
 
-    let witness = DiscWitness::of_image(path, &map).ok().flatten();
+    let witness = match DiscWitness::of_image(path, &map) {
+        Ok(witness) => witness,
+        Err(_) => Some(DiscWitness::unread()),
+    };
     // Spawn the consumer: `WritebackFile`/`Mapfile` move into the sink; the shared
     // snapshot lets producer callbacks read consumer effects. Disown taken
     // BEFORE the move so abandoned teardown can still stop a stale mapfile write.
