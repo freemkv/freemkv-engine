@@ -738,6 +738,8 @@ pub(crate) fn record_durably<F: ImageFile>(
     (pos, len, status): (u64, u64, mapfile::SectorStatus),
 ) -> Result<()> {
     map.record_unpersisted(pos, len, status)?;
+    // Until the sync below, a drop without `close` must not save this record.
+    map.unsynced |= must_sync;
     if map.persist_due_after(every) {
         if must_sync {
             file.sync_all().map_err(|e| image_write_failed(map, e))?;

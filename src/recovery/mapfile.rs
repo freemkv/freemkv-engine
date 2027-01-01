@@ -266,9 +266,9 @@ fn canonical(path: &Path) -> PathBuf {
 
 /// Time-batched mapfile. `record()` keeps in-memory state up-to-date on every call and
 /// persists to disk at most once per second. Sweep and patch record without that timed
-/// persist: every 10 s they sync the image, then persist the map. Explicit `flush()` and `Drop`
-/// guarantee state is on disk after a pass finishes. On hard crash the worst-case loss is one
-/// such interval of records, which a resume reads again.
+/// persist: every 10 s they sync the image, then persist the map. Explicit `flush()` puts the
+/// state on disk; `Drop` does too, unless a recovery consumer recorded data it had not synced.
+/// On hard crash the worst-case loss is one such interval of records, which a resume reads again.
 pub struct Mapfile {
     path: PathBuf,
     /// The CANONICAL maximal-run partition of `[0, total_size)`: contiguous, gapless, and
@@ -312,6 +312,9 @@ pub struct Mapfile {
     /// has been abandoned; once set, no further write reaches the path. See
     /// [`MapfileDisown`].
     disowned: Arc<AtomicBool>,
+    /// Records are pending whose image data was not synced: [`Drop`] must not save them.
+    /// Set by `super::record_durably`, cleared by [`Mapfile::flush`].
+    pub(crate) unsynced: bool,
     /// [`canonical`] of `path`, resolved at the first save or handle: at the start of a pass,
     /// while the output still answers.
     listed_as: OnceLock<PathBuf>,
@@ -376,6 +379,7 @@ impl Mapfile {
             raw: None,
             blanked: 0,
             disowned: Arc::new(AtomicBool::new(false)),
+            unsynced: false,
             listed_as: OnceLock::new(),
             saved: Arc::default(),
             damage_epoch: 0,
@@ -557,6 +561,7 @@ impl Mapfile {
             raw,
             blanked,
             disowned: Arc::new(AtomicBool::new(false)),
+            unsynced: false,
             listed_as: OnceLock::new(),
             saved: Arc::default(),
             damage_epoch: 0,
@@ -693,6 +698,8 @@ impl Mapfile {
     /// Callers (sweep/patch finalisation) invoke this after their last
     /// `record()` to guarantee state is durable before returning.
     pub fn flush(&mut self) -> io::Result<()> {
+        // Cleared even if the save fails: a caller syncs the image first, so a drop may retry.
+        self.unsynced = false;
         if self.dirty {
             self.persist()?;
         }
@@ -1111,11 +1118,13 @@ fn sync_dir(dir: &Path) {
 }
 
 impl Drop for Mapfile {
-    // Best-effort flush on drop so an early-return/unwind doesn't lose
-    // in-memory state. Errors are swallowed (Drop can't surface them);
-    // explicit `flush()` on the success path handles errors properly.
+    // Best-effort flush on drop so an early return or unwind doesn't lose in-memory state; errors
+    // are swallowed (explicit `flush()` handles them). Not with unsynced records: a saved map
+    // never marks unsynced bytes Finished, and a resume reads them again.
     fn drop(&mut self) {
-        let _ = self.flush();
+        if !self.unsynced {
+            let _ = self.flush();
+        }
     }
 }
 
