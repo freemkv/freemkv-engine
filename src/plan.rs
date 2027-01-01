@@ -178,7 +178,8 @@ pub struct TitleOptions {
     pub selection: Option<libfreemkv::StreamSelection>,
     /// Zero-fill and count a read error instead of failing the title (a live drive).
     pub skip_errors: bool,
-    /// A live drive's read batch in sectors; 0 is the drive's detected maximum.
+    /// A live drive's read batch in sectors; 0 is the drive's detected maximum (an optical
+    /// drive's default when the plan names no device).
     pub batch_sectors: u16,
     /// Optional language tag to mark as the default output audio track (`FlagDefault=1`).
     /// `None` keeps the disc's default.
@@ -856,7 +857,15 @@ fn title(
             })
         }
         Some(Held::Title { reader, title }) => {
-            let mux = opts(0, Some(&title.title))?;
+            let mut mux = opts(0, Some(&title.title))?;
+            if mux.batch_sectors == 0 {
+                // A reader names no device: the plan's drive, else the optical default.
+                let device = match libfreemkv::parse_url(&plan.source) {
+                    libfreemkv::StreamUrl::Disc { device: Some(d) } => d.display().to_string(),
+                    _ => String::new(),
+                };
+                mux.batch_sectors = libfreemkv::disc::detect_max_batch_sectors(&device);
+            }
             let hint = title.title.size_bytes;
             let label = format!("disc title {}", title.title.playlist);
             let source = libfreemkv::Source::from_reader(reader, *title);
