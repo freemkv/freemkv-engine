@@ -169,8 +169,14 @@ fn mux_titles(
         let result = result.and_then(|outcome| finished(outcome, idx, halt));
         if result.is_err()
             && let Some(path) = watch.still_opened()
+            && let Err(e) = std::fs::remove_file(path)
         {
-            let _ = std::fs::remove_file(path);
+            let line = format!(
+                "title {} is incomplete and its file could not be removed: {}: {e}",
+                idx + 1,
+                path.display()
+            );
+            sink.log(Level::Warn, &crate::mux::log_safe(&line));
         }
         sink.event(&Event::TitleDone {
             idx,
