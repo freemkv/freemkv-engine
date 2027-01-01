@@ -1013,8 +1013,8 @@ impl SectionHandler for SpeedSweep {
     }
 }
 
-/// CachePrime: read the one sector just before a residual island to lock the drive's
-/// PLL/servo, then read the island while the channel is warm.
+/// CachePrime: read the sector just before the unit that holds a residual island's start, to
+/// lock the drive's PLL/servo, then read the island while the channel is warm.
 pub(super) struct CachePrime {
     pub params: ReadParams,
 }

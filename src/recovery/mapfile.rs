@@ -38,6 +38,8 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(1000);
 // Load refuses a larger file (MapfileInvalid "too_large"): ~8M runs at ~32 bytes a line, far
 // past any real damage map, so a wrong or planted file fails fast instead of filling memory.
 const MAX_MAPFILE_BYTES: u64 = 256 << 20;
+// A longer line that is not UTF-8 is no comment of ours or ddrescue's: refused, not decoded.
+const MAX_ODD_LINE_BYTES: usize = 1 << 20;
 
 // The same bound in runs and scope ranges together: short lines would fit tens of millions
 // under the byte cap. This many of our own lines still fit in [`MAX_MAPFILE_BYTES`].
@@ -371,7 +373,7 @@ impl Mapfile {
 
     /// Load an existing mapfile from disk.
     pub fn load(path: &Path) -> io::Result<Self> {
-        let text = read_capped(path)?;
+        let bytes = read_capped(path)?;
         let mut entries = Vec::new();
         let mut saw_current_line = false;
         let cap = max_entries();
@@ -381,7 +383,13 @@ impl Mapfile {
         let mut legacy = LegacyIdentity::default();
         let mut scope: Option<Vec<(u64, u64)>> = None;
         let mut raw: Option<bool> = None;
-        for line in text.lines() {
+        for line in bytes.split(|&b| b == b'\n') {
+            if line.len() > MAX_ODD_LINE_BYTES && std::str::from_utf8(line).is_err() {
+                return Err(invalid("too_large"));
+            }
+            // A comment has no set encoding (ddrescue copies its command line there); a bad byte in
+            // any other line still fails that line's parse.
+            let line = String::from_utf8_lossy(line);
             let t = line.trim();
             if t.is_empty() {
                 continue;
@@ -1320,8 +1328,8 @@ pub(crate) fn subtract(ranges: &[(u64, u64)], cut: &[(u64, u64)]) -> Vec<(u64, u
     out
 }
 
-// Reads a mapfile's text, refusing one over `MAX_MAPFILE_BYTES` without reading it all.
-fn read_capped(path: &Path) -> io::Result<String> {
+// Reads a mapfile's bytes, refusing one over `MAX_MAPFILE_BYTES` without reading it all.
+fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
     let file = std::fs::File::open(path)?;
     if file.metadata()?.len() > MAX_MAPFILE_BYTES {
@@ -1332,10 +1340,7 @@ fn read_capped(path: &Path) -> io::Result<String> {
     if bytes.len() as u64 > MAX_MAPFILE_BYTES {
         return Err(invalid("too_large"));
     }
-    // A comment has no set encoding (ddrescue copies its command line there); a bad byte in any
-    // other line still fails that line's parse.
-    Ok(String::from_utf8(bytes)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    Ok(bytes)
 }
 
 fn single_char(field: &str) -> Option<char> {

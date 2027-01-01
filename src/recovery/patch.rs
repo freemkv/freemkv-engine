@@ -81,8 +81,9 @@ pub(super) enum PatchItem {
     Publish,
 }
 
-// Mapfile snapshot the sink republishes after every record so the producer can drive stall /
-// progress logic without holding the mapfile lock. Derived figures over the DAMAGE set.
+// Mapfile snapshot the sink republishes at most every `REPUBLISH_CADENCE` (always at close), so
+// the producer reports progress without the mapfile lock. It may also lag the queued items:
+// for display, never for a recovery decision. Derived figures over the DAMAGE set.
 pub(super) struct SharedPatchState {
     pub stats: MapStats,
     /// Damage bytes intersecting the main title's extents, over the COMPLETE
@@ -154,9 +155,7 @@ pub(super) fn title_damage(
     let listed = inside.as_deref().unwrap_or(bad);
     let bytes = bad_in_title(t, if t.extents.is_empty() { listed } else { bad });
     let mut located = libfreemkv::disc::locate_ranges(listed, t);
-    if t.duration_secs > 0.0 && t.size_bytes > 0 {
-        located.main_at_risk_ms = bytes as f64 * 1000.0 / (t.size_bytes as f64 / t.duration_secs);
-    }
+    located.main_at_risk_ms = crate::multipass::lost_ms_in_title(t, bytes);
     (bytes, located)
 }
 
@@ -191,18 +190,17 @@ pub(super) struct PatchSummary {
     pub stats: MapStats,
 }
 
-// Consumer-side of the patch pipeline. Owns the ISO writeback file and the
-// mapfile; publishes a shared snapshot after every record so the producer
-// can read `bytes_good` for stall detection and progress reporting.
+// Consumer-side of the patch pipeline. Owns the ISO writeback file and the mapfile, and
+// publishes the snapshot the producer's progress reports read (see `SharedPatchState`).
 pub(super) struct PatchSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     file: F,
     map: Mapfile,
     /// Whether the output is a regular file (so a `sync_all` failure
     /// is real). `/dev/null` etc. always fail `sync_all`; ignore those.
     is_regular: bool,
-    /// Snapshot the producer reads. Updated after every successful
-    /// `record()` call. `Mutex` rather than separate atomics because
-    /// the producer wants stats + drilldown as a coherent pair.
+    /// Snapshot the producer reads, at most `REPUBLISH_CADENCE` behind the records applied.
+    /// `Mutex` rather than separate atomics because the producer wants stats + drilldown as
+    /// a coherent pair.
     shared: Arc<Mutex<SharedPatchState>>,
     /// Main feature, so the snapshot's drilldown can be derived here from the
     /// complete damage set rather than from a capped copy on the reader's side.
@@ -1727,9 +1725,8 @@ fn patch_linked(
     if let Some(s) = &pass_scope {
         sink.list_within(s.clone());
     }
-    // WRITE_THROUGH_DEPTH (=1): patch reads one sector per recovery decision and
-    // checks consumer-published stats inline. A deeper queue (sweep holds about 8 MiB) would
-    // let recovered sectors queue between decisions, breaking this per-sector lockstep.
+    // A shallow queue bounds the recovered data not yet written: the producer is at most two
+    // spans ahead, one being applied and one queued. No recovery decision reads the snapshot.
     let pipe = Pipeline::<PatchItem, _>::spawn(WRITE_THROUGH_DEPTH, sink)?;
     // Halt token for the teardown below: the op's, as `recover_section`'s `pass_halt`; with none
     // wired, a never-cancelled token leaves the join's no-progress window as its only bound (T7).
