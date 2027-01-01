@@ -1868,7 +1868,7 @@ fn reset_then_bus_lost(lost: std::ops::RangeInclusive<u32>) -> Before {
         if read == 1 {
             return Some(sense_error(lba, 0x06, 0x28));
         }
-        lost.contains(&read).then(|| Error::ScsiError {
+        lost.contains(&read).then_some(Error::ScsiError {
             opcode: libfreemkv::scsi::SCSI_READ_10,
             status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
             sense: None,
