@@ -939,8 +939,8 @@ impl SectionHandler for Jump {
     }
 }
 
-/// SpeedSweep: per residual sector, try Max→Min spindle speeds until one reads (speed resonance
-/// means the sweet spot isn't always the slowest). Single-sector.
+/// SpeedSweep: per residual unit (a sector where the disc has no units), try Max→Min spindle
+/// speeds until one reads (speed resonance means the sweet spot isn't always the slowest).
 pub(super) struct SpeedSweep {
     pub params: ReadParams,
 }
@@ -1094,7 +1094,7 @@ fn prime_above_is_in_range(pos: u64, capacity_sectors: u32) -> bool {
     (pos / SECTOR) + 1 < capacity_sectors as u64
 }
 
-/// Oscillate: read each residual sector by ALTERNATING approach (forward-into vs reverse-into
+/// Oscillate: read each residual unit by ALTERNATING approach (forward-into vs reverse-into
 /// priming), since a sector's servo lock can differ by approach direction.
 pub(super) struct Oscillate {
     pub params: ReadParams,

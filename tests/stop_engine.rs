@@ -198,7 +198,7 @@ fn no_raw_halt_loads_in_production() {
 // `EngineHalt` itself (§4.2) reads the raw flag by design.
 const HALT_EXEMPT: [&str; 1] = ["engine_halt.rs"];
 
-// The patch latch (`HandlerCtx::halted`), the one other raw halt load, as (file, receiver).
+// The patch latch (`latched`), the one other raw halt load, as (file, receiver).
 const HALT_LATCH: (&str, &str) = ("recovery/section_recover.rs", "h");
 
 // Production atomic loads that are not a halt, as (file, receiver); list a new one here.

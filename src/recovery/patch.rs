@@ -539,7 +539,7 @@ fn names_volume(lba: u32, s: &[u8]) -> bool {
 
 // Refuses to add to an image the sectors of a disc proven another than the image's (E6011).
 // Descriptors that do not read prove nothing; a 06/28 met here is told only once, so it is
-// settled here as it is inside a pass. A sweep ends on any UNIT ATTENTION, as its reads do.
+// settled here as it is inside a pass. A sweep that reads ends on any UNIT ATTENTION.
 pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
     path: &std::path::Path,
     map: &Mapfile,
@@ -553,10 +553,25 @@ pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
     let Some(witness) = DiscWitness::of_image(path, map) else {
         return Ok(());
     };
-    let found = witness.is_another_disc(reader);
-    if halt.is_cancelled() {
-        return Ok(());
-    }
+    let mut resets = 0;
+    let found = loop {
+        let found = witness.is_another_disc(reader);
+        if halt.is_cancelled() {
+            return Ok(());
+        }
+        match found {
+            // A reset is told once and says nothing of the disc: ask again.
+            Err(e)
+                if !in_sweep
+                    && resets < 4
+                    && e.scsi_sense().is_some_and(|s| s.is_unit_attention())
+                    && !super::read_error::medium_changed(&e) =>
+            {
+                resets += 1;
+            }
+            found => break found,
+        }
+    };
     let e = match found {
         Ok(false) => return Ok(()),
         Ok(true) => {

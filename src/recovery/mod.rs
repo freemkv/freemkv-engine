@@ -128,7 +128,7 @@ pub fn copy_with(
 /// Copy `disc` to the image at `path`, one pass a call, as its mapfile says: with none (or a
 /// damaged one, or one of another size) the disc is read from the start and an image already
 /// there is replaced; otherwise the unread sectors are read. With `opts.multipass` and nothing
-/// left unread, the pass is a [`patch`] of the damaged sectors. An image with nothing left to
+/// left unread, the pass is a [`patch()`] of the damaged sectors. An image with nothing left to
 /// do is left as it is. One written in the other raw/decrypt mode is overwritten; one known to
 /// be another disc's is refused (E6011). [`copy_with`] takes a stop token.
 pub fn copy(
@@ -1162,9 +1162,13 @@ fn sweep_linked(
                     let total = existing.total_size();
                     let image = image_state(path, total)?;
                     let claims_progress = existing.stats().bytes_nontried != total;
-                    // Before anything is written, and before a cut image is grown back.
+                    // Before anything is written, and before a cut image is grown back. A sweep
+                    // with nothing to read has no read that would end on a UNIT ATTENTION.
                     if claims_progress {
-                        patch::refuse_another_disc(path, &existing, reader, halt, true)?;
+                        let outside = outside_scope(&existing, scope.as_deref());
+                        let unread = existing.stats().less(&outside).bytes_nontried;
+                        let reads = image.is_short() || unread > 0;
+                        patch::refuse_another_disc(path, &existing, reader, halt, reads)?;
                     }
                     if image.is_short() && claims_progress {
                         let kept = image.len / 2048 * 2048;
