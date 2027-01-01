@@ -1891,11 +1891,12 @@ fn sweep_linked(
         reader.set_speed(0xFFFF);
     }
 
-    // A Stop during a read on a dead bus ends the pass as a Stop, as in the patch loop.
+    // A Stop during a read that then fails ends the pass as a Stop, as in the patch loop: the block
+    // stays NonTried. Any other error (a refusal, a dead consumer) keeps its own.
     if halt.is_cancelled()
-        && let Some(e) = producer_err.take_if(|e| e.is_scsi_transport_failure())
+        && let Some(e) = producer_err.take_if(|e| is_read_fault(e))
     {
-        tracing::warn!(target: "freemkv::disc", error = %e, "sweep: stopped as the drive transport failed");
+        tracing::warn!(target: "freemkv::disc", error = %e, "sweep: stopped as a read failed");
         halt_requested = true;
     }
 
