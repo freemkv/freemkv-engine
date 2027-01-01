@@ -1241,9 +1241,22 @@ fn land_verified(
     {
         return Err(libfreemkv::Error::RemuxStagingInvalid.into());
     }
-    // Two remuxes may be given one stage: its own lock keeps the second off it until the
-    // first is done.
+    let mut beacon = None;
     if staged_partial.is_some() {
+        // The stage is `<target>.partial` under another name, and a remux is at work in it: the
+        // beacon would remove its file.
+        if aliases(&lock_path(partial), &lock_path(&target_partial)) {
+            return Err(libfreemkv::Error::RemuxStagingInvalid.into());
+        }
+        cleanup.partials.push(target_partial.clone());
+        // Before the wait below: a remux queued on the target must see this one alive.
+        beacon = Beacon::start(partial, &target_partial, timing.lock_beat);
+        // The same name again, with nobody in it: the stage is the beacon itself.
+        if aliases(partial, &target_partial) {
+            return Err(libfreemkv::Error::RemuxStagingInvalid.into());
+        }
+        // Two remuxes may be given one stage: its own lock keeps the second off it until the
+        // first is done.
         match halt.linked(|h| ArtifactLock::acquire(partial, &[partial], h)) {
             Ok(l) => cleanup.locks.push(l),
             Err(e @ (libfreemkv::Error::Halted | libfreemkv::Error::TimedOut { .. })) => {
@@ -1253,16 +1266,8 @@ fn land_verified(
         }
     }
     remove_stale_partial(partial)?;
-    cleanup.partials.push(partial.to_path_buf());
-    let mut beacon = None;
-    if staged_partial.is_some() {
-        cleanup.partials.push(target_partial.clone());
-        beacon = Beacon::start(partial, &target_partial, timing.lock_beat);
-        // The stage was just removed: a file there now is the beacon under another name.
-        if aliases(partial, &target_partial) {
-            return Err(libfreemkv::Error::RemuxStagingInvalid.into());
-        }
-    }
+    // First, so the stage and its lock go before the share is asked (`clean`).
+    cleanup.partials.insert(0, partial.to_path_buf());
 
     sink.event(&Event::Phase { name: "mux" });
     let dest = format!("mkv://{partial_str}");
