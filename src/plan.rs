@@ -803,8 +803,9 @@ fn scoped_pass(
             p.bytes_recovered_this_pass,
             p.halted,
         );
-        copy.complete =
-            copy.complete && crate::multipass::titles_missing(disc, job, &map_path) == Some(0);
+        copy.complete = copy.complete
+            && eh.blanked() == 0
+            && crate::multipass::titles_missing(disc, job, &map_path) == Some(0);
         return Ok(copy);
     }
     let opts = crate::SweepOptions {

@@ -41,6 +41,9 @@ pub(super) enum WorkItem {
     /// records the range as `Finished`.
     Good { pos: u64, buf: Vec<u8> },
 
+    /// The next `Good` holds this many units that could not be decrypted.
+    Blanked { units: u64 },
+
     /// Zero-fill of a failed batch, or of the gap a `JumpAhead` skips. Consumer makes
     /// `[pos, pos+len)` zero (writing zeros unless a fresh image already reads zero there) and
     /// records the range as `NonTrimmed`.
@@ -70,6 +73,8 @@ pub(super) struct ConsumerSummary {
     pub stats: MapStats,
     /// A Stop left queued work unwritten and unrecorded ([`STOP_DRAIN`]).
     pub cut_short: bool,
+    /// The map's count of units that could not be decrypted.
+    pub blanked: u64,
 }
 
 /// Drain any pending progress snapshots from the consumer. Returns
@@ -113,6 +118,8 @@ pub(super) struct SweepSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     fresh_image: bool,
     /// The map's damage epoch when damage ranges last reached the producer.
     sent_epoch: Option<u64>,
+    /// Blanked units of the next `Good`, counted once its data is written.
+    blanked_next: u64,
     /// The pass's stop token, when the consumer first saw it cancelled, how long it then goes
     /// on ([`STOP_DRAIN`]; tests shorten it), and whether it dropped anything after that.
     stop: Halt,
@@ -177,6 +184,7 @@ impl<F: ImageFile> SweepSink<F> {
             recycle: super::BufReturn::default(),
             fresh_image: false,
             sent_epoch: None,
+            blanked_next: 0,
             stop: Halt::new(),
             stop_seen: None,
             stop_drain: STOP_DRAIN,
@@ -217,8 +225,10 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
                 self.file.seek(SeekFrom::Start(pos)).map_err(lost)?;
                 self.file.write_all(&buf).map_err(lost)?;
                 self.recycle.give(buf);
+                self.map.add_blanked(std::mem::take(&mut self.blanked_next));
                 self.record((pos, len, SectorStatus::Finished))?;
             }
+            WorkItem::Blanked { units } => self.blanked_next = units,
             WorkItem::SkipFill { pos, len }
                 if self.fresh_image && self.map.is_all(pos, len, SectorStatus::NonTried) =>
             {
@@ -293,6 +303,7 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
         Ok(ConsumerSummary {
             stats: self.map.stats(),
             cut_short: self.cut_short,
+            blanked: self.map.blanked(),
         })
     }
 }

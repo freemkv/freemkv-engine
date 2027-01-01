@@ -45,16 +45,9 @@ struct PatchRecoverySink<'a> {
     pool: &'a super::BufPool,
 }
 
-impl RecoverySink for PatchRecoverySink<'_> {
-    fn recovered(&mut self, pos: u64, buf: &[u8]) -> Result<()> {
-        match super::send_bounded(
-            self.pipe,
-            PatchItem::Recovered {
-                pos,
-                buf: self.pool.copy_of(buf),
-            },
-            self.halt,
-        ) {
+impl PatchRecoverySink<'_> {
+    fn send(&self, item: PatchItem) -> Result<()> {
+        match super::send_bounded(self.pipe, item, self.halt) {
             Ok(()) => Ok(()),
             // Ok on halt: not written, the mapfile keeps it bad (only the in-memory
             // set drops it); the chain ends Halted. An Err would fail a Stop.
@@ -64,13 +57,32 @@ impl RecoverySink for PatchRecoverySink<'_> {
     }
 }
 
-/// Item the producer hands to the patch consumer: a recovered span, a range left bad, or a
-/// request to publish.
+impl RecoverySink for PatchRecoverySink<'_> {
+    fn recovered(&mut self, pos: u64, buf: &[u8]) -> Result<()> {
+        self.send(PatchItem::Recovered {
+            pos,
+            buf: self.pool.copy_of(buf),
+        })
+    }
+
+    fn blanked(&mut self, units: u64) -> Result<()> {
+        if units == 0 {
+            return Ok(());
+        }
+        self.send(PatchItem::Blanked { units })
+    }
+}
+
+/// Item the producer hands to the patch consumer: a recovered span, a range left bad, a count of
+/// undecryptable units, or a request to publish.
 pub(super) enum PatchItem {
     /// A span one handler read recovered (up to 64 KiB, decrypted on the producer side if
     /// `opts.decrypt` was set). Consumer seeks to `pos`, writes `buf`, records the range as
     /// `Finished`.
     Recovered { pos: u64, buf: Vec<u8> },
+
+    /// The next `Recovered` holds this many units that could not be decrypted.
+    Blanked { units: u64 },
 
     /// Producer marks `[pos, pos+len)` as `NonTrimmed`: a range's residue after its final
     /// tier (tried, still failing). It stays "hopeful" — a later pass retries it; promotion
@@ -189,6 +201,8 @@ fn settle(
 // an `Err` before this is built, so it never carries a fsync-error field.
 pub(super) struct PatchSummary {
     pub stats: MapStats,
+    /// The map's count of units that could not be decrypted.
+    pub blanked: u64,
 }
 
 // Consumer-side of the patch pipeline. Owns the ISO writeback file and the mapfile, and
@@ -217,6 +231,8 @@ pub(super) struct PatchSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     recycle: super::BufReturn,
     /// The map's damage epoch the shared snapshot's drilldown was built at.
     published_epoch: Option<u64>,
+    /// Blanked units of the next `Recovered`, counted once its data is written.
+    blanked_next: u64,
     /// The scope the drilldown lists: the map's own, or the run's (`list_within`).
     scope: Option<Vec<(u64, u64)>>,
 }
@@ -261,6 +277,7 @@ impl<F: ImageFile> PatchSink<F> {
             persist_every: super::IMAGE_PERSIST_INTERVAL,
             recycle: super::BufReturn::default(),
             published_epoch,
+            blanked_next: 0,
             scope,
         };
         (sink, shared_clone)
@@ -337,8 +354,10 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
                 self.file.seek(SeekFrom::Start(pos)).map_err(lost)?;
                 self.file.write_all(&buf).map_err(lost)?;
                 self.recycle.give(buf);
+                self.map.add_blanked(std::mem::take(&mut self.blanked_next));
                 self.record((pos, len, SectorStatus::Finished))?;
             }
+            PatchItem::Blanked { units } => self.blanked_next = units,
             PatchItem::NonTrimmed { pos, len } => {
                 self.record((pos, len, SectorStatus::NonTrimmed))?;
             }
@@ -379,6 +398,7 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
         self.republish(true);
         Ok(PatchSummary {
             stats: self.map.stats(),
+            blanked: self.map.blanked(),
         })
     }
 }
@@ -1761,6 +1781,7 @@ fn patch_linked(
     // snapshot lets producer callbacks read consumer effects. Disown taken
     // BEFORE the move so abandoned teardown can still stop a stale mapfile write.
     let map_disown = map.disown_handle();
+    let prior_blanked = map.blanked();
     let (mut sink, shared) = PatchSink::new(
         path,
         map,
@@ -1855,11 +1876,15 @@ fn patch_linked(
     let mut finish_result = super::finish_bounded_disowning(pipe, &finish_halt, &map_disown);
     super::note_hung_output(&finish_result, halt);
     if let Some(stats) = super::saved_at_stop(&finish_result, &finish_halt, &map_disown) {
-        finish_result = Ok(PatchSummary { stats });
+        finish_result = Ok(PatchSummary {
+            stats,
+            blanked: prior_blanked,
+        });
         state.halted = true;
     }
     let summary = settle(run_result, finish_result, consumer_failed)?;
     halt.note_retryable(summary.stats.less(&state.outside).bytes_retryable);
+    halt.note_blanked(summary.blanked);
     // `close` published the final state: end the pass's bar on it.
     if work_total > 0 && !state.halted && !state.wedged_exit {
         let title = super::progress_title(disc, main_title);

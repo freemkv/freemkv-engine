@@ -303,6 +303,10 @@ pub struct Mapfile {
     /// Whether the image holds raw (`true`) or decrypted (`false`) sectors, `# freemkv-raw:`.
     /// `None` = unknown (written before the stamp existed): a resume cannot prove its mode.
     raw: Option<bool>,
+    /// Units of 6144 bytes that could not be decrypted and are not usable in the image,
+    /// `# freemkv-blanked:`. Their sectors are Finished: no later pass reads them, and only a
+    /// fresh copy can change this.
+    blanked: u64,
     /// Raised through a [`MapfileDisown`] handle when this mapfile's owner
     /// has been abandoned; once set, no further write reaches the path. See
     /// [`MapfileDisown`].
@@ -369,6 +373,7 @@ impl Mapfile {
             legacy_keyfps: Vec::new(),
             scope: None,
             raw: None,
+            blanked: 0,
             disowned: Arc::new(AtomicBool::new(false)),
             listed_as: OnceLock::new(),
             saved: Arc::default(),
@@ -395,6 +400,7 @@ impl Mapfile {
         let mut legacy = LegacyIdentity::default();
         let mut scope: Option<Vec<(u64, u64)>> = None;
         let mut raw: Option<bool> = None;
+        let mut blanked = 0u64;
         for line in bytes.split(|&b| b == b'\n') {
             if line.len() > MAX_ODD_LINE_BYTES && std::str::from_utf8(line).is_err() {
                 return Err(invalid("too_large"));
@@ -434,6 +440,10 @@ impl Mapfile {
                         "0" => false,
                         _ => return Err(invalid("raw")),
                     });
+                }
+                // A damaged count still says there were some: the image is not refused over it.
+                if let Some(n) = rest.strip_prefix("freemkv-blanked:") {
+                    blanked = n.trim().parse().unwrap_or(1);
                 }
                 // Like the identity headers, a malformed scope is refused: dropping it
                 // would present a partial image as a whole-disc one.
@@ -546,6 +556,7 @@ impl Mapfile {
             legacy_keyfps: legacy.keyfps,
             scope,
             raw,
+            blanked,
             disowned: Arc::new(AtomicBool::new(false)),
             listed_as: OnceLock::new(),
             saved: Arc::default(),
@@ -721,6 +732,18 @@ impl Mapfile {
     pub(crate) fn set_raw(&mut self, raw: bool) {
         if self.raw != Some(raw) {
             self.raw = Some(raw);
+            self.dirty = true;
+        }
+    }
+
+    // Units of the image that could not be decrypted (see the field).
+    pub(crate) fn blanked(&self) -> u64 {
+        self.blanked
+    }
+
+    pub(crate) fn add_blanked(&mut self, units: u64) {
+        if units > 0 {
+            self.blanked = self.blanked.saturating_add(units);
             self.dirty = true;
         }
     }
@@ -1023,6 +1046,9 @@ impl Mapfile {
                 }
                 if let Some(raw) = self.raw {
                     writeln!(w, "# freemkv-raw: {}", u8::from(raw))?;
+                }
+                if self.blanked > 0 {
+                    writeln!(w, "# freemkv-blanked: {}", self.blanked)?;
                 }
                 writeln!(w, "# Current pos / status / pass / pass_time")?;
                 writeln!(w, "0x000000000  ?  1  0")?;

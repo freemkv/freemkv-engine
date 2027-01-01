@@ -59,6 +59,7 @@ fn the_wedged_threshold_is_reported_not_enforced() {
     let mut state = patch::PatchLoopState::new(0, patch::initial_batch_of(&o), 4096);
     let summary = patch::PatchSummary {
         stats: mapfile::MapStats::default(),
+        blanked: 0,
     };
     let outcome_of = |state: &patch::PatchLoopState| {
         patch::build_outcome(

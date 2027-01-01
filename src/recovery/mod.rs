@@ -39,9 +39,9 @@ fn setup_fault(e: Error, halt: &EngineHalt<'_>) -> Error {
     }
 }
 
-/// The decrypting readers' on-arrival loud stop: a READ unit no held key opens (KU §2.4:
-/// "No held key opens U → loud stop: E7022 (title) or E7032 (image or folder)"). Fatal in
-/// every pass: never retried, skipped, zero-filled or counted as damage.
+/// A read refused because no held key opens it: E7022, or E7032 from a reader that stops on one.
+/// The image passes' own reader does not: it blanks such a unit and counts it (see
+/// [`mapfile::Mapfile::blanked`]). Fatal in every pass: never retried, skipped or counted as damage.
 pub(crate) fn is_key_stop(err: &Error) -> bool {
     matches!(err, Error::NoDiscKey { .. } | Error::WholeDiscKeyMissing)
 }
@@ -286,14 +286,17 @@ pub(crate) fn copy_titled(
             // No pass runs to compare the disc with the image, so it is done here; an unanswered
             // check leaves the result as it was.
             patch::refuse_another_disc(path, &map, reader, halt, false)?;
-            return Ok(CopyResult::new(
+            halt.note_blanked(map.blanked());
+            let mut result = CopyResult::new(
                 disc_size,
                 stats.bytes_good,
                 stats.bytes_unreadable,
                 0,
                 0,
                 false,
-            ));
+            );
+            result.complete &= map.blanked() == 0;
+            return Ok(result);
         }
         if !covers_disc {
             // Mapfile capacity != disc capacity: force a full (non-resume) sweep so
@@ -336,6 +339,7 @@ pub(crate) fn copy_titled(
                  (retryable=0, nontried=0) — returning terminal result",
             );
             patch::refuse_another_disc(path, &map, reader, halt, false)?;
+            halt.note_blanked(map.blanked());
             return Ok(CopyResult::new(
                 disc_size,
                 stats.bytes_good,
@@ -353,6 +357,7 @@ pub(crate) fn copy_titled(
             bad_bytes,
         );
         patch::refuse_another_disc(path, &map, reader, halt, false)?;
+        halt.note_blanked(map.blanked());
         return Ok(CopyResult::new(
             disc_size,
             stats.bytes_good,
@@ -821,14 +826,16 @@ fn patch_internal(
             "Patch completed"
         );
     }
-    Ok(CopyResult::new(
+    let mut result = CopyResult::new(
         pr.bytes_total,
         pr.bytes_good,
         pr.bytes_unreadable,
         pr.bytes_pending,
         pr.bytes_recovered_this_pass,
         pr.halted,
-    ))
+    );
+    result.complete &= halt.blanked() == 0;
+    Ok(result)
 }
 
 /// Pass 1 of a multipass rip: walk the disc forward, write every readable
@@ -1526,6 +1533,7 @@ fn sweep_linked(
     // `map_disown` is taken BEFORE `map` moves into the sink: it's the only way left
     // to stop an abandoned consumer writing a stale mapfile over a resumed pass.
     let map_disown = map.disown_handle();
+    let prior_blanked = map.blanked();
     let (mut sink, prog_rx) = SweepSink::new(file, map, is_regular);
     if fresh {
         sink.image_is_fresh();
@@ -1601,6 +1609,9 @@ fn sweep_linked(
     // SPEED a DVD sweeps riplocked. The damage branch below also re-asserts it later.
     reader.set_speed(0xFFFF);
 
+    // The reader's running count of units it could not decrypt, as last sent on.
+    let mut blanked_seen = reader.blanked_units();
+
     'outer: for (region_pos, region_size) in regions {
         // Snap to whole sectors before the range becomes a cursor: mapfile ranges
         // are BYTE ranges (ddrescue `-b 512` interop), and an unaligned offset
@@ -1668,6 +1679,15 @@ fn sweep_linked(
                     // (stale bytes, which `require_full_read` never lets out).
                     let mut send_buf = std::mem::replace(&mut buf, pool.take());
                     send_buf.truncate(block_bytes as usize);
+                    let blanked = reader.blanked_units();
+                    let units = blanked.saturating_sub(blanked_seen);
+                    blanked_seen = blanked;
+                    if units > 0
+                        && let Err(e) = send(WorkItem::Blanked { units })
+                    {
+                        (halt_requested, producer_err) = (e.is_none(), e);
+                        break 'outer;
+                    }
                     if let Err(e) = send(WorkItem::Good { pos, buf: send_buf }) {
                         (halt_requested, producer_err) = (e.is_none(), e);
                         break 'outer;
@@ -1925,6 +1945,7 @@ fn sweep_linked(
         Some(stats) => sweep::ConsumerSummary {
             stats,
             cut_short: true,
+            blanked: prior_blanked,
         },
         None => summary?,
     };
@@ -1933,6 +1954,7 @@ fn sweep_linked(
 
     let stats = summary.stats.less(&outside);
     halt.note_retryable(stats.bytes_retryable);
+    halt.note_blanked(summary.blanked);
     tracing::debug!(
         target: "freemkv::disc",
         phase = "sweep_done",
@@ -1964,14 +1986,16 @@ fn sweep_linked(
         copy_elapsed_ms = copy_t0.elapsed().as_millis() as u64,
         "Pass 1 complete"
     );
-    Ok(CopyResult::new(
+    let mut result = CopyResult::new(
         total_bytes,
         stats.bytes_good,
         stats.bytes_unreadable,
         stats.bytes_pending,
         0,
         halt_requested,
-    ))
+    );
+    result.complete &= summary.blanked == 0;
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -1996,8 +2020,8 @@ pub struct CopyResult {
     /// Nothing pending AND nothing permanently lost AND not interrupted, as
     /// [`CopyResult::new`] derives it from the counts. May be narrowed after that, never
     /// widened: also false when a staged rip's titles miss sectors outside its scope (or that
-    /// cannot be told), or when the recovery it belongs to is incomplete. Read it; do not work
-    /// it out again from the counts.
+    /// cannot be told), when units that could not be decrypted are not usable in the image, or
+    /// when the recovery it belongs to is incomplete. Read it; do not work it out from the counts.
     pub complete: bool,
     pub halted: bool,
 }

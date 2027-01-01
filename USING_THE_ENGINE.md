@@ -289,10 +289,13 @@ Three of those decide which result page you show, and they are not
 interchangeable:
 
 * `mp.complete` — the rip actually finished (nothing unreadable, nothing
-  pending, not halted, not aborted). This is the ONLY "done" test; a run that
-  merely used up `max_passes` is not complete. For an MKV deliverable it also
-  counts damage outside the ripped titles, which stays retryable when no patch
-  pass tried it. The titles themselves are whole when `mp.lost_bytes == 0`, the
+  pending, nothing left undecrypted, not halted, not aborted). This is the ONLY
+  "done" test; a run that merely used up `max_passes` is not complete. Units
+  that could not be decrypted are not usable in the image: the sink gets one
+  warning with their number, another pass does not read them again, and only a
+  fresh copy can change it. For an MKV deliverable it also counts damage outside
+  the ripped titles, which stays retryable when no patch pass tried it. The
+  titles themselves are whole when `mp.lost_bytes == 0`, the
   run was not halted, wedged or aborted, and
   `ensure_titles_staged(path, &disc, &titles)` passes.
 * `mp.halted` — the user pressed Stop. Resume from the mapfile whenever they

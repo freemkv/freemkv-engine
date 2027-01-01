@@ -35,6 +35,8 @@ pub struct EngineHalt<'a> {
     output_hung: AtomicBool,
     // Damage the last pass left retryable: neither pass result splits it from unread bytes.
     retryable: AtomicU64,
+    // Undecryptable units in the image, as last reported.
+    blanked: AtomicU64,
 }
 
 impl std::fmt::Debug for EngineHalt<'_> {
@@ -49,6 +51,7 @@ impl std::fmt::Debug for EngineHalt<'_> {
             .field("wedged", &self.wedged)
             .field("output_hung", &self.output_hung)
             .field("retryable", &self.retryable)
+            .field("blanked", &self.blanked)
             .finish()
     }
 }
@@ -66,6 +69,7 @@ impl EngineHalt<'static> {
             wedged: AtomicBool::new(false),
             output_hung: AtomicBool::new(false),
             retryable: AtomicU64::new(0),
+            blanked: AtomicU64::new(0),
         }
     }
 
@@ -81,6 +85,7 @@ impl EngineHalt<'static> {
             wedged: AtomicBool::new(false),
             output_hung: AtomicBool::new(false),
             retryable: AtomicU64::new(0),
+            blanked: AtomicU64::new(0),
         }
     }
 }
@@ -101,6 +106,7 @@ impl<'a> EngineHalt<'a> {
             wedged: self.wedged,
             output_hung: self.output_hung,
             retryable: self.retryable,
+            blanked: self.blanked,
         }
     }
 
@@ -170,6 +176,27 @@ impl<'a> EngineHalt<'a> {
 
     pub(crate) fn retryable(&self) -> u64 {
         self.retryable.load(Ordering::Acquire)
+    }
+
+    // The image's undecryptable units after a pass. Says so to the user, once per run unless more
+    // are found.
+    pub(crate) fn note_blanked(&self, units: u64) {
+        if units <= self.blanked.swap(units, Ordering::AcqRel) {
+            return;
+        }
+        let line = format!(
+            "{units} unit(s) of 6144 bytes could not be decrypted (no held key opens them, or the \
+             data read is damaged) and are not usable in the image: it is kept but not complete; \
+             a fresh copy, not another pass, is what can change it"
+        );
+        tracing::warn!(target: "freemkv::disc", units, "{line}");
+        if let Some(sink) = self.sink {
+            sink.log(crate::sink::Level::Warn, &line);
+        }
+    }
+
+    pub(crate) fn blanked(&self) -> u64 {
+        self.blanked.load(Ordering::Acquire)
     }
 
     /// The caller's op token (a private, never-cancelled one for a legacy entry).

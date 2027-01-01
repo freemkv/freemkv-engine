@@ -704,7 +704,8 @@ pub struct MultipassResult {
     pub wedged: bool,
     /// True when the image ended with zero unreadable and zero pending bytes (the whole disc,
     /// or a staged image's scope), no ripped title has unread or damaged sectors, even outside
-    /// that scope, and the run was neither halted nor aborted for loss.
+    /// that scope, no unit was left unusable because it could not be decrypted, and the run was
+    /// neither halted nor aborted for loss.
     /// NOT narrowed to the ripped titles by [`MultipassOpts::is_iso_output`].
     pub complete: bool,
 }
@@ -1573,14 +1574,17 @@ pub(crate) fn recover(
     let aborted_for_loss = verdict.aborts;
     // A loss reported in bytes only is scored by its sectors; an aborting NaN (an untrustworthy
     // record, or a loss that cannot be timed) is Serious, even with no sector counted.
+    // Undecryptable units are damage to score, though no pass can recover them.
+    let bad_sectors = bad_sectors.saturating_add(halt.blanked().saturating_mul(3));
     let severity = match (verdict.lost_ms.is_nan(), verdict.aborts) {
         (true, true) => crate::DamageSeverity::Serious,
         (true, false) => classify_damage(bad_sectors, 0.0),
         (false, _) => classify_damage(bad_sectors, verdict.lost_ms),
     };
     let main_lost_ms = verdict.lost_ms;
-    let complete =
-        recovery_is_complete(aborted_for_loss, unreadable_bytes, pending_bytes) && titles_read;
+    let complete = recovery_is_complete(aborted_for_loss, unreadable_bytes, pending_bytes)
+        && titles_read
+        && halt.blanked() == 0;
 
     Ok(MultipassResult {
         unreadable_bytes,
@@ -1690,6 +1694,8 @@ fn single_pass(
         0 => missing.map_or(1, |b| b / SECTOR_BYTES),
         n => n,
     };
+    // Undecryptable units are damage to score, though no pass can recover them.
+    let bad_sectors = bad_sectors.saturating_add(halt.blanked().saturating_mul(3));
     Ok(MultipassResult {
         unreadable_bytes: cr.bytes_unreadable,
         pending_bytes: cr.bytes_pending,

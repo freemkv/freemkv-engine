@@ -183,6 +183,11 @@ pub(super) trait RecoverySink {
     /// `Ok` is not a durability promise: on a halt the span may go unwritten
     /// (the mapfile keeps it bad) while the chain winds down Halted.
     fn recovered(&mut self, pos: u64, buf: &[u8]) -> Result<(), Error>;
+
+    /// The read about to be `recovered` holds `units` units that could not be decrypted.
+    fn blanked(&mut self, _units: u64) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// What a pass reads through: a sector source that may widen reads to whole units.
@@ -191,11 +196,20 @@ pub(super) trait PatchReader: SectorSource {
     fn unit_block_end(&self, _start: u64, end: u64) -> u64 {
         end
     }
+
+    /// Units the reads so far could not decrypt.
+    fn blanked_units(&self) -> u64 {
+        0
+    }
 }
 
 impl PatchReader for super::whole_disc::WholeDiscReader<'_> {
     fn unit_block_end(&self, start: u64, end: u64) -> u64 {
         libfreemkv::whole_disc::UnitAligned::unit_block_end(self, start, end)
+    }
+
+    fn blanked_units(&self) -> u64 {
+        super::whole_disc::WholeDiscReader::blanked_units(self)
     }
 }
 
@@ -482,6 +496,7 @@ fn read_span_as(
     }
     let recovery = params.timeout.recovery();
     let read_started = (ctx.now)();
+    let blanked_before = ctx.reader.blanked_units();
     let read = recovery_read(ctx.reader, lba, count, buf, recovery, params.fua);
     let change = match &read {
         Err(e) if super::read_error::medium_changed(e) => {
@@ -504,14 +519,18 @@ fn read_span_as(
     };
     let hit = match read {
         Ok(n) if n == bytes && !commit => ReadHit::Good,
-        Ok(n) if n == bytes => match ctx.sink.recovered(pos, &buf[..bytes]) {
-            Ok(()) => ReadHit::Good,
-            // The span was read but cannot be written: stop reading into a dead sink.
-            Err(e) => {
-                ctx.fatal = Some(e);
-                ReadHit::Fatal
+        Ok(n) if n == bytes => {
+            let units = ctx.reader.blanked_units().saturating_sub(blanked_before);
+            let noted = ctx.sink.blanked(units);
+            match noted.and_then(|()| ctx.sink.recovered(pos, &buf[..bytes])) {
+                Ok(()) => ReadHit::Good,
+                // The span was read but cannot be written: stop reading into a dead sink.
+                Err(e) => {
+                    ctx.fatal = Some(e);
+                    ReadHit::Fatal
+                }
             }
-        },
+        }
         // A short transfer is a failed read, not partial recovery: `buf` is reused
         // across reads, so committing buf[..bytes] here would hand the sink a
         // previous span's tail. Should be unreachable; kept as a defensive check.
