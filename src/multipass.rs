@@ -597,9 +597,13 @@ pub(crate) fn titles_missing(
     #[cfg(test)]
     TITLES_READS.with(|n| n.set(n.get() + 1));
     let map = Mapfile::load(map_path).ok()?;
-    let bad = map.ranges_with(&bad_sector_statuses());
     let empty = libfreemkv::DiscTitle::empty();
-    let titles = measured_titles(disc, job, &empty);
+    Some(missing_in(&map, &measured_titles(disc, job, &empty)))
+}
+
+// The unread or damaged bytes of `titles` in `map`, summed per title.
+fn missing_in(map: &Mapfile, titles: &[&libfreemkv::DiscTitle]) -> u64 {
+    let bad = map.ranges_with(&bad_sector_statuses());
     // A title with no extents cannot be placed: any recorded damage may be its own.
     let recorded = || {
         let damage = map.ranges_with(&crate::recovery::mapfile::damage_sector_statuses());
@@ -609,7 +613,7 @@ pub(crate) fn titles_missing(
         true => recorded(),
         false => libfreemkv::disc::bytes_bad_in_title(t, &bad),
     });
-    Some(missing.fold(0, u64::saturating_add))
+    missing.fold(0, u64::saturating_add)
 }
 
 // [`measured_scope_bad`] over every measured title: `None` if any is unscopable. ISO scope is
@@ -1373,11 +1377,7 @@ pub(crate) fn recover(
                     }
                 }
                 // A scope narrower than its titles must not hide what they miss.
-                let damage = map.ranges_with(&bad_sector_statuses());
-                let missing = titles
-                    .iter()
-                    .map(|t| libfreemkv::disc::bytes_bad_in_title(t, &damage))
-                    .fold(verdict.lost_bytes, u64::max);
+                let missing = missing_in(&map, &titles).max(verdict.lost_bytes);
                 let titles_read = missing == 0;
                 // What the titles miss outside the scope is not in `stats`.
                 let bad_sectors = match end_of_recovery_bad_sectors(&stats) {
