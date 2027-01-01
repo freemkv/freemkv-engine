@@ -33,8 +33,8 @@ pub(crate) struct ReadCtx {
     /// Number of sectors per read attempt. Scales the damage-jump
     /// distance, so a jump clears a whole multiple of the read size.
     pub(crate) batch: u16,
-    /// Successful reads since the last failure. Resets to 0 on failure.
-    /// Used by callers to drive damage-zone exit / speed restoration.
+    /// Successful reads since the last failure. Resets to 0 on failure. [`Self::on_success`] ends
+    /// the damage zone at [`ZONE_EXIT_GOOD_READS`].
     pub(crate) consecutive_good: u64,
     /// Failed reads since the last success. Resets to 0 on success.
     /// Drives long-pause escalation on persistent failure.
@@ -42,9 +42,9 @@ pub(crate) struct ReadCtx {
     /// Multiplier applied to damage-jump distance. Doubles each jump,
     /// resets to 1 after [`ZONE_EXIT_GOOD_READS`] consecutive good reads.
     pub(crate) jump_multiplier: u64,
-    /// NOT_READY retries used so far for the current LBA. Reset to 0 once the
-    /// position moves on (a success, or a NOT_READY past its budget) and on any
-    /// other response.
+    /// NOT_READY retries used so far for the current LBA. Reset to 0 once the position moves on (a
+    /// success, or a NOT_READY past its budget) and by a bridge-degradation reply. A "no disc" reply
+    /// leaves it: the two could otherwise restart each other without end.
     pub(crate) not_ready_retries: u32,
     /// "No disc in the drive" retries used in this run of them, apart from NOT READY's: a bad
     /// sector's retries must not use up a missing disc's.
@@ -84,9 +84,9 @@ pub(crate) struct ReadCtx {
     pub(crate) zones_entered: u64,
     /// Count of damage-jumps executed during this sweep.
     pub(crate) jumps_taken: u64,
-    /// True between "first error after a clean period" and "16 consecutive
-    /// good reads after the last error in the cluster." Used to count
-    /// zone entries and to bound zone_reads accurately.
+    /// True from the first error after a clean period until [`ZONE_EXIT_GOOD_READS`] good reads in
+    /// a row. Each entry is counted once in `zones_entered`; the sweep runs the drive at its lowest
+    /// speed inside one.
     pub(crate) in_damage_zone: bool,
     /// Count of failures this pass inside a long failure streak — the `consecutive_failures >=
     /// CONSECUTIVE_FAIL_LONG_PAUSE_THRESHOLD` branch of the pause selection, whose pause is
@@ -361,6 +361,7 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     {
         ctx.bridge_degradation_count += 1;
         ctx.absent_run = 0;
+        ctx.not_ready_retries = 0;
         return ReadAction::Retry {
             pause_secs: BRIDGE_DEGRADATION_PAUSE_SECS,
         };
