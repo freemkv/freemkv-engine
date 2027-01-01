@@ -421,7 +421,9 @@ fn lookup_using(
         };
         if let Some(best) = pick_best(&variant, results, prefer_tv, &years) {
             // Confidence also requires every explicit label year to agree.
-            if year_matches(best.year, &years) && norm(&best.title) == norm(&variant) {
+            if norm(&best.title) == norm(&variant)
+                && is_confident_match(label, &best.title, best.year)
+            {
                 return Ok(Some(best));
             }
             if fallback.is_none() {
@@ -459,12 +461,15 @@ fn norm(s: &str) -> String {
 /// Is the resolved `title`/`year` a CONFIDENT match for the disc `label`?
 ///
 /// Requires a nonzero year agreeing with every parenthesized four-digit year in the RAW label,
-/// and an exact normalized title match to its cleaned label or a progressively-trimmed variant
-/// that [`lookup`] searches. Conflicting explicit years are never confident. Non-confident
+/// and an exact normalized title match to its cleaned label or a variant with only certain
+/// packaging words trimmed. Conflicting explicit years are never confident. Non-confident
 /// matches (or those overwriting an existing file) are held for operator review.
 pub fn is_confident_match(label: &str, title: &str, year: u16) -> bool {
     let (_, years) = strip_paren_year(label);
-    year_matches(year, &years) && query_variants(label).iter().any(|v| norm(v) == norm(title))
+    year_matches(year, &years)
+        && peeled_variants(label, true)
+            .iter()
+            .any(|v| norm(v) == norm(title))
 }
 
 fn year_matches(year: u16, explicit_years: &[u16]) -> bool {
@@ -658,6 +663,11 @@ fn strip_paren_year(s: &str) -> (String, Vec<u16>) {
 /// a parenthesized release year (see `strip_paren_year`), and peels a trailing
 /// season marker ("Season 5") so a series disc resolves to the show title.
 pub fn clean_title(label: &str) -> String {
+    clean_label(label, true)
+}
+
+// [`clean_title`], keeping a trailing season marker unless `peel_season`.
+fn clean_label(label: &str, peel_season: bool) -> String {
     let s = label.replace(['_', '-'], " ");
     let s = strip_paren_year(&s).0;
 
@@ -693,7 +703,10 @@ pub fn clean_title(label: &str) -> String {
         // resolves to the base show title, only when no format suffix
         // matched this round — the two peels interleave across the loop.
         if next.is_none() {
-            next = strip_trailing_season(trimmed).or_else(|| strip_trailing_disc(trimmed));
+            next = peel_season
+                .then(|| strip_trailing_season(trimmed))
+                .flatten()
+                .or_else(|| strip_trailing_disc(trimmed));
         }
         match next {
             Some(rest) => clipped = rest,
@@ -860,6 +873,10 @@ const FORMAT_WORDS: &[&str] = &[
     "bd", "bdrom", "uhd", "4k", "hd", "sd", "dvd", "bluray", "video",
 ];
 
+// Edition and format codes that are junk in an all-caps label too, where any short word looks
+// like a code. Capitals only: "se" is a word.
+const PACKAGING_CODES: &[&str] = &["ue", "se", "ee", "ce", "edc", "ntsc"];
+
 /// Is `s` (lowercased) composed only of roman-numeral letters? Used only to
 /// PREVENT trimming a trailing roman numeral ("Rocky II"): a false positive on
 /// a real word like "mix" merely keeps that token, which is always safe.
@@ -872,7 +889,7 @@ fn is_roman_numeral(s: &str) -> bool {
 // May this TRAILING token be safely peeled off a disc label? Edition/region/ format words and
 // obvious codes — but NEVER a bare number or roman numeral, which are sequel markers ("Alien
 // 3", "Rocky II").
-fn is_trailing_junk(tok: &str) -> bool {
+fn is_known_junk(tok: &str) -> bool {
     if tok.is_empty() {
         return false;
     }
@@ -896,33 +913,58 @@ fn is_trailing_junk(tok: &str) -> bool {
     if has_alpha && has_digit {
         return true;
     }
-    // Short all-caps abbreviation (not roman numeral): UE, SE, EDC, WW. Case
-    // is preserved here since variants are peeled BEFORE `clean_title`
-    // title-cases, so "UE" (junk) stays distinguishable from "Us" (real title).
-    tok.len() <= 4 && tok.chars().all(|c| c.is_ascii_uppercase())
+    // A known code, in capitals (lower case is a word).
+    tok.chars().all(|c| c.is_ascii_uppercase()) && PACKAGING_CODES.contains(&low.as_str())
 }
 
-// Progressively-trimmed TMDB query variants for a disc `label`, most specific first. Variant 0
-// is `clean_title(label)`; each next variant peels one more junk-shaped trailing token
-// (`is_trailing_junk`).
+// Junk by its look: also any short all-caps abbreviation, which says nothing in a label that is
+// all capitals. Variants are peeled BEFORE `clean_title` changes the case.
+fn is_trailing_junk(tok: &str) -> bool {
+    is_known_junk(tok)
+        || (!tok.is_empty()
+            && tok.len() <= 4
+            && tok.chars().all(|c| c.is_ascii_uppercase())
+            && !is_roman_numeral(&tok.to_lowercase()))
+}
+
+// Progressively-trimmed TMDB query variants for a disc `label`, most specific first: the cleaned
+// label, with its season marker before without; each step then peels one more junk-shaped
+// trailing token (`is_trailing_junk`).
 fn query_variants(label: &str) -> Vec<String> {
+    peeled_variants(label, false)
+}
+
+// [`query_variants`]; `sure`: only those whose peeled tokens are certainly not title words.
+fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
     const MAX_QUERY_VARIANTS: usize = 5;
     // Same separator/year normalization clean_title applies, but WITHOUT the
     // case folding, so junk detection keeps the label's original casing.
     let base = label.replace(['_', '-'], " ");
     let base = strip_paren_year(&base).0;
     let toks: Vec<&str> = base.split_whitespace().collect();
+    // Capitals tell a code from a word only in a label that also has small letters.
+    let caps_label = !base.chars().any(char::is_lowercase);
+    let is_junk = |tok: &str| match sure && caps_label {
+        true => is_known_junk(tok),
+        false => is_trailing_junk(tok),
+    };
     let mut variants: Vec<String> = Vec::new();
     let mut end = toks.len();
     loop {
-        let q = clean_title(&toks[..end].join(" "));
+        let joined = toks[..end].join(" ");
+        let q = clean_label(&joined, true);
         // Decide from the tokens clean_title kept, not the raw last one it may
         // have already stripped (e.g. "disc 2").
         let kept = q.split_whitespace().count().min(end);
-        if !q.is_empty() && !variants.iter().any(|v| v == &q) {
-            variants.push(q);
+        if !q.is_empty() {
+            // "Open Season 2" is a film: ask for the title with its marker before without.
+            for variant in [clean_label(&joined, false), q] {
+                if !variants.contains(&variant) {
+                    variants.push(variant);
+                }
+            }
         }
-        if variants.len() >= MAX_QUERY_VARIANTS || kept <= 1 || !is_trailing_junk(toks[kept - 1]) {
+        if variants.len() >= MAX_QUERY_VARIANTS || kept <= 1 || !is_junk(toks[kept - 1]) {
             break;
         }
         end = kept - 1;

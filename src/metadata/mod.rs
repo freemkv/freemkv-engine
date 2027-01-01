@@ -75,15 +75,19 @@ pub struct MediaMetadata {
 
 impl MediaMetadata {
     /// Each field from the first source that has it: `operator` > `tmdb` > `labels` > none.
-    /// Kind is the operator's; else TV when TMDB says TV or any label names a season (a TV
-    /// disc TMDB mismatched to a film stays TV); else TMDB's; else none. Season and disc read
-    /// the first label that names one, only for TV. A Movie carries no season, disc or first
-    /// episode, so an operator Movie overrides a season-marked label. Title and year never
-    /// come from labels. Pass `tmdb: None` when there is no match.
+    /// Kind is the operator's; else TV when TMDB says TV or any label names a season (a TV disc
+    /// TMDB mismatched to a film stays TV, unless the film's title has that season marker); else
+    /// TMDB's; else none. Season and disc read the first label that names one, only for TV. A
+    /// Movie carries no season, disc or first episode, so an operator Movie overrides a
+    /// season-marked label. Title and year never come from labels. `tmdb: None` is no match.
     pub fn resolve(operator: &Self, tmdb: Option<&Self>, labels: &[&str]) -> Self {
         let matched = tmdb.cloned().unwrap_or_default();
         let label = |read: fn(&str) -> Option<u16>| labels.iter().find_map(|label| read(label));
-        let label_tv = label(tmdb::season_from_label).is_some();
+        let label_season = label(tmdb::season_from_label);
+        // A film whose own title ends in the marker ("Open Season 2") is no TV disc.
+        let film_title = matched.kind == Some(MediaKind::Movie)
+            && tmdb::season_from_label(&matched.title) == label_season;
+        let label_tv = label_season.is_some() && !film_title;
         let kind = operator.kind.or_else(|| {
             if matched.kind == Some(MediaKind::Tv) || label_tv {
                 Some(MediaKind::Tv)
