@@ -206,8 +206,7 @@ pub fn resolve_loose_clip(
     };
     // A folder that is not a readable disc looks up nothing: a clear clip still opens, an
     // encrypted one refuses E7022 in `input()`. A scan that fails on an OS read error (EIO,
-    // EACCES), a file changed under the scan and a Stop surface: the scan runs under the run's
-    // halt.
+    // EACCES) or a changed file, or is stopped (it runs under the run's halt), surfaces.
     let src = crate::ImageSource::Dir(root.clone());
     let scanned = match crate::image::scan_image_halted(&src, halt) {
         Ok((disc, _)) if !disc.needs_key_lookup() => {
