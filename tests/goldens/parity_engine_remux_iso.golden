@@ -1,6 +1,6 @@
 main report = completed=true bytes=51200 errors=0 lost=0 streams=1 replaced=false tracks=1 cue=Some(119.25)
-main file = 56371 bytes sha256:b8baef6fa96f4d2a84ec90b4599e9252
+main file = 56392 bytes sha256:3253307a316ebcd513b3da5be209e3a0
 again-refused refused = E9084
 replace-title1 report = completed=true bytes=51200 errors=0 lost=0 streams=1 replaced=true tracks=1 cue=Some(119.25)
-replace-title1 file = 56371 bytes sha256:69400c8944de60d6eac967abea36ad15
+replace-title1 file = 56392 bytes sha256:ab277d3e52ee7b24caa17ff5103b425c
 bad-title refused = E6005
