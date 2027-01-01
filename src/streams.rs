@@ -767,9 +767,9 @@ fn bib_to_terminologic(code: &str) -> Option<&'static str> {
     })
 }
 
-// English names isolang lacks, as it knows one name per language: the other names of the ISO
-// 639-2 code list, and usual ones ("Greek", "Farsi"). Also names it gives first to a language
-// with no ISO 639-2 code, while discs carry the other ("Konkani" is `kok`, not `knn`).
+// English names isolang lacks, as it knows one per language: the other plain names of the ISO
+// 639-2 list (no comma, bracket or group of languages), and usual ones ("Greek", "Farsi"). Also
+// names it gives first to a language with no ISO 639-2 code ("Konkani" is `kok`, not `knn`).
 fn everyday_name(name: &str) -> Option<&'static str> {
     Some(match name {
         "greek" => "ell",
@@ -793,6 +793,49 @@ fn everyday_name(name: &str) -> Option<&'static str> {
         "fang" => "fan",
         "konkani" => "kok",
         "marwari" => "mwr",
+        "adygei" => "ady",
+        "mapuche" => "arn",
+        "asturleonese" | "bable" | "leonese" => "ast",
+        "bedawiyet" => "bej",
+        "edo" => "bin",
+        "blin" => "byn",
+        "dene suline" => "chp",
+        "church slavonic" | "old bulgarian" | "old church slavonic" | "old slavonic" => "chu",
+        "crimean turkish" => "crh",
+        "tlicho" => "dgr",
+        "divehi" | "maldivian" => "div",
+        "pilipino" => "fil",
+        "gaelic" => "gla",
+        "alemannic" | "alsatian" => "gsw",
+        "gwich'in" => "gwi",
+        "mong" => "hmn",
+        "nuosu" => "iii",
+        "occidental" => "ile",
+        "jingpho" => "kac",
+        "greenlandic" => "kal",
+        "central khmer" => "khm",
+        "sakan" => "kho",
+        "gikuyu" => "kik",
+        "kwanyama" => "kua",
+        "limburger" | "limburgish" => "lim",
+        "letzeburgesch" => "ltz",
+        "micmac" => "mic",
+        "navaho" => "nav",
+        "low saxon" => "nds",
+        "nepal bhasa" | "newar" => "new",
+        "northern sotho" | "sepedi" => "nso",
+        "classical nepal bhasa" | "old newari" => "nwc",
+        "chewa" | "chichewa" => "nya",
+        "ossetic" => "oss",
+        "kapampangan" => "pam",
+        "cook islands maori" => "rar",
+        "aromanian" | "arumanian" => "rup",
+        "tlhingan-hol" => "tlh",
+        "wolaitta" => "wal",
+        "oirat" => "xal",
+        "bliss" | "blissymbolics" => "zbl",
+        "chuang" => "zha",
+        "dimili" | "kirdki" | "zazaki" => "zza",
         _ => return None,
     })
 }
