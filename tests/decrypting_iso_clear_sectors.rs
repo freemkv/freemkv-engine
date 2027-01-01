@@ -119,6 +119,14 @@ impl libfreemkv::sector::SectorSource for MemDisc {
         }
         let at = lba as usize * SECTOR;
         let n = count as usize * SECTOR;
+        if at + n > self.image.len() {
+            // As an image file does: the library probes the last sectors for a backup anchor.
+            return Err(Error::ImageEndsBeforeRead {
+                lba,
+                have: self.image.len() as u64,
+                want: (at + n) as u64,
+            });
+        }
         buf[..n].copy_from_slice(&self.image[at..at + n]);
         Ok(n)
     }
