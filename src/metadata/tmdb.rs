@@ -69,14 +69,13 @@ impl<'a> Client<'a> {
     /// Whether TMDB accepts the API key.
     pub fn check_key(&self) -> Result<(), Problem> {
         self.problem.set(None);
-        let url = format!(
-            "{}/3/configuration?api_key={}",
-            api_base(),
-            urlencoded(self.api_key)
-        );
+        let url = api_url("configuration", self.api_key);
         let reply = fetch_url_checked(&url, "configuration", self);
         let _ = shaped(reply, self, |json| json["images"].is_object());
         self.problem().map_or(Ok(()), Err)
+    }
+    fn warn(&self, said: &str) {
+        self.sink.log(crate::Level::Warn, said);
     }
     /// Why a request of the last call failed; `None` when TMDB answered them all, so an
     /// empty result really is "no match". With an empty API key only [`Self::check_key`] asks
@@ -171,16 +170,17 @@ fn api_base() -> String {
         .unwrap_or_else(|| "https://api.themoviedb.org".to_string())
 }
 
-// Build the `search/multi` URL. Both `api_key` and `query` are percent-encoded:
-// a stray space/&/#/= in a copy-pasted key would otherwise yield a malformed
-// or silently-wrong URL, and `query` is untrusted disc-label content.
+// The URL of one API method. The key is percent-encoded: a stray space/&/#/= in a copy-pasted
+// one would otherwise yield a malformed or silently-wrong URL.
+fn api_url(method: &str, api_key: &str) -> String {
+    let (base, key) = (api_base(), urlencoded(api_key));
+    format!("{base}/3/{method}?api_key={key}")
+}
+
+// The `search/multi` URL. `query` is untrusted disc-label content, so it is encoded too.
 fn search_multi_url(query: &str, api_key: &str) -> String {
-    format!(
-        "{}/3/search/multi?api_key={}&query={}&page=1",
-        api_base(),
-        urlencoded(api_key),
-        urlencoded(query)
-    )
+    let url = api_url("search/multi", api_key);
+    format!("{url}&query={}&page=1", urlencoded(query))
 }
 
 // Cap on the TMDB response body we'll buffer. A real `search/multi` response
@@ -278,10 +278,7 @@ fn shaped(
         return Ok(json);
     }
     tracing::warn!("tmdb: the response is JSON, but not a TMDB answer");
-    client.sink.log(
-        crate::Level::Warn,
-        "TMDB: the response is not a TMDB answer",
-    );
+    client.warn("TMDB: the response is not a TMDB answer");
     client.problem.set(Some(Problem::Unreadable));
     Err(Failure::Next)
 }
@@ -289,7 +286,6 @@ fn shaped(
 // One request; a failure's cause is kept on `client` for [`Client::problem`].
 fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
     let query = crate::mux::log_safe(query);
-    let sink = client.sink;
     let failed = |problem, failure| {
         client.problem.set(Some(problem));
         Err(failure)
@@ -300,10 +296,7 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
     let offline = |e: &ureq::Error, what: &str| {
         let error_kind = super::transport_error_kind(e);
         tracing::warn!(query = %query, error_kind = %error_kind, "tmdb: {what} (network/transport)");
-        sink.log(
-            crate::Level::Warn,
-            &format!("TMDB: {what} (network/transport: {error_kind})"),
-        );
+        client.warn(&format!("TMDB: {what} (network/transport: {error_kind})"));
         failed(Problem::Offline, Failure::Stop)
     };
     match AGENT.get(url).call() {
@@ -312,10 +305,7 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
             Err(e) if !is_unreadable(&e) => offline(&e.into(), "response could not be read"),
             Err(e) => {
                 tracing::warn!(query = %query, error = %e, "tmdb: response was not valid JSON");
-                sink.log(
-                    crate::Level::Warn,
-                    "TMDB: response could not be read or parsed",
-                );
+                client.warn("TMDB: response could not be read or parsed");
                 failed(Problem::Unreadable, Failure::Next)
             }
         },
@@ -325,10 +315,7 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
         }
         Err(ureq::Error::StatusCode(code)) => {
             tracing::warn!(query = %query, status = code, "tmdb: HTTP error status");
-            sink.log(
-                crate::Level::Warn,
-                &format!("TMDB: HTTP error status {code}"),
-            );
+            client.warn(&format!("TMDB: HTTP error status {code}"));
             let problem = match code {
                 429 => Problem::Busy,
                 code => Problem::Http(code),
@@ -348,9 +335,7 @@ fn warn_bad_key_throttled(client: &Client) {
     }
     client.bad_key_warned.set(Some(now));
     tracing::warn!("tmdb: API key rejected (HTTP 401)");
-    client
-        .sink
-        .log(crate::Level::Warn, "TMDB API key rejected (HTTP 401)");
+    client.warn("TMDB API key rejected (HTTP 401)");
 }
 
 /// Resolve a RAW disc volume `label` to a TMDB movie/TV entry. Cleaning and fallback
@@ -1186,11 +1171,7 @@ fn season_episodes_with(tv_id: u64, season: u16, client: &Client) -> Vec<Episode
     if client.api_key.is_empty() || tv_id == 0 {
         return Vec::new();
     }
-    let url = format!(
-        "{}/3/tv/{tv_id}/season/{season}?api_key={}",
-        api_base(),
-        urlencoded(client.api_key)
-    );
+    let url = api_url(&format!("tv/{tv_id}/season/{season}"), client.api_key);
     let reply = fetch_url_checked(&url, &format!("TV {tv_id} season {season}"), client);
     shaped(reply, client, |json| json["episodes"].is_array())
         .map(|json| parse_episodes(&json))
