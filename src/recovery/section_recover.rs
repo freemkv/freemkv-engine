@@ -234,9 +234,14 @@ pub(super) struct HandlerCtx<'a> {
     pub witness: Option<&'a DiscWitness>,
 }
 
+// Whether the pass latch is raised.
+fn latched(halt: Option<&AtomicBool>) -> bool {
+    halt.is_some_and(|h| h.load(Ordering::Relaxed))
+}
+
 impl HandlerCtx<'_> {
     fn halted(&self) -> bool {
-        self.halt.is_some_and(|h| h.load(Ordering::Relaxed))
+        latched(self.halt)
     }
 
     // "Stop this handler now" check every handler loop calls between reads:
@@ -479,7 +484,7 @@ fn read_span_as(
                 if let Some(t) = tick.as_mut() {
                     t();
                 }
-                halt.is_some_and(|h| h.load(Ordering::Relaxed))
+                latched(*halt)
             };
             disc_after_change(&mut **reader, *witness, &mut stop)
         }
