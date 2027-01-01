@@ -29,15 +29,29 @@ pub struct Suggestion {
 // A new cluster starts where the next title runs more than 15% longer than the previous one.
 const CLUSTER_GAP_PERCENT: f64 = 115.0;
 
-// Per-invocation operation counts for deterministic regression tests.
+// More candidates than libfreemkv partitions, or more steps than this, are no real disc: no
+// suggestion is made, and the operator picks.
+const MAX_CANDIDATES: usize = 4096;
+const MAX_SPAN_STEPS: usize = 1 << 30;
+
+// The comparison steps spent, and operation counts for deterministic regression tests.
 #[derive(Default)]
 struct Work {
+    span_steps: usize,
     #[cfg(test)]
     shared_calls: usize,
     #[cfg(test)]
     bitmap_words: usize,
-    #[cfg(test)]
-    span_steps: usize,
+}
+
+impl Work {
+    fn charge(&mut self, steps: usize) {
+        self.span_steps = self.span_steps.saturating_add(steps);
+    }
+
+    fn spent(&self) -> bool {
+        self.span_steps >= MAX_SPAN_STEPS
+    }
 }
 
 // A title's content as merged `[start, end)` spans per unit; never empty.
@@ -73,20 +87,20 @@ impl<'a> Coverage<'a> {
         })
     }
 
-    fn shared(&self, other: &Self, _work: &mut Work) -> u64 {
+    fn shared(&self, other: &Self, work: &mut Work) -> u64 {
         #[cfg(test)]
         {
-            _work.shared_calls += 1;
+            work.shared_calls += 1;
+        }
+        // Out of budget: the caller drops the whole suggestion.
+        if work.spent() {
+            return 0;
         }
         // Both lists are sorted and merged: the span that ends first can meet nothing further.
         let (mut sum, mut at, mut other_at) = (0u64, 0, 0);
         while let (Some(&(unit, start, end)), Some(&(theirs, other_start, other_end))) =
             (self.spans.get(at), other.spans.get(other_at))
         {
-            #[cfg(test)]
-            {
-                _work.span_steps += 1;
-            }
             if unit == theirs {
                 sum += end.min(other_end).saturating_sub(start.max(other_start));
             }
@@ -95,6 +109,7 @@ impl<'a> Coverage<'a> {
                 false => other_at += 1,
             }
         }
+        work.charge(at + other_at);
         sum
     }
 
@@ -148,7 +163,8 @@ impl DisjointPairs {
             .is_some_and(|word| word & (1u64 << (b % 64)) != 0)
     }
 
-    fn has_pair(&mut self, inner: &[usize], _work: &mut Work) -> bool {
+    fn has_pair(&mut self, inner: &[usize], work: &mut Work) -> bool {
+        work.charge(inner.len().saturating_mul(self.mask.len()));
         self.mask.fill(0);
         for index in inner {
             let slot = self.slots[index];
@@ -162,7 +178,7 @@ impl DisjointPairs {
                 .any(|(&neighbors, &contained)| {
                     #[cfg(test)]
                     {
-                        _work.bitmap_words += 1;
+                        work.bitmap_words += 1;
                     }
                     neighbors & contained != 0
                 })
@@ -175,6 +191,7 @@ impl SelectionModel<'_> {
     /// play-alls and partial-overlap variants (kept: the `audio`/`presentation` match, else
     /// canonical scan presentation), clustered by video and primary audio language and
     /// by 15% duration gaps.
+    /// Empty for more titles or segments than any real disc has.
     pub fn suggest_episodes(
         &self,
         audio: &StreamFilter,
@@ -196,6 +213,13 @@ impl SelectionModel<'_> {
             .filter(|title| title.duration_secs >= min_secs)
             .map(|title| title.index)
             .collect();
+        if candidates.len() > MAX_CANDIDATES {
+            tracing::warn!(
+                titles = candidates.len(),
+                "too many titles to suggest episodes"
+            );
+            return Suggestion::default();
+        }
         let mut live = self.representatives(candidates.clone(), &scores);
         let mut alternates: Vec<Alternate> = (candidates.iter())
             .filter(|index| !live.contains(index))
@@ -247,6 +271,13 @@ impl SelectionModel<'_> {
                     group[ra.max(rb)] = ra.min(rb);
                 }
             }
+        }
+        if work.spent() {
+            tracing::warn!(
+                titles = candidates.len(),
+                "titles too complex to suggest episodes"
+            );
+            return Suggestion::default();
         }
         let mut kept = Vec::new();
         for slot in 0..live.len() {
@@ -392,7 +423,13 @@ fn play_all(
                 .is_some_and(|inner| outer.strictly_contains(inner, work))
         })
         .collect();
-    pairs.has_pair(&inner, work) || boundary_partition(index, &inner, titles)
+    if pairs.has_pair(&inner, work) {
+        return true;
+    }
+    let length = |index: usize| titles[index].evidence.segments.len();
+    let longest = length(index).max(inner.first().map_or(0, |&first| length(first)));
+    work.charge(inner.len().saturating_mul(longest));
+    !work.spent() && boundary_partition(index, &inner, titles)
 }
 
 // Compare authored program bodies with their common opening/closing segments once in
@@ -432,6 +469,8 @@ fn boundary_partition(outer: usize, inner: &[usize], titles: &[SelectionTitle]) 
     {
         return false;
     }
+    let middle = &whole[prefix..whole.len() - suffix];
+    let mut length = 0;
     let mut bodies = Vec::new();
     for &index in inner {
         let sequence = segments(index);
@@ -440,10 +479,15 @@ fn boundary_partition(outer: usize, inner: &[usize], titles: &[SelectionTitle]) 
         }
         let body = &sequence[prefix..sequence.len() - suffix];
         if !bodies.contains(&body) {
+            // Each body plays once in the wrapper, so together they cannot be longer.
+            length += body.len();
+            if length > middle.len() {
+                return false;
+            }
             bodies.push(body);
         }
     }
-    let mut remaining = &whole[prefix..whole.len() - suffix];
+    let mut remaining = middle;
     let mut used = vec![false; bodies.len()];
     let mut count = 0;
     while !remaining.is_empty() {
