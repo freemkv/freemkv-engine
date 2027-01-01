@@ -28,6 +28,20 @@ project follows semantic versioning.
 - A missing decryption key found in a retry pass fails the rip with its own error (E7022, E7032) under `OnPatchFailure::Finish` too, and the sectors stay retryable instead of being written off as damage.
 - A Stop pressed just before a retry pass starts reading ends the rip as stopped, with the counts of the finished passes, not as a failed pass.
 - `resume_sweep: Some(false)` is honoured with `max_passes: 0`: the disc is read again.
+- **A disc taken out while it is copied ends the pass with the rest still to read.** It was recorded as damage, up to the end of the disc. A changed or missing disc is reported as E4000, not as a dirty disc (E6000), and a retry pass stops when the drive says the disc may have been changed.
+- **Copying a damaged disc again after its ISO was deleted or cut short reads the missing part again.** It returned at once with no image, refused every time, or read everything again.
+- **A copy whose mapfile cannot be examined (a flaky network share) fails** instead of deleting the mapfile and emptying the image. A resume that finds no mapfile starts fresh.
+- **`ensure_titles_staged` also refuses (E6022) a title with sectors never read in a whole-disc image**, which would mux zeros.
+- Resuming over an image longer than the disc cuts it to the disc's size; the old data past the end stayed in the finished image.
+- `patch` refuses (E6011 `mode`) an encrypted disc's image written in the other raw/decrypted mode, instead of mixing the two.
+- Retry passes find the edge of a damaged area in fewer reads of the bad sector.
+- A fresh rip no longer inherits the mapfile, or a late write, of an earlier stopped rip still stuck on a hung output (the late write: not on Windows).
+- A large damaged area on a slow output no longer fails the rip as stalled while it is being zero-filled, and the drive is set back to full speed when a rip ends inside one.
+- A Stop during the last read of a retry pass is reported as a stop when no progress reporter is set. A retry pass ends as soon as the image can no longer be written.
+- Progress no longer lags behind recovered data in a long unreadable area, ends a retry pass on its final counts, and keeps early damage in the pending bytes. A title whose damage cannot be known is reported entirely bad even when its extents are unknown.
+- Mapfile sizes and positions without `0x` are read as decimal, or octal with a leading `0`, instead of hex.
+- A mapfile with too many entries is refused, one with very many old key lines loads quickly, and an oversized `.names-undo` file is not read into memory.
+- When the decrypted folder rename is skipped or rolled back because of a file error, the log says why, and an unreadable mapfile is reported as names kept. The log no longer says "refusing to resume" when a rip of another disc starts fresh.
 
 ## [1.8.15] — 2026-12-30
 
