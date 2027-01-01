@@ -514,9 +514,9 @@ fn run_passes(
     out
 }
 
-/// A set with no AACS keys (`KeyRing::none()`) on an AACS disc: the engine's gate
-/// refuses E7022 before any output. The library's whole-disc reader takes such a set's
-/// non-AACS branch and would write ciphertext at exit 0.
+/// A set with no AACS keys (`KeyRing::none()`) on an AACS disc: the engine's gate refuses
+/// E7022 before any output. The library would not refuse it: its whole-disc reader blanks and
+/// counts the BD units it cannot open, and stops an HD DVD with E7013.
 #[test]
 fn a_non_aacs_set_on_an_aacs_disc_refuses_up_front() {
     let fx = bd(None);

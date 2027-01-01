@@ -1537,8 +1537,7 @@ fn a_scoped_multipass_run_patches_its_damage_on_the_next_run() {
     let (at, _) = fx.clip(0);
     let unread = |dst: &std::path::Path| {
         let map = crate::Mapfile::load(&crate::mapfile_path_for(dst)).unwrap();
-        let left = map.ranges_with(&[crate::SectorStatus::NonTried]);
-        (map.scope().is_some(), left.is_empty())
+        (map.scope().is_some(), map.stats().bytes_nontried == 0)
     };
     for whole_first in [false, true] {
         let dst = dir.path().join(format!("{whole_first}.iso"));

@@ -1385,8 +1385,9 @@ fn a_stop_during_the_last_title_is_halted_not_written() {
             self.0.load(Ordering::SeqCst)
         }
     }
-    // Long enough that the mux outlasts the watcher's 100 ms poll.
-    let fx = crate::test_fixtures::bd_image_sized(&[(Some(K1), 6000)], 1);
+    // The watcher delivers OutputOpened and then polls the Stop: the mux must outlast its
+    // 100 ms nap by a wide margin.
+    let fx = crate::test_fixtures::bd_image_sized(&[(Some(K1), 24000)], 1);
     let dir = tempfile::tempdir().unwrap();
     let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
     let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());

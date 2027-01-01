@@ -86,7 +86,7 @@ impl FakeIo {
                 copy_stall: WINDOW,
                 activity_every: Duration::from_millis(10),
                 lock_beat: Duration::from_millis(10),
-                cleanup_wait: Duration::from_millis(200),
+                cleanup_wait: Duration::from_secs(5),
             },
             sync,
             read,
@@ -1288,6 +1288,7 @@ fn a_stop_returns_although_the_cleanup_hangs() {
     let stage = dir.path().join("7.mkv.partial");
     let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
     rio.write.block_after = Some(16);
+    rio.timing.cleanup_wait = Duration::from_millis(200);
     rio.remover = |path| {
         std::thread::sleep(Duration::from_secs(5));
         std::fs::remove_file(path)
@@ -1377,7 +1378,7 @@ fn a_staged_copy_reports_speed_and_time_left() {
     let mut bytes = good();
     bytes.resize(16 << 20, 0);
     let sink = Copying::default();
-    // Only the copy's ticks matter, not whether the padded file then verifies.
+    // The padding makes the copy long enough to tick; the probe ignores bytes after the segment.
     let mux = writes(bytes, true);
     let _ = run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux);
     assert!(sink.0.load(Ordering::SeqCst));
