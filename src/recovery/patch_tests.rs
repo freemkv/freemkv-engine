@@ -1561,3 +1561,183 @@ fn a_drive_still_settling_after_a_reset_goes_on() {
         assert!(bad.is_empty(), "{fails:?}: {bad:?}");
     }
 }
+
+use crate::recovery::sweep_contract_tests::{Before, Labelled, pvd};
+
+// A 200-sector image of the disc labelled `A`.
+fn image_of_disc_a() -> Vec<u8> {
+    let mut image = vec![0u8; 200 * 2048];
+    image[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'A'));
+    image
+}
+
+// A pass for sector 100 of `image` with the disc labelled `label` in the drive. Returns the
+// result, the image and what is still NonTrimmed.
+fn patch_labelled(
+    image: &[u8],
+    label: u8,
+    before: Before,
+) -> (Result<PatchOutcome>, Vec<u8>, Vec<(u64, u64)>) {
+    let disc = guard_disc(200);
+    let (_dir, iso) = scratch_patch(&disc, image, |map| bad_at(map, &[100]));
+    let mut reader = Labelled {
+        label,
+        sectors: 200,
+        before,
+    };
+    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let r = patch(&disc, &mut reader, &iso, &opts);
+    let map = mapfile::Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
+    let bad = map.ranges_with(&[mapfile::SectorStatus::NonTrimmed]);
+    (r, std::fs::read(&iso).unwrap(), bad)
+}
+
+fn assert_another_disc_refused(before: Before) {
+    let image = image_of_disc_a();
+    let (r, after, bad) = patch_labelled(&image, b'B', before);
+    assert!(
+        matches!(
+            r,
+            Err(Error::MapfileInvalid {
+                kind: "disc-mismatch"
+            })
+        ),
+        "{r:?}"
+    );
+    assert!(after == image, "the other disc's sectors reached the image");
+    assert_eq!(bad, vec![(100 * 2048, 2048)]);
+}
+
+#[test]
+fn a_patch_with_another_disc_in_the_drive_is_refused() {
+    assert_another_disc_refused(Box::new(|_, _| None));
+}
+
+// One dead sector among the descriptors does not hide the one that names the disc.
+#[test]
+fn another_disc_is_refused_beside_a_dead_descriptor_sector() {
+    assert_another_disc_refused(Box::new(|lba, count| {
+        (lba..lba + u32::from(count))
+            .contains(&40)
+            .then(|| sense_error(lba, 0x03, 0x11))
+    }));
+}
+
+#[test]
+fn a_stop_during_the_last_check_of_the_disc_is_a_stop() {
+    let disc = guard_disc(200);
+    let mut image = vec![0u8; 200 * 2048];
+    image[16 * 2048..48 * 2048].fill(0x33);
+    let (_dir, iso) = scratch_patch(&disc, &image, |map| bad_at(map, &[100, 150]));
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raise = flag.clone();
+    let (mut first, mut checks) = (true, 0);
+    let mut reader = Scripted {
+        fill: 0x33,
+        before: move |lba: u32, _: u16| {
+            if std::mem::take(&mut first) {
+                return Some(sense_error(lba, 0x06, 0x28));
+            }
+            if lba != 16 {
+                return None;
+            }
+            checks += 1;
+            if checks == 3 {
+                raise.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Some(sense_error(lba, 0x03, 0x11))
+        },
+    };
+    let opts = PatchOptions::for_patch_pass(false, None, Some(flag));
+    let out = patch(&disc, &mut reader, &iso, &opts).expect("a Stop is not an error");
+    assert!(out.halted);
+    let map = mapfile::Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
+    assert_eq!(
+        map.ranges_with(&[mapfile::SectorStatus::NonTrimmed]),
+        vec![(100 * 2048, 2048), (150 * 2048, 2048)]
+    );
+}
+
+// A pass whose first read reports 06/28, over descriptors of which sector 20 was never read.
+fn patch_with_part_of_the_descriptors(
+    fill: u8,
+    sector_20_dead: bool,
+) -> (Result<PatchOutcome>, Vec<(u64, u64)>) {
+    let disc = guard_disc(200);
+    let mut image = vec![0u8; 200 * 2048];
+    image[16 * 2048..48 * 2048].fill(0x33);
+    let (_dir, iso) = scratch_patch(&disc, &image, |map| bad_at(map, &[20, 100, 150]));
+    let mut first = true;
+    let mut reader = Scripted {
+        fill,
+        before: move |lba: u32, count: u16| {
+            if std::mem::take(&mut first) {
+                return Some(sense_error(lba, 0x06, 0x28));
+            }
+            (sector_20_dead && (lba..lba + u32::from(count)).contains(&20))
+                .then(|| sense_error(lba, 0x03, 0x11))
+        },
+    };
+    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let r = patch(&disc, &mut reader, &iso, &opts);
+    let map = mapfile::Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
+    (r, map.ranges_with(&[mapfile::SectorStatus::NonTrimmed]))
+}
+
+#[test]
+fn a_changed_disc_is_noticed_with_part_of_the_descriptors() {
+    let (r, _) = patch_with_part_of_the_descriptors(0x77, false);
+    let e = r.expect_err("another disc");
+    assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{e:?}");
+}
+
+#[test]
+fn a_pass_over_many_small_ranges_reports_at_its_cadence() {
+    let bad: Vec<u32> = (0..20).map(|i| 100 + 20 * i).collect();
+    let t0 = std::time::Instant::now();
+    let done = reported_work(&bad, |_, _| None);
+    let elapsed = t0.elapsed();
+    assert!(
+        done.len() as u128 <= 3 + elapsed.as_millis() / 250,
+        "{} reports in {elapsed:?}",
+        done.len()
+    );
+}
+
+#[test]
+fn a_scoped_patch_lists_only_its_own_damage() {
+    let mut disc = guard_disc(200);
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.extents = vec![libfreemkv::disc::Extent {
+        start_lba: 0,
+        sector_count: 200,
+    }];
+    disc.titles = vec![title];
+    let (_dir, iso) = scratch_patch(&disc, &vec![0u8; 200 * 2048], |map| {
+        bad_at(map, &[100, 150])
+    });
+    let listed = std::sync::Mutex::new(Vec::new());
+    let reporter = |e: &libfreemkv::Event<'_>| {
+        if let libfreemkv::Event::Pass(p) = e {
+            listed.lock().unwrap().push(p.located.num_ranges);
+        }
+    };
+    let mut reader = Scripted {
+        fill: 0x5A,
+        before: |lba: u32, _: u16| Some(sense_error(lba, 0x03, 0x11)),
+    };
+    let opts = PatchOptions::for_patch_pass(false, Some(&reporter), None);
+    patch_titled(
+        &disc,
+        &mut reader,
+        &iso,
+        &opts,
+        &EngineHalt::legacy(None),
+        None,
+        Some(&[(100 * 2048, 2048)]),
+    )
+    .expect("the pass completes");
+    let listed = listed.lock().unwrap();
+    assert!(!listed.is_empty());
+    assert!(listed.iter().all(|&n| n == 1), "{listed:?}");
+}

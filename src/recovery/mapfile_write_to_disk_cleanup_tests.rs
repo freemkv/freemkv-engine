@@ -301,3 +301,50 @@ fn a_stopped_patch_that_cannot_save_in_time_reports_the_saved_counts() {
     assert_eq!(r.bytes_pending, saved.bytes_pending);
     assert_eq!(r.bytes_recovered_this_pass, 0);
 }
+
+// The same wait when the owner spells the path another way.
+#[test]
+fn a_resumed_owner_waits_under_another_spelling() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let td = tempfile::tempdir().unwrap();
+    let path = td.path().join("rename-race.mapfile");
+    std::fs::create_dir(td.path().join("sub")).unwrap();
+    let respelled = td.path().join("sub/../rename-race.mapfile");
+    let mut stale = Mapfile::create(&path, 4096, "abandoned-pass").unwrap();
+    stale.record(0, 2048, SectorStatus::Unreadable).unwrap();
+    let disown = stale.disown_handle();
+
+    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    WRITE_HOOKS.lock().unwrap().push((
+        path.clone(),
+        HookAt::PreRename,
+        Box::new(move || {
+            let _ = at_tx.send(());
+            let _ = go_rx.recv();
+        }),
+    ));
+    let abandoned = std::thread::spawn(move || stale.flush());
+    at_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the abandoned writer never reached its rename");
+    disown.disown();
+
+    let owner = std::thread::spawn(move || {
+        Mapfile::create(&respelled, 4096, "resumed-pass").map(|m| m.total_size())
+    });
+    let waited = std::time::Instant::now();
+    while !owner.is_finished() && waited.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let overtook = owner.is_finished();
+    go_tx.send(()).unwrap();
+    let stale_result = abandoned.join().unwrap();
+    let owned = owner.join().unwrap();
+    assert!(!overtook, "the owner did not wait for the stalled rename");
+    stale_result.expect("the abandoned rename");
+    assert_eq!(owned.expect("the owner's write"), 4096);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("Created by resumed-pass"), "{text}");
+}

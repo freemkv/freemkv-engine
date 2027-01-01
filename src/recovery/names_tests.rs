@@ -1190,6 +1190,21 @@ fn a_failed_rollback_does_not_hide_the_rename_s_error() {
     assert!(names_undo_path(&iso).exists(), "the undo is kept");
 }
 
+#[test]
+fn an_undo_whose_folder_cannot_be_synced_is_removed() {
+    let (fx, _, keys) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("d.iso");
+    recovered(&fx, &keys, &iso, Damage::None);
+    let before = state(&iso);
+    super::FAIL_UNDO_SYNC.with(|f| f.set(true));
+    let names = finish_image_names(&iso, true);
+    super::FAIL_UNDO_SYNC.with(|f| f.set(false));
+    assert_eq!(names, UNEXPECTED);
+    assert!(state(&iso) == before);
+    assert!(!names_undo_path(&iso).exists(), "the undo was left behind");
+}
+
 // The image was resized since the undo was written, so nothing is restored or owed.
 #[test]
 fn a_dropped_undo_that_cannot_be_deleted_owes_no_status() {

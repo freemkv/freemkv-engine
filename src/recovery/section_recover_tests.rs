@@ -1813,3 +1813,109 @@ fn oscillate_does_not_reread_a_sector_its_prime_recovered() {
     // 4, 5, 6, 5 for the dead sector, then 6 and 7 for the last one.
     assert_eq!(h.read_count(), 6);
 }
+
+use crate::test_fixtures::{Answer, Calls, K1, bd_image_sized, resolve};
+
+// An image whose reads touching a `dead` LBA fail; `failed` holds each failed read's LBA.
+struct Logged {
+    inner: libfreemkv::test_util::MemSource,
+    dead: Vec<u32>,
+    failed: Vec<u32>,
+}
+
+impl SectorSource for Logged {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> Result<usize> {
+        let span = lba..lba + u32::from(count);
+        if self.dead.iter().any(|d| span.contains(d)) {
+            self.failed.push(lba);
+            return Err(bad_sector(lba));
+        }
+        self.inner.read_sectors(lba, count, buf, recovery)
+    }
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity_sectors()
+    }
+}
+
+// Runs `handler` over the first `len` sectors of an encrypted clip through the decrypting
+// reader, with the clip's sectors `dead` unreadable. Returns the bytes still bad and each
+// failed read's first sector in the clip.
+fn on_units(handler: &mut dyn SectionHandler, len: u32, dead: &[u32]) -> (u64, Vec<u32>) {
+    let fx = bd_image_sized(&[(Some(K1), 40)], 1);
+    let keys = resolve(
+        &fx,
+        libfreemkv::keys::KeyScope::WholeDisc,
+        &[(Answer::Keydb, &[K1])],
+        &Calls::default(),
+    )
+    .unwrap();
+    let (s, _) = fx.clip(0);
+    let mut logged = Logged {
+        inner: fx.source(),
+        dead: dead.iter().map(|d| s + d).collect(),
+        failed: Vec::new(),
+    };
+    let mut bad = SubRanges::from_section(u64::from(s) * SECTOR, u64::from(len) * SECTOR);
+    {
+        let mut reader = crate::recovery::whole_disc_decrypting_reader(
+            &fx.disc,
+            &mut logged,
+            true,
+            false,
+            None,
+            Some(&keys),
+        )
+        .unwrap();
+        let (h, _) = Harness::build(&[], None, Duration::ZERO);
+        let now = h.now_fn();
+        let mut sink = RecordSink::default();
+        let mut ctx = ctx!(reader, sink, now);
+        let deadline = (ctx.now)() + Duration::from_secs(30);
+        handler.recover(&mut ctx, &mut bad, deadline);
+    }
+    let failed = logged.failed.iter().map(|lba| lba - s).collect();
+    (bad.total_len(), failed)
+}
+
+fn linear(direction: Direction) -> Linear {
+    Linear {
+        direction,
+        params: ReadParams::fast(),
+    }
+}
+
+#[test]
+fn a_dead_sector_costs_a_linear_sweep_one_batch() {
+    let (bad, failed) = on_units(&mut linear(Direction::Forward), 64, &[31]);
+    assert_eq!((bad, failed.len()), (30 * SECTOR, 1), "{failed:?}");
+}
+
+#[test]
+fn a_dead_sector_costs_a_reverse_sweep_one_batch() {
+    let (bad, failed) = on_units(&mut linear(Direction::Reverse), 64, &[31]);
+    assert_eq!((bad, failed.len()), (30 * SECTOR, 1), "{failed:?}");
+}
+
+#[test]
+fn a_speed_sweep_tries_each_dead_unit_once_a_speed() {
+    let mut sweep = SpeedSweep {
+        params: ReadParams::deep(),
+    };
+    let (_, failed) = on_units(&mut sweep, 6, &[0, 3]);
+    assert_eq!(failed, vec![0, 0, 3, 3]);
+}
+
+#[test]
+fn a_bisect_does_not_probe_a_dead_unit_twice() {
+    let mut bisect = Bisect {
+        params: ReadParams::fast(),
+    };
+    let (_, failed) = on_units(&mut bisect, 3, &[1]);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+}

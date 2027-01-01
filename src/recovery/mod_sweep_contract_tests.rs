@@ -871,3 +871,188 @@ fn a_scoped_resume_of_a_whole_disc_map_with_only_damage_leaves_it_whole() {
     );
     assert_eq!(scope, None);
 }
+
+// An ISO 9660 volume descriptor of the disc labelled `label`.
+pub(super) fn pvd(label: u8) -> Vec<u8> {
+    let mut d = vec![0u8; 2048];
+    d[0] = 1;
+    d[1..6].copy_from_slice(b"CD001");
+    d[6] = 1;
+    d[40..72].fill(label);
+    d
+}
+
+pub(super) type Before = Box<dyn FnMut(u32, u16) -> Option<Error> + Send>;
+
+// The disc labelled `label`, 0x5A outside its descriptor; `before` may fail a read.
+pub(super) struct Labelled {
+    pub label: u8,
+    pub sectors: u32,
+    pub before: Before,
+}
+
+impl SectorSource for Labelled {
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        if let Some(e) = (self.before)(lba, count) {
+            return Err(e);
+        }
+        let n = count as usize * 2048;
+        for (i, sector) in buf[..n].chunks_mut(2048).enumerate() {
+            if lba + i as u32 == 16 {
+                sector.copy_from_slice(&pvd(self.label));
+            } else {
+                sector.fill(0x5A);
+            }
+        }
+        Ok(n)
+    }
+    fn capacity_sectors(&self) -> u32 {
+        self.sectors
+    }
+}
+
+// A resumed sweep of the disc labelled `label` over disc A's image of `image_sectors` whose
+// map has the first `finished` of 8192 sectors read. Returns the result and the image.
+fn resume_labelled(
+    image_sectors: usize,
+    finished: u64,
+    label: u8,
+    before: Before,
+) -> (Result<CopyResult>, Vec<u8>, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("two-discs.iso");
+    let d = disc(8192);
+    let mut image = vec![0u8; image_sectors * 2048];
+    image[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'A'));
+    std::fs::write(&iso, &image).unwrap();
+    let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), d.capacity_bytes, "t").unwrap();
+    m.record(0, finished * 2048, mapfile::SectorStatus::Finished)
+        .unwrap();
+    m.flush().unwrap();
+    let mut r = Labelled {
+        label,
+        sectors: 8192,
+        before,
+    };
+    let res = sweep(&d, &mut r, &iso, &opts(true, true));
+    (res, std::fs::read(&iso).unwrap(), image)
+}
+
+#[test]
+fn a_resumed_sweep_with_another_disc_is_refused() {
+    let (res, after, image) = resume_labelled(8192, 100, b'B', Box::new(|_, _| None));
+    assert!(
+        matches!(
+            res,
+            Err(Error::MapfileInvalid {
+                kind: "disc-mismatch"
+            })
+        ),
+        "{res:?}"
+    );
+    assert!(after == image, "the other disc's sectors reached the image");
+}
+
+#[test]
+fn a_resumed_sweep_over_a_cut_image_with_another_disc_is_refused() {
+    let (res, after, image) = resume_labelled(100, 8192, b'B', Box::new(|_, _| None));
+    assert!(
+        matches!(
+            res,
+            Err(Error::MapfileInvalid {
+                kind: "disc-mismatch"
+            })
+        ),
+        "{res:?}"
+    );
+    assert_eq!(after.len(), image.len(), "the cut image was grown");
+}
+
+#[test]
+fn a_resume_over_an_annotated_map_keeps_the_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("annotated.iso");
+    let d = disc(8192);
+    std::fs::write(&iso, vec![0x5Au8; d.capacity_bytes as usize]).unwrap();
+    let text = "0x0 ? 1\n0x0 0x800000 +\t# x\n0x800000 0x800000 ?\n";
+    std::fs::write(d.mapfile_for(&iso), text).unwrap();
+    sweep(&d, &mut reader(8192, |_| None), &iso, &opts(true, true)).unwrap();
+    let image = std::fs::read(&iso).unwrap();
+    assert!(
+        image[..0x80_0000].iter().all(|&b| b == 0x5A),
+        "the part already read was read again"
+    );
+}
+
+// With no extents to place the damage in, all of it may be the main title's.
+#[test]
+fn a_sweep_counts_the_damage_against_a_title_without_extents() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("extentless.iso");
+    let sectors = 32 * 600;
+    let total = sectors as u64 * 2048;
+    let bad = 32 * 2048u64;
+    let mut d = disc(sectors);
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.size_bytes = total;
+    d.titles = vec![title];
+    std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+    {
+        let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), total, "t").unwrap();
+        m.record(bad, bad, mapfile::SectorStatus::NonTrimmed)
+            .unwrap();
+        m.flush().unwrap();
+    }
+    let ticks = Ticks::default();
+    let mut o = opts(true, true);
+    o.progress = Some(&ticks);
+    o.batch_sectors = Some(32);
+    let mut r = reader(sectors, |_| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        None
+    });
+    sweep(&d, &mut r, &iso, &o).unwrap();
+    let t = ticks.0.lock().unwrap();
+    assert!(!t.is_empty());
+    for (i, p) in t.iter().enumerate() {
+        assert_eq!(p.bytes_bad_in_main_title, bad, "tick {i} of {}", t.len());
+    }
+}
+
+#[test]
+fn a_scoped_sweep_lists_no_damage_outside_its_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("scoped-damage.iso");
+    let sectors = 32 * 600;
+    let total = sectors as u64 * 2048;
+    let mut d = disc(sectors);
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.extents = vec![libfreemkv::disc::Extent {
+        start_lba: 32 * 100,
+        sector_count: 32 * 400,
+    }];
+    d.titles = vec![title];
+    std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+    {
+        let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), total, "t").unwrap();
+        m.record(0, 64 * 2048, mapfile::SectorStatus::Finished)
+            .unwrap();
+        m.record(64 * 2048, 32 * 2048, mapfile::SectorStatus::NonTrimmed)
+            .unwrap();
+        m.flush().unwrap();
+    }
+    let ticks = Ticks::default();
+    let mut o = opts(true, true);
+    o.progress = Some(&ticks);
+    o.batch_sectors = Some(32);
+    let mut r = reader(sectors, |_| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        None
+    });
+    sweep_scoped(&d, &mut r, &iso, &o, &[(32 * 100, 32 * 400)]).unwrap();
+    let t = ticks.0.lock().unwrap();
+    assert!(!t.is_empty());
+    for (i, p) in t.iter().enumerate() {
+        assert_eq!(p.located.num_ranges, 0, "tick {i} of {}", t.len());
+    }
+}

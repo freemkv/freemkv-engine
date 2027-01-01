@@ -150,3 +150,12 @@ fn an_extentless_title_counts_the_recorded_damage_up_to_its_size() {
     mf.flush().unwrap();
     assert_eq!(bad(123 * SECTOR), 0);
 }
+
+#[test]
+fn an_unreadable_map_is_never_clean_for_a_title_of_unknown_size() {
+    let d = tmpdir("corrupt-unsized");
+    let p = d.join("broken.mapfile");
+    std::fs::write(&p, b"this is not a rescue logfile\n\x00\xff garbage").unwrap();
+    let title = libfreemkv::DiscTitle::empty();
+    assert_ne!(bytes_bad_in_title_from_mapfile(&p, &title), 0);
+}

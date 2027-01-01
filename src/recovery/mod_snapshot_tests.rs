@@ -63,3 +63,31 @@ fn a_snapshot_reports_the_damage_the_mapfile_records() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// With no extents to place the damage in, all of it may be the title's.
+#[test]
+fn a_title_without_extents_may_hold_all_the_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mf = dir.path().join("snap.map");
+    let total = 250u64 * 2048;
+    {
+        let mut map = mapfile::Mapfile::create(&mf, total, "test").unwrap();
+        map.record(0, 150 * 2048, mapfile::SectorStatus::Finished)
+            .unwrap();
+        map.record(150 * 2048, 50 * 2048, mapfile::SectorStatus::Unreadable)
+            .unwrap();
+        map.flush().unwrap();
+    }
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.duration_secs = 7200.0;
+    title.size_bytes = total;
+    let snap = progress_snapshot_from_mapfile(
+        &mf,
+        Some(&title),
+        libfreemkv::progress::PassKind::Sweep,
+        total,
+    )
+    .expect("a readable mapfile");
+    assert_eq!(snap.bytes_bad_in_main_title, 50 * 2048);
+    assert!(snap.located.main_at_risk_ms > 0.0);
+}

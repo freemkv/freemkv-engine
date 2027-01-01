@@ -399,6 +399,10 @@ fn write_undo(undo: &Path, image_len: u64, records: &[Record]) -> io::Result<()>
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    #[cfg(test)]
+    if FAIL_UNDO_SYNC.with(|f| f.get()) {
+        return Err(io::Error::other("folder sync"));
+    }
     match mapfile::parent_dir(undo) {
         Some(parent) => libfreemkv::io::fsync::dir_checked(parent),
         None => Ok(()),
@@ -473,6 +477,8 @@ thread_local! {
     static FAIL_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Fails `remove_undo` on this thread.
     static FAIL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Fails `write_undo`'s folder sync on this thread.
+    static FAIL_UNDO_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn restore(path: &Path, records: &[&Record]) -> io::Result<()> {

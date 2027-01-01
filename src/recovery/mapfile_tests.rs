@@ -2007,3 +2007,53 @@ fn sync_dir_flushes_the_folder_itself() {
     let log = crate::recovery::sweep_contract_tests::logged(|| sync_dir(&gone));
     assert!(log.contains("failed to fsync directory"), "{log}");
 }
+
+#[test]
+fn a_comment_after_a_line_s_fields_is_skipped() {
+    let text = "0x800 ?  1\t#  2048 B\n\
+                0x0 0x800 +\t#         0B       2048\n\
+                0x800 0x800 - # note\n";
+    let mf = load_text("trailing", text).expect("ddrescue's annotated map");
+    assert_eq!(mf.ranges_with(&[SectorStatus::Finished]), vec![(0, 0x800)]);
+    assert_eq!(
+        mf.ranges_with(&[SectorStatus::Unreadable]),
+        vec![(0x800, 0x800)]
+    );
+}
+
+#[test]
+fn a_map_saved_while_ddrescue_sweeps_loads() {
+    load_text("sweeping", "0x0 % 1\n0x0 0x800 +\n").expect("`%` is a current status");
+}
+
+#[test]
+fn a_comment_in_another_encoding_does_not_refuse_the_map() {
+    let p = tmpfile("latin1");
+    std::fs::write(
+        &p,
+        b"# Command line: ddrescue /dev/sr0 Am\xe9lie.iso\n0x0 0x800 +\n",
+    )
+    .unwrap();
+    let mf = Mapfile::load(&p);
+    let _ = std::fs::remove_file(&p);
+    assert_eq!(mf.expect("a comment").stats().bytes_good, 2048);
+}
+
+#[test]
+fn a_current_ddrescue_heading_keeps_its_creator() {
+    let p = tmpfile("heading");
+    std::fs::write(
+        &p,
+        "# Mapfile. Created by GNU ddrescue version 1.27\n0x0 0x800 ?\n",
+    )
+    .unwrap();
+    let mut mf = Mapfile::load(&p).unwrap();
+    mf.record(0, 2048, SectorStatus::Finished).unwrap();
+    mf.flush().unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    let _ = std::fs::remove_file(&p);
+    assert!(
+        text.contains("Created by GNU ddrescue version 1.27"),
+        "{text}"
+    );
+}

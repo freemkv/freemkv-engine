@@ -3799,6 +3799,33 @@ fn a_key_stop_in_a_patch_pass_fails_the_run_even_under_the_finish_policy() {
     assert!(stats.bytes_retryable > 0);
 }
 
+// Another disc in the drive must not end the passes in a promotion of this disc's damage.
+#[test]
+fn another_disc_in_a_patch_pass_fails_the_run_even_under_the_finish_policy() {
+    let (r, log, stats) = patch_failure_run(
+        Some(OnPatchFailure::Finish),
+        || libfreemkv::Error::MapfileInvalid {
+            kind: "disc-mismatch",
+        },
+        "patch-disc-mismatch",
+    );
+    assert!(
+        matches!(
+            r,
+            Err(libfreemkv::Error::MapfileInvalid {
+                kind: "disc-mismatch"
+            })
+        ),
+        "{r:?}"
+    );
+    assert_eq!(
+        log.patch_failed.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(stats.bytes_unreadable, 0);
+    assert!(stats.bytes_retryable > 0);
+}
+
 // Cancels its op just before the first patch pass sets up.
 struct StopBeforePatch {
     inner: MultiSpotReader,

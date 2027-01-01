@@ -82,3 +82,12 @@ fn no_title_yields_an_empty_drilldown() {
     assert!(shared.located.ranges.is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_title_without_extents_or_size_counts_all_the_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let map = fragmented_mapfile(dir.path());
+    let title = libfreemkv::DiscTitle::empty();
+    let shared = SharedPatchState::from_map(&map, Some(&title));
+    assert_eq!(shared.bad_bytes_in_title, 9000 * SECTOR);
+}
