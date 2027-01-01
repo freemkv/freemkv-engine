@@ -916,17 +916,35 @@ fn map_ends_early(path: &std::path::Path, map: &mapfile::Mapfile) -> Result<bool
     Ok(false)
 }
 
-/// Refuse the image at `path` as a whole-disc image (`iso://` copy, `dir://` extract) when
-/// its sidecar mapfile says part of the disc was never read: it was staged for an MKV rip (a
-/// recorded scope), its rip was stopped, or the mapfile ends before the image does. Damage
-/// that was tried and recorded does not refuse it. A missing mapfile is fine; an unreadable
-/// one is an error.
+// The image's length and the end of its map's Finished data, when that lies past the image: it
+// was cut. Unread or damaged sectors there are no loss. `None` for a device or a missing image.
+fn cut_image(path: &std::path::Path, map: &mapfile::Mapfile) -> Result<Option<(u64, u64)>> {
+    let image = image_state(path, map.total_size())?;
+    if image.len == 0 && !path.try_exists().map_err(Error::from)? {
+        return Ok(None);
+    }
+    let finished = map.ranges_with(&[mapfile::SectorStatus::Finished]);
+    let end = finished.last().map_or(0, |&(p, n)| p.saturating_add(n));
+    let held = image.len.div_ceil(2048).saturating_mul(2048);
+    Ok((end > held).then_some((image.len, end)))
+}
+
+/// Refuse the image at `path` as a whole-disc image (`iso://` copy, `dir://` extract) when its
+/// sidecar mapfile says part of the disc is not in it: it was staged for an MKV rip (a recorded
+/// scope), its rip was stopped, the mapfile is empty or ends more than 32 MiB before an image that
+/// still ends in zeros ([`Error::ImageScoped`]), or the image was cut shorter than what was read
+/// ([`Error::ImageTruncated`]). A shorter or written tail past the mapfile is taken for padding
+/// or appended data, and logged. Recorded damage does not refuse it. A missing mapfile is fine;
+/// an unreadable one is an error.
 pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
     match mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)) {
         Ok(map) if map.is_partial() || map_ends_early(path, &map)? => Err(Error::ImageScoped {
             path: path.display().to_string(),
         }),
-        Ok(_) => Ok(()),
+        Ok(map) => match cut_image(path, &map)? {
+            Some((have, want)) => Err(Error::ImageTruncated { have, want }),
+            None => Ok(()),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::from(e)),
     }

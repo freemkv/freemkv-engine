@@ -332,8 +332,9 @@ whose drive could not locate a bus-encrypted stream file still rips; the plain
 located, then fills the rest. Before using an image as a whole-disc source
 (`iso://` → `iso://`, `dir://`), call `ensure_whole_image(path)`: it returns
 E6022 for a staged image, one with sectors never read (a stopped rip: resume
-it first), or one whose mapfile is empty or ends long before the image does.
-Recorded damage does not refuse it. Before
+it first), or one whose mapfile is empty or ends more than 32 MiB before an
+image that still ends in zeros. An image cut shorter than what its mapfile
+calls read is E6015. Recorded damage does not refuse it. Before
 muxing titles from an image, call `ensure_titles_staged(path, &disc, &indices)`:
 it returns E6022 when the image does not hold every sector of those titles:
 outside a staged image's scope, or never read (a stopped rip).
