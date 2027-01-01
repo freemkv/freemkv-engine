@@ -210,8 +210,9 @@ pub struct RunWith<'a> {
     /// The front end's own stop token, used as the run's halt; the [`Sink`]'s
     /// `should_cancel` still cancels it.
     pub halt: Option<libfreemkv::Halt>,
-    /// The front end's own listener for the library's run events (read progress, skipped
-    /// sectors, the output opening), beside the [`Sink`].
+    /// The front end's own listener for the library's run events, beside the [`Sink`]: a title
+    /// run's read progress, skipped sectors and output opening; an image or folder run's
+    /// passes.
     pub events: Option<std::sync::Arc<dyn libfreemkv::Events>>,
 }
 
@@ -492,6 +493,36 @@ fn whole_source<'a>(
     }
 }
 
+// The Sink, with each pass report also given to the front end's own listener.
+struct Tee<'a> {
+    sink: &'a dyn Sink,
+    events: Option<std::sync::Arc<dyn libfreemkv::Events>>,
+}
+
+impl Sink for Tee<'_> {
+    fn log(&self, level: crate::Level, msg: &str) {
+        self.sink.log(level, msg)
+    }
+    fn title_opened(&self, title: &libfreemkv::DiscTitle) {
+        self.sink.title_opened(title)
+    }
+    fn progress(&self, p: &crate::sink::Progress) {
+        self.sink.progress(p)
+    }
+    fn completed(&self, outcome: &crate::Outcome) {
+        self.sink.completed(outcome)
+    }
+    fn event(&self, e: &Event<'_>) {
+        if let (Event::Pass(p), Some(own)) = (e, &self.events) {
+            own.event(&libfreemkv::Event::Pass(p));
+        }
+        self.sink.event(e)
+    }
+    fn should_cancel(&self) -> bool {
+        self.sink.should_cancel()
+    }
+}
+
 // A whole-disc copy (decrypted unless raw) into `path`: one plain pass, one resumable pass
 // (`plan.multipass` with no `with.passes`), or the full recovery loop; resumable against
 // the image's mapfile.
@@ -515,8 +546,11 @@ fn image(
         passes,
         scope: staged,
         locked,
+        events,
         ..
     } = with;
+    let tee = Tee { sink, events };
+    let sink: &dyn Sink = &tee;
     let ring = keys.as_ref().filter(|_| !plan.raw);
     let mut source = whole_source(plan, held, scope, ring, sources, halt, sink)?;
     // The image and its mapfile are held under `<image>.lock` for the whole write (stop
@@ -699,12 +733,14 @@ fn tree(
         return Err(libfreemkv::Error::DirRawRejected);
     }
     let scope = libfreemkv::keys::KeyScope::WholeDisc;
-    let RunWith { keys, held, .. } = with;
+    let RunWith {
+        keys, held, events, ..
+    } = with;
     let mut source = whole_source(plan, held, scope, keys.as_ref(), sources, halt, sink)?;
     sink.event(&Event::Phase { name: "extract" });
     let mut out = libfreemkv::io::TreeSink::create(path, plan.force)?;
     type Extracted = crate::Result<libfreemkv::ExtractResult>;
-    let extract = crate::run::with_pass_events(sink, halt, |ctx| -> Extracted {
+    let extract = crate::run::with_pass_events(sink, events, halt, |ctx| -> Extracted {
         match &mut source {
             Source::Held(disc, r) => {
                 let reader: &mut dyn libfreemkv::SectorSource = match r {

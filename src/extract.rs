@@ -43,7 +43,7 @@ pub fn extract_tree_with(
     crate::run::with_cancel_watcher(sink, |halt| {
         let opts = libfreemkv::ExtractOptions { force, keys };
         let halt = libfreemkv::Halt::from_arc(halt.clone());
-        crate::run::with_pass_events(sink, &halt, |ctx| {
+        crate::run::with_pass_events(sink, None, &halt, |ctx| {
             disc.extract_tree(reader, dest, &opts, ctx)
         })
     })

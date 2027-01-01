@@ -169,9 +169,11 @@ impl ProgressBridge<'_> {
 
 // Runs a library stage that reports `Event::Pass` through its `Ctx` (a folder extraction),
 // the newest tick reaching `sink` through a [`ProgressBridge`]. A `Ctx` listener is `'static`
-// and the sink is borrowed, so a scoped watcher carries the ticks across.
+// and the sink is borrowed, so a scoped watcher carries the ticks across. `events` is the
+// front end's own listener, hearing every event as it is raised.
 pub(crate) fn with_pass_events<T>(
     sink: &dyn Sink,
+    events: Option<std::sync::Arc<dyn libfreemkv::Events>>,
     halt: &libfreemkv::Halt,
     f: impl FnOnce(&libfreemkv::Ctx) -> T,
 ) -> T {
@@ -203,6 +205,9 @@ pub(crate) fn with_pass_events<T>(
         let _wake = WakeOnDrop(watcher.thread().clone());
         let _signal_done = SignalDone(&done);
         let ctx = ctx(halt).with_events(Arc::new(move |e: &libfreemkv::Event<'_>| {
+            if let Some(own) = &events {
+                own.event(e);
+            }
             if let libfreemkv::Event::Pass(p) = *e {
                 *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
             }
