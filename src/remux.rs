@@ -763,7 +763,7 @@ impl Drop for DeleteOnDrop {
 }
 
 // Removes the partial file unless disarmed — every early return and a panic included.
-struct PartialFile<'a>(Option<&'a Path>);
+struct PartialFile<'a>(Option<&'a Path>, fn(&Path) -> io::Result<()>);
 
 impl PartialFile<'_> {
     fn disarm(&mut self) {
@@ -774,7 +774,7 @@ impl PartialFile<'_> {
 impl Drop for PartialFile<'_> {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+            let _ = (self.1)(path);
         }
     }
 }
@@ -826,6 +826,10 @@ pub(crate) trait RemuxIo: Sync {
         Ok(None)
     }
     fn timing(&self) -> RemuxTiming;
+    /// How the landing's cleanup removes a file; a test seam for a mount that hangs.
+    fn remover(&self) -> fn(&Path) -> io::Result<()> {
+        |path| std::fs::remove_file(path)
+    }
     /// Move `landing` to `target` only if `target` is absent.
     fn publish(&self, landing: &Path, target: &Path) -> io::Result<()> {
         libfreemkv::io::publish::no_replace(landing, target)
@@ -915,7 +919,7 @@ fn land_verified(
     let lock = halt.linked(|h| ArtifactLock::acquire(&job.target, &watch, h))?;
     let _lock = DeleteOnDrop(Some(lock));
     remove_stale_partial(partial)?;
-    let mut guard = PartialFile(Some(partial));
+    let mut guard = PartialFile(Some(partial), rio.remover());
 
     sink.event(&Event::Phase { name: "mux" });
     let dest = format!("mkv://{partial_str}");
@@ -950,7 +954,7 @@ fn land_verified(
     if staged_partial.is_some() {
         sink.event(&Event::Phase { name: "copy" });
         remove_stale_partial(&target_partial)?;
-        remote_guard = Some(PartialFile(Some(&target_partial)));
+        remote_guard = Some(PartialFile(Some(&target_partial), rio.remover()));
         copy_staged(partial, &target_partial, halt, sink, rio, timing)?;
         durable_sync(rio, &target_partial, halt, sink, timing)?;
         // Check the NAS copy itself before replacing an existing library file.

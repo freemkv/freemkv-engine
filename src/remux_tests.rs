@@ -1802,10 +1802,10 @@ fn a_partial_file_guard_removes_its_file_unless_disarmed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.partial");
     std::fs::write(&path, b"x").unwrap();
-    drop(PartialFile(Some(&path)));
+    drop(PartialFile(Some(&path), OsRemuxIo.remover()));
     assert!(!path.exists());
     std::fs::write(&path, b"x").unwrap();
-    let mut guard = PartialFile(Some(&path));
+    let mut guard = PartialFile(Some(&path), OsRemuxIo.remover());
     guard.disarm();
     drop(guard);
     assert!(path.exists());
