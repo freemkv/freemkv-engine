@@ -1083,6 +1083,10 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
     let toks: Vec<&str> = base.split_whitespace().collect();
     // Capitals tell a code from a word only in a label that also has small letters.
     let caps_label = !base.chars().any(char::is_lowercase);
+    // "3-D" is two tokens here. Only with its hyphen: "IRON_MAN_3_D" may be part 3.
+    let hyphen_3d = label
+        .split(|c: char| c == '_' || c.is_whitespace())
+        .any(|word| word.eq_ignore_ascii_case("3-d"));
     let is_junk = |tok: &str| match sure && caps_label {
         true => is_known_junk(tok),
         false => is_trailing_junk(tok),
@@ -1135,10 +1139,16 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
         }
         let titles_own =
             sure && starts_with_title_number(last) && !is_edition_number(last, toks.get(kept));
-        if kept == 1 || titles_own || !is_junk(last) || variants.len() >= MAX_QUERY_VARIANTS {
+        let is_3d =
+            hyphen_3d && kept > 2 && toks[kept - 2] == "3" && last.eq_ignore_ascii_case("d");
+        if kept == 1
+            || titles_own
+            || !(is_3d || is_junk(last))
+            || variants.len() >= MAX_QUERY_VARIANTS
+        {
             break;
         }
-        end = kept - 1;
+        end = kept - if is_3d { 2 } else { 1 };
     }
     variants
 }
