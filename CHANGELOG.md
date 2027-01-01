@@ -78,6 +78,12 @@ project follows semantic versioning.
 - A recovery resuming a mapfile that does not name its raw/decrypted mode reports the progress it starts from, not zeros.
 - A mapfile with too many gaps or scope ranges is refused, and the largest one accepted can be saved and loaded again.
 - Retry passes no longer read a sector again that the sector before it already brought back.
+- A sequel whose number is joined to its word (`DUNE_PART2`, `GUARDIANS_OF_THE_GALAXY_VOL2`, `TOY_STORY3`) is looked up under its own number and no longer filed as the first film.
+- A disc label with a season number above 99 ("F1 Season 2021") keeps it in the title and is no longer filed as a film of the shorter name.
+- A TV disc that TMDB matched to a film no longer takes the episode names of an unrelated show.
+- Languages can be given by their everyday English names, such as Greek, Cantonese, Mandarin, Farsi or Punjabi.
+- `zh-yue` means Cantonese and `zh-cmn` Mandarin, no longer any Chinese track.
+- A rejected TMDB key is logged for every client that meets it, not only for the first one in a minute.
 
 ## [1.8.15] — 2026-12-30
 
