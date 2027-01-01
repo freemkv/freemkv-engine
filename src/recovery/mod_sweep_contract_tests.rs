@@ -968,6 +968,25 @@ fn a_resumed_sweep_over_a_cut_image_with_another_disc_is_refused() {
     assert_eq!(after.len(), image.len(), "the cut image was grown");
 }
 
+// With nothing left to read, a drive reset does not fail the same disc's sweep.
+#[test]
+fn a_unit_attention_does_not_end_a_sweep_with_nothing_to_read() {
+    let mut first = true;
+    let before: Before = Box::new(move |lba, _| {
+        std::mem::take(&mut first).then(|| Error::DiscRead {
+            sector: u64::from(lba),
+            status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+            sense: Some(libfreemkv::scsi::ScsiSense {
+                sense_key: 0x06,
+                asc: 0x29,
+                ascq: 0x00,
+            }),
+        })
+    });
+    let (res, _, _) = resume_labelled(8192, 8192, b'A', before);
+    res.expect("the same disc");
+}
+
 #[test]
 fn a_resume_over_an_annotated_map_keeps_the_image() {
     let dir = tempfile::tempdir().unwrap();

@@ -1623,6 +1623,15 @@ fn another_disc_is_refused_beside_a_dead_descriptor_sector() {
     }));
 }
 
+// A reset is told first, and says nothing of the disc.
+#[test]
+fn another_disc_is_refused_after_a_reported_reset() {
+    let mut first = true;
+    assert_another_disc_refused(Box::new(move |lba, _| {
+        std::mem::take(&mut first).then(|| sense_error(lba, 0x06, 0x29))
+    }));
+}
+
 #[test]
 fn a_stop_during_the_last_check_of_the_disc_is_a_stop() {
     let disc = guard_disc(200);
