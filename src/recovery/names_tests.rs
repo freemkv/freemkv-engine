@@ -678,7 +678,7 @@ fn a_fill_rollback_waits_for_a_readable_mapfile() {
     crash_at(&iso, At::Marked);
     assert_eq!(status(&iso, mirror), SectorStatus::Finished, "marked");
     let aside = break_mapfile(&iso);
-    assert_eq!(super::settle_names_undo(&iso), Settled::StatusOwed);
+    assert_eq!(super::settle_names_undo(&iso), Settled::UndoKept);
     assert!(names_undo_path(&iso).exists());
     assert!(lists(&iso, "AACS"), "bytes rolled back");
     mend_mapfile(&iso, &aside);

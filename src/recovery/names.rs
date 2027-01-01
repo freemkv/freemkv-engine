@@ -221,7 +221,7 @@ pub(crate) enum Settled {
     Done,
     /// The original bytes are back, but the undo is kept: resetting a mirror sector's status, or
     /// deleting the undo, failed.
-    StatusOwed,
+    UndoKept,
     /// The undo is kept with these sectors not rolled back.
     Unrestored(Vec<u32>),
     /// The undo is kept and cannot be read: its sectors are unknown.
@@ -295,7 +295,7 @@ pub(crate) fn settle_names_undo(path: &Path) -> Settled {
                 // the disc's own copy, which matches the restored main.
                 if let Err(e) = reset_fills(path, &todo) {
                     failed("reset status", &e);
-                    return Settled::StatusOwed;
+                    return Settled::UndoKept;
                 }
                 rolled_back = true;
             }
@@ -306,7 +306,7 @@ pub(crate) fn settle_names_undo(path: &Path) -> Settled {
         Err(e) => {
             failed("remove", &e);
             if rolled_back {
-                Settled::StatusOwed
+                Settled::UndoKept
             } else {
                 Settled::Done
             }
