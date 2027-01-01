@@ -93,59 +93,45 @@ pub(super) fn copy_all(
     copied: &AtomicU64,
     quit: &AtomicBool,
 ) -> io::Result<u64> {
-    match dst {
-        #[cfg(target_os = "linux")]
-        StagedDst::File(file) => copy_kernel(src, file, copied, quit),
-        #[cfg(not(target_os = "linux"))]
-        StagedDst::File(file) => copy_buffered(src, file, copied, quit),
-        StagedDst::Writer(w) => copy_buffered(src, &mut **w, copied, quit),
+    // File to file in the kernel (std's `io::copy` uses `copy_file_range`, falling back to
+    // sendfile or a buffer itself), no userspace copy.
+    #[cfg(target_os = "linux")]
+    if let StagedDst::File(file) = dst {
+        return copy_chunks(copied, quit, || {
+            io::copy(&mut Read::take(&mut *src, COPY_CHUNK as u64), &mut *file)
+        });
     }
+    // The portable way, through a buffer.
+    let dst: &mut dyn Write = match dst {
+        StagedDst::File(file) => file,
+        StagedDst::Writer(w) => &mut **w,
+    };
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let done = copy_chunks(copied, quit, || {
+        let n = src.read(&mut buf)?;
+        dst.write_all(&buf[..n])?;
+        Ok(n as u64)
+    })?;
+    dst.flush()?;
+    Ok(done)
 }
 
-// File to file in the kernel (std's `io::copy` uses `copy_file_range`, falling back to
-// sendfile or a buffer itself), no userspace copy; same progress and stop checks per chunk.
-#[cfg(target_os = "linux")]
-fn copy_kernel(
-    src: &mut std::fs::File,
-    dst: &mut std::fs::File,
+// Calls `copy_one` until it copies nothing, with the progress and stop checks between calls.
+fn copy_chunks(
     copied: &AtomicU64,
     quit: &AtomicBool,
+    mut copy_one: impl FnMut() -> io::Result<u64>,
 ) -> io::Result<u64> {
     let mut done = 0u64;
     loop {
         if quit.load(Ordering::Relaxed) {
             return Err(libfreemkv::Error::Halted.into());
         }
-        let n = io::copy(&mut Read::take(&mut *src, COPY_CHUNK as u64), &mut *dst)?;
+        let n = copy_one()?;
         if n == 0 {
             return Ok(done);
         }
         done += n;
         copied.store(done, Ordering::Relaxed);
     }
-}
-
-// The portable loop, through a buffer.
-fn copy_buffered(
-    src: &mut std::fs::File,
-    dst: &mut dyn Write,
-    copied: &AtomicU64,
-    quit: &AtomicBool,
-) -> io::Result<u64> {
-    let mut buf = vec![0u8; COPY_CHUNK];
-    let mut done = 0u64;
-    loop {
-        if quit.load(Ordering::Relaxed) {
-            return Err(libfreemkv::Error::Halted.into());
-        }
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        dst.write_all(&buf[..n])?;
-        done += n as u64;
-        copied.store(done, Ordering::Relaxed);
-    }
-    dst.flush()?;
-    Ok(done)
 }
