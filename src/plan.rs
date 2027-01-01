@@ -193,8 +193,8 @@ pub struct TitleOptions {
 pub struct RunWith<'a> {
     /// The key sources to ask instead of [`Plan::keys`] (a seeded factory, a test seam).
     pub sources: Option<libfreemkv::KeySourceFactory>,
-    /// The rip's key ring, acquired once up front (KU §2.1): the run reads through it and
-    /// asks no key source.
+    /// The rip's key ring, acquired once up front (KU §2.1): the run reads through it and looks
+    /// up no key. A drive the run opens itself may still ask the sources for host certificates.
     pub keys: Option<libfreemkv::keys::KeyRing>,
     /// A source the front end already opened.
     pub held: Option<Held<'a>>,

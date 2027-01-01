@@ -1,12 +1,12 @@
 //! ISO/disc → MKV muxing, the multi-title rip loop, and the drive bring-up
 //! ([`open_scan`]) the disc path starts from.
 //!
-//! Resolves which titles to rip, muxes each through `libfreemkv::mux_with_keys`,
-//! and decides when a failure is fatal vs skippable. Three load-bearing
-//! behaviours: fail-fast on a disc-level key failure (every title would fail
-//! identically), cancel is a full stop (not a per-title cancel), and a
-//! main-title default (via [`Selection`]) so an obfuscated disc doesn't rip
-//! everything by accident.
+//! Resolves which titles to rip, muxes each through `libfreemkv::mux_with_keys`
+//! (`mux_url` for a URL source), and decides when a failure is fatal vs
+//! skippable. Three load-bearing behaviours: fail-fast on a disc-level key
+//! failure (every title would fail identically), cancel is a full stop (not a
+//! per-title cancel), and a main-title default (via [`Selection`]) so an
+//! obfuscated disc doesn't rip everything by accident.
 
 use crate::job::{Selection, StreamFilter};
 use crate::sink::{Level, Sink};
@@ -259,7 +259,7 @@ where
     let mut last_failure = None;
 
     for &idx in indices {
-        // (2) Poll for a full-stop between titles.
+        // Poll for a full stop between titles.
         if sink.should_cancel() {
             sink.log(Level::Info, "cancelled — stopping the whole rip");
             return RipOutcome::Halted;

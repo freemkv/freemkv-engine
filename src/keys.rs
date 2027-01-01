@@ -129,8 +129,9 @@ pub(crate) fn main_scope(disc: &libfreemkv::Disc) -> Vec<usize> {
 
 /// Resolve a rip's keys ONCE, before any output (KU §2.1, §2.3). `seed` is a set the rip
 /// already holds (its keys join the pool first); [`resolve_for_rip_traced`] also returns the
-/// walk. `halt` stops the resolve and its retry waits. The factory is dropped by the resolve, so
-/// nothing can ask a source after this returns; the set is memory-only.
+/// walk. `halt` stops the resolve and its retry waits. The sources built for this resolve are
+/// dropped when it returns; only a caller that keeps the factory can ask again. The set is
+/// memory-only.
 ///
 /// `Err` refuses the rip before any output (E7022/E7032 Missing, E7013, E7026, E7028–30 or
 /// E7035–41 the key service, `Halted`).
