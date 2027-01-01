@@ -229,7 +229,8 @@ impl MapfileDisown {
         live.push((self.1.clone(), Arc::downgrade(&self.0)));
     }
 
-    /// The counts of the map as its file last held them, never more than the file holds.
+    /// The counts of the map as its file last held its runs, in the pass's own scope
+    /// ([`Mapfile::note_saved`]). Never more than the file holds.
     pub(crate) fn saved_stats(&self) -> MapStats {
         *self.2.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -309,7 +310,8 @@ pub struct Mapfile {
     /// [`canonical`] of `path`, resolved at the first save or handle: at the start of a pass,
     /// while the output still answers.
     listed_as: OnceLock<PathBuf>,
-    /// `stats()` as of the last save (or the load): what [`MapfileDisown::saved_stats`] gives.
+    /// `stats()` as of the last save, load or [`Mapfile::note_saved`]: what
+    /// [`MapfileDisown::saved_stats`] gives.
     saved: Arc<Mutex<MapStats>>,
     /// See [`Mapfile::damage_epoch`].
     damage_epoch: u64,
@@ -456,14 +458,15 @@ impl Mapfile {
                 // Discriminate by ddrescue's line shape, not a `0x`-prefix heuristic
                 // (that dropped a data line whose size lacked `0x`). A current line's
                 // 2nd field is a single status char; a data line's is the size.
-                let fields: Vec<&str> = t.split_whitespace().collect();
+                // `is_current_line` looks at the first three fields.
+                let fields: Vec<&str> = t.split_whitespace().take(3).collect();
                 if is_current_line(&fields) {
                     continue;
                 }
                 // Otherwise it's a data line — fall through to entry parse.
             }
-            // Entry: `pos size statuschar`
-            let fields: Vec<&str> = t.split_whitespace().collect();
+            // Entry: `pos size statuschar`. Four fields are enough to see a long line.
+            let fields: Vec<&str> = t.split_whitespace().take(4).collect();
             if fields.len() < 3 {
                 // A short data line is dropped coverage, not noise: skipping it deletes
                 // its range from the gapless [0, total_size) partition, and skipping
