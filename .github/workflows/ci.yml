@@ -151,7 +151,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: freemkv-engine
-      - run: cargo test --tests
+      - run: cargo test --tests --no-fail-fast
         working-directory: freemkv-engine
 
   # cargo-deny — gates the RESOLVED dependency graph (RUSTSEC advisories, a
@@ -212,7 +212,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: freemkv-engine
-      - run: cargo test --release --tests
+      - run: cargo test --release --tests --no-fail-fast
         working-directory: freemkv-engine
 
   # ── Did this change break the front-ends? ───────────────────────────────────
