@@ -2102,14 +2102,16 @@ impl SectorSource for OnGrid {
 #[test]
 fn a_refused_warm_up_resets_the_wedge_streak_only_if_it_was_read() {
     type Refusal = fn() -> Error;
-    let rows: [(Refusal, u64, u32); 3] = [
-        (|| Error::WholeDiscKeyMissing, 1, 0),
-        (|| Error::DecryptFailed, 3, 0),
-        (|| Error::DecryptFailed, 1, 15),
+    let rows: [(Refusal, u32, u64, u32); 4] = [
+        (|| Error::WholeDiscKeyMissing, 14, 1, 0),
+        (|| Error::DecryptFailed, 14, 3, 0),
+        // The head of its unit, which was read all the same.
+        (|| Error::DecryptFailed, 15, 3, 0),
+        (|| Error::DecryptFailed, 14, 1, 15),
     ];
-    for (err, unit, want) in rows {
+    for (err, at, unit, want) in rows {
         let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-        let inner = Refusing { disc, at: 14, err };
+        let inner = Refusing { disc, at, err };
         let mut reader = OnGrid { inner, unit };
         let mut sink = RecordSink::default();
         let now = h.now_fn();
@@ -2117,8 +2119,9 @@ fn a_refused_warm_up_resets_the_wedge_streak_only_if_it_was_read() {
         ctx.wedge_streak = 15;
         let mut buf = [0u8; SECTOR as usize];
         let bad = SubRanges::from_section(16 * SECTOR, SECTOR);
-        let hit = prime_read(&mut ctx, &mut buf, 14 * SECTOR, ReadParams::fast(), &bad);
+        let pos = u64::from(at) * SECTOR;
+        let hit = prime_read(&mut ctx, &mut buf, pos, ReadParams::fast(), &bad);
         assert!(matches!(hit, ReadHit::Bad), "{}", err());
-        assert_eq!(ctx.wedge_streak, want, "{} unit {unit}", err());
+        assert_eq!(ctx.wedge_streak, want, "{} at {at} unit {unit}", err());
     }
 }

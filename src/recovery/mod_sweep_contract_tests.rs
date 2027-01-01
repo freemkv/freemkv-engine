@@ -1953,3 +1953,41 @@ fn a_sweep_that_reads_cuts_the_excess_it_could_not_check() {
     assert!(res.is_ok(), "{res:?}");
     assert_eq!(after.len(), 8192 * 2048);
 }
+
+fn unreadable(sector: u32, sense_key: u8) -> Error {
+    Error::DiscRead {
+        sector: u64::from(sector),
+        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+        sense: Some(libfreemkv::scsi::ScsiSense {
+            sense_key,
+            asc: 0x11,
+            ascq: 0x00,
+        }),
+    }
+}
+
+// The check gets no answer and a Stop ends the pass after it wrote some of it.
+#[test]
+fn a_stopped_sweep_keeps_the_excess_it_could_not_check() {
+    let before: Before = Box::new(|lba, _| match lba {
+        16 => Some(unreadable(16, 0x03)),
+        4096.. => Some(Error::Halted),
+        _ => None,
+    });
+    let (res, after, _) = resume_labelled(8202, 100, b'A', before);
+    let res = res.expect("a stop is not an error");
+    assert!(res.halted && res.bytes_good > 100 * 2048, "{res:?}");
+    assert_eq!(after.len(), 8202 * 2048, "the excess was cut");
+}
+
+// Neither the check nor the one block left reads: nothing was written into the image. A
+// recovered error, as its pause (5 s) is the shortest.
+#[test]
+fn a_sweep_that_writes_nothing_keeps_the_excess_it_could_not_check() {
+    let before: Before =
+        Box::new(|lba, _| (lba == 16 || lba >= 8160).then(|| unreadable(lba, 0x01)));
+    let (res, after, _) = resume_labelled(8202, 8160, b'A', before);
+    let res = res.expect("the pass goes on");
+    assert!(!res.halted && res.bytes_pending == 32 * 2048, "{res:?}");
+    assert_eq!(after.len(), 8202 * 2048, "the excess was cut");
+}
