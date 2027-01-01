@@ -140,6 +140,8 @@ pub struct OpenedImage {
     pub trace: libfreemkv::aacs::trace::ResolutionTrace,
     /// Label of the key source that keyed the first piece, if any.
     pub won: Option<String>,
+    // The VID the caller gave, for a later top-up: memory only.
+    vid: Option<[u8; 16]>,
     // The set after `keys_for`'s top-up, and whether `sources` were spent (asked at most once).
     top_up: std::sync::Mutex<TopUp>,
 }
@@ -479,6 +481,8 @@ fn key(
         sources,
         prescanned,
         trace,
+        // All zeros is no VID, and would hide the one the seed holds.
+        vid: vid.filter(|v| *v != [0u8; 16]),
     })
 }
 
@@ -610,7 +614,7 @@ impl OpenedImage {
         let no_sources: KeySourceFactory = std::sync::Arc::new(Vec::new);
         let factory = if ask { sources } else { &no_sources };
         let mut reader = raw_reader(&self.source)?;
-        let vid_in_hand = in_hand_vid_fingerprint(&self.disc, None, Some(&held.keys));
+        let vid_in_hand = in_hand_vid_fingerprint(&self.disc, self.vid, Some(&held.keys));
         let walk = std::sync::Mutex::new(Default::default());
         let seed = Some(&held.keys);
         let r = resolve(
@@ -619,7 +623,7 @@ impl OpenedImage {
             &scope,
             factory,
             seed,
-            None,
+            self.vid,
             halt,
             &walk,
         );
@@ -677,6 +681,7 @@ impl OpenedImage {
             prescanned: true,
             trace: Default::default(),
             won: None,
+            vid: None,
         }
     }
 }
