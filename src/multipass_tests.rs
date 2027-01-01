@@ -4570,6 +4570,10 @@ fn a_stopped_staging_does_not_read_its_mapfile_back() {
 fn the_sweep_start_reports_only_what_the_image_still_holds() {
     assert_eq!(first_pass_start_over(None, true, 0), 0);
     assert_eq!(first_pass_start_over(None, true, 64), 64 * 2048);
+    // Cut before its volume descriptors end (48 sectors), it is read from the start.
+    assert_eq!(first_pass_start_over(None, true, 40), 0);
+    assert_eq!(first_pass_start_over(None, true, 47), 0);
+    assert_eq!(first_pass_start_over(None, true, 48), 48 * 2048);
 }
 
 // A stopped run rates all the damage it found, the part still retryable included.
@@ -4662,11 +4666,10 @@ fn a_first_pass_over_a_staged_image_counts_what_the_sweep_will_read() {
 // The bus dies while the output hangs: whichever error wins, the output is not swept again.
 #[test]
 fn a_hung_output_is_not_swept_again_after_a_lost_bus() {
-    struct Hung<'h, 'a> {
-        halt: &'h crate::EngineHalt<'a>,
+    struct Hung {
         calls: u32,
     }
-    impl libfreemkv::SectorSource for Hung<'_, '_> {
+    impl libfreemkv::SectorSource for Hung {
         fn read_sectors(
             &mut self,
             _lba: u32,
@@ -4674,14 +4677,13 @@ fn a_hung_output_is_not_swept_again_after_a_lost_bus() {
             _buf: &mut [u8],
             _recovery: bool,
         ) -> libfreemkv::Result<usize> {
-            self.halt.mark_output_hung();
             Err(dead_bus())
         }
         fn capacity_sectors(&self) -> u32 {
             4096
         }
     }
-    impl PassHost for Hung<'_, '_> {
+    impl PassHost for Hung {
         fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
             self
         }
@@ -4699,10 +4701,8 @@ fn a_hung_output_is_not_swept_again_after_a_lost_bus() {
     };
     let op = libfreemkv::Halt::new();
     let halt = crate::EngineHalt::new(&op, None);
-    let mut host = Hung {
-        halt: &halt,
-        calls: 0,
-    };
+    let mut host = Hung { calls: 0 };
+    crate::recovery::TEARDOWN_ERROR.set(Some(|| libfreemkv::Error::PipelineJoinTimeout));
     let r = recover(
         &disc,
         &mut host,
@@ -4713,8 +4713,10 @@ fn a_hung_output_is_not_swept_again_after_a_lost_bus() {
         &crate::NoopSink,
         &halt,
     );
+    crate::recovery::TEARDOWN_ERROR.set(None);
     assert!(r.is_err(), "{r:?}");
     assert_eq!(host.calls, 0);
+    assert!(halt.output_hung());
 }
 
 // Once `failing`, a Stop lands as the drive's reads fail.
@@ -4999,4 +5001,87 @@ fn undecryptable_units_are_never_reported_as_no_loss() {
         assert!(!r.aborted_for_loss && !r.complete, "{r:?}");
         assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
     }
+}
+
+// The output hangs as a retry pass that failed ends: its mapfile is not read again.
+#[test]
+fn a_hung_output_beside_a_failed_retry_pass_is_not_read_again() {
+    struct HangsInPatch(PatchBreaker);
+    impl PassHost for HangsInPatch {
+        fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+            &mut self.0
+        }
+        fn before_patch(&mut self, pass: u32) {
+            self.0.before_patch(pass);
+            crate::recovery::TEARDOWN_ERROR.set(Some(|| libfreemkv::Error::PipelineJoinTimeout));
+        }
+    }
+    let (_dir, iso, _map, disc) = in_title_damage_fixture("hung-and-failed");
+    let mut host = HangsInPatch(PatchBreaker {
+        inner: never_healing_reader(),
+        patching: false,
+        error: || libfreemkv::Error::SourceTerminated,
+    });
+    let opts = MultipassOpts {
+        max_passes: 3,
+        on_patch_failure: OnPatchFailure::Finish,
+        ..Default::default()
+    };
+    let sink = HookSink::new("never-logged-trigger", false, Box::new(|| {}));
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None);
+    let r = recover(
+        &disc,
+        &mut host,
+        &iso,
+        &raw_job(&iso),
+        &opts,
+        None,
+        &sink,
+        &halt,
+    );
+    crate::recovery::TEARDOWN_ERROR.set(None);
+    let r = r.expect("Finish reports a result");
+    assert!(r.main_lost_ms.is_nan() && r.aborted_for_loss, "{r:?}");
+    let milestones = sink.milestones.lock().unwrap();
+    assert!(
+        milestones.iter().any(|m| m == "unmeasured"),
+        "{milestones:?}"
+    );
+    assert!(
+        !milestones.iter().any(|m| m.starts_with("promoted")),
+        "{milestones:?}"
+    );
+}
+
+// A loss that can be timed stays timed beside undecryptable units.
+#[test]
+fn a_timed_loss_stays_timed_beside_undecryptable_units() {
+    let (_dir, iso, mapfile, disc) = in_title_damage_fixture("timed-and-blanked");
+    let total = disc.capacity_bytes;
+    std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+    let mut map = Mapfile::create(&mapfile, total, "t").unwrap();
+    map.set_raw(true);
+    map.record(0, total, SectorStatus::Finished).unwrap();
+    map.record(1000 * 2048, 2048, SectorStatus::NonTrimmed)
+        .unwrap();
+    map.add_blanked(200);
+    map.flush().unwrap();
+    drop(map);
+    let opts = MultipassOpts {
+        max_passes: 1,
+        abort_on_lost_secs: GENEROUS_TOLERANCE_SECS,
+        ..Default::default()
+    };
+    let r = multipass_rip(
+        &disc,
+        &mut never_healing_reader(),
+        &iso,
+        &raw_job(&iso),
+        &opts,
+        &crate::sink::NoopSink,
+    )
+    .expect("a rip");
+    assert!(r.main_lost_ms.is_finite() && r.main_lost_ms > 0.0, "{r:?}");
+    assert!(!r.aborted_for_loss, "{r:?}");
 }
