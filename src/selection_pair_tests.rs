@@ -380,3 +380,39 @@ fn merged_overlap_equals_the_span_by_span_sum() {
     assert_eq!(a.shared(&b, &mut work), 16);
     assert_eq!(b.shared(&a, &mut work), 16);
 }
+
+#[test]
+fn too_many_titles_make_no_suggestion() {
+    let mut titles: Vec<_> = (0..4097)
+        .map(|i| one_segment(i * 10, i * 10 + 10))
+        .collect();
+    let model = SelectionModel::from_titles(&titles);
+    assert_eq!(
+        model.suggest_episodes(&StreamFilter::All, None, 600.0),
+        Suggestion::default()
+    );
+    // Only candidates count, not titles.
+    for title in &mut titles[3..] {
+        title.duration_secs = 0.0;
+    }
+    let model = SelectionModel::from_titles(&titles);
+    let suggestion = model.suggest_episodes(&StreamFilter::All, None, 600.0);
+    assert_eq!(suggestion.suggested, vec![0, 1, 2]);
+}
+
+#[test]
+fn a_spent_step_budget_makes_no_suggestion() {
+    let titles: Vec<_> = (0..3).map(|i| one_segment(i * 10, i * 10 + 10)).collect();
+    let model = SelectionModel::from_titles(&titles);
+    let suggest = |span_steps| {
+        let mut work = Work {
+            span_steps,
+            ..Work::default()
+        };
+        model.suggest_episodes_with_work(&StreamFilter::All, None, 600.0, &mut work)
+    };
+    for span_steps in [1 << 30, (1 << 30) - 1] {
+        assert_eq!(suggest(span_steps), Suggestion::default(), "{span_steps}");
+    }
+    assert_eq!(suggest((1 << 30) - 1000).suggested, vec![0, 1, 2]);
+}

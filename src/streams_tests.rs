@@ -1042,3 +1042,46 @@ fn an_extended_language_tag_names_its_specific_language() {
     assert_eq!(canonical_or_raw(Some("zh-yue")).as_deref(), Some("yue"));
     assert_eq!(canonical_language_code("ar-arz").as_deref(), Some("ara"));
 }
+
+#[test]
+fn a_name_two_languages_share_is_the_one_discs_tag() {
+    for (name, code) in [
+        ("Konkani", "kok"),
+        ("Dogri", "doi"),
+        ("Ainu", "ain"),
+        ("Fang", "fan"),
+        ("Marwari", "mwr"),
+        ("Malay", "msa"),
+        ("Nepali", "nep"),
+        ("Swahili", "swa"),
+    ] {
+        assert_eq!(
+            canonical_language_code(name).as_deref(),
+            Some(code),
+            "{name}"
+        );
+    }
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.streams = vec![sub(1, "kok"), sub(2, "eng")];
+    let konkani = StreamFilter::Langs(vec!["Konkani".into()]);
+    let picked = resolve_stream_selection(&title, &StreamFilter::None, &konkani);
+    assert_eq!(picked.unwrap().subtitle, PidFilter::Only(vec![1]));
+}
+
+#[test]
+fn language_names_ignore_the_case_of_every_letter() {
+    for (name, code) in [
+        ("BOKMÅL", "nob"),
+        ("NORWEGIAN BOKMÅL", "nob"),
+        ("VOLAPÜK", "vol"),
+        ("ömie", "aom"),
+        ("Ömie", "aom"),
+        ("Volapük", "vol"),
+    ] {
+        assert_eq!(
+            canonical_language_code(name).as_deref(),
+            Some(code),
+            "{name}"
+        );
+    }
+}

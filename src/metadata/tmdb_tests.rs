@@ -1506,3 +1506,97 @@ fn a_season_named_title_survives_four_packaging_codes() {
     assert!(is_confident_match(film, "Open Season 2", 2008));
     assert!(is_confident_match("Foo_Season_2_US_BD_UE_SE", "Foo", 2008));
 }
+
+#[test]
+fn a_joined_season_and_disc_token_names_both() {
+    for (label, season, disc) in [
+        ("FARGO_S2D3", 2, 3),
+        ("S01D02", 1, 2),
+        ("S2D1", 2, 1),
+        ("STAR_TREK_S3D2", 3, 2),
+        ("FARGO_S2DISC3", 2, 3),
+        ("FARGO_SEASON2D3", 2, 3),
+    ] {
+        assert_eq!(season_from_label(label), Some(season), "{label}");
+        assert_eq!(disc_from_label(label), Some(disc), "{label}");
+    }
+    for label in ["FARGO_S2D100", "FARGO_S0D1", "HEAT_S2D"] {
+        assert_eq!(season_from_label(label), None, "{label}");
+        assert_eq!(disc_from_label(label), None, "{label}");
+    }
+    let both = serde_json::json!({"results": [
+            {"media_type": "movie", "title": "Fargo", "release_date": "1996-03-08",
+             "popularity": 90.0},
+            {"media_type": "tv", "name": "Fargo", "first_air_date": "2014-04-15",
+             "popularity": 10.0}]});
+    let found = lookup_using("FARGO_S2D3", |q| match q {
+        "Fargo" => Ok(both.clone()),
+        _ => Ok(serde_json::json!({"results": []})),
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(found.media_type, MediaKind::Tv);
+    let media = crate::metadata::MediaMetadata::resolve(&Default::default(), None, &["FARGO_S2D3"]);
+    assert_eq!(
+        (media.kind, media.season, media.disc),
+        (Some(MediaKind::Tv), Some(2), Some(3))
+    );
+}
+
+#[test]
+fn a_format_code_run_on_is_no_sequel_number() {
+    for (label, title, year) in [
+        ("TOY_STORY4K", "Toy Story 4", 2019),
+        ("DESPICABLE_ME3D", "Despicable Me 3", 2017),
+        ("SPIDER_MAN3D", "Spider Man 3", 2007),
+        ("TOY_STORY4KBD3", "Toy Story 4", 2019),
+        ("TOY_STORY4K", "Toy", 2001),
+        ("TOY_STORY4K", "Toy Story", 1995),
+    ] {
+        assert!(!is_confident_match(label, title, year), "{label}: {title}");
+    }
+    assert_eq!(query_variants("TOY_STORY4K"), ["Toy Story4k", "Toy Story"]);
+    for (label, title, year) in [
+        ("DUNE_PART2DISC1", "Dune Part 2", 2024),
+        ("TOY_STORY3UHD", "Toy Story 3", 2010),
+        ("TOY_STORY3DVD1", "Toy Story 3", 2010),
+        ("TOY_STORY4D1", "Toy Story 4", 2019),
+        ("JOHN_WICK_CHAPTER3D1", "John Wick Chapter 3", 2019),
+        ("GAME_OF_THRONES_SEASON3D1", "Game of Thrones", 2011),
+        ("LOST_SEASON13D2", "Lost", 2004),
+        ("BREAKING_BAD_SEASON5PART2", "Breaking Bad", 2008),
+        ("TOY_STORY3BLU_RAY", "Toy Story 3", 2010),
+    ] {
+        assert!(is_confident_match(label, title, year), "{label}: {title}");
+    }
+}
+
+#[test]
+fn a_one_word_sequel_is_asked_with_its_space() {
+    for (label, title, year) in [
+        ("CARS2", "Cars 2", 2011),
+        ("CARS2_DISC1", "Cars 2", 2011),
+        ("CARS2_BD", "Cars 2", 2011),
+        ("SHREK2", "Shrek 2", 2004),
+        ("APOLLO13", "Apollo 13", 1995),
+        ("DISTRICT9", "District 9", 2009),
+    ] {
+        assert!(is_confident_match(label, title, year), "{label}: {title}");
+    }
+    assert_eq!(query_variants("CARS2_BD"), ["Cars2 Bd", "Cars2", "Cars 2"]);
+    for (label, only) in [
+        ("SE7EN", "Se7en"),
+        ("Se7en", "Se7en"),
+        ("U571", "U571"),
+        ("BD3", "Bd3"),
+        ("UPT1", "Upt1"),
+        ("HDR10", "Hdr10"),
+        ("PART2", "Part2"),
+        ("S2D1", "S2d1"),
+        ("AVATAR4K", "Avatar4k"),
+    ] {
+        assert_eq!(query_variants(label), [only], "{label}");
+    }
+    assert!(query_variants("DISC1").is_empty());
+    assert!(!is_confident_match("CARS2", "Cars", 2006));
+}
