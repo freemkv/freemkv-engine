@@ -2060,3 +2060,64 @@ fn a_warm_up_read_still_ends_the_chain_on_other_faults() {
     let bad = prime((15, 2), || Error::DecryptFailed);
     assert_eq!(bad, (HandlerOutcome::Fatal, true));
 }
+
+// `Refusing` with decrypt units of `unit` sectors.
+struct OnGrid {
+    inner: Refusing,
+    unit: u64,
+}
+
+impl PatchReader for OnGrid {
+    fn unit_block_end(&self, start: u64, end: u64) -> u64 {
+        let head = end - end % self.unit;
+        if head > start { head } else { end }
+    }
+}
+
+impl SectorSource for OnGrid {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> Result<usize> {
+        self.inner.read_sectors(lba, count, buf, recovery)
+    }
+
+    fn read_sectors_fua(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+        fua: bool,
+    ) -> Result<usize> {
+        self.inner.read_sectors_fua(lba, count, buf, recovery, fua)
+    }
+}
+
+// A refusal that followed a read shows the drive answers; a unit cut at its front is refused
+// unread and shows nothing.
+#[test]
+fn a_refused_warm_up_resets_the_wedge_streak_only_if_it_was_read() {
+    let rows: [(fn() -> Error, u64, u32); 3] = [
+        (|| Error::WholeDiscKeyMissing, 1, 0),
+        (|| Error::DecryptFailed, 3, 0),
+        (|| Error::DecryptFailed, 1, 15),
+    ];
+    for (err, unit, want) in rows {
+        let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
+        let inner = Refusing { disc, at: 14, err };
+        let mut reader = OnGrid { inner, unit };
+        let mut sink = RecordSink::default();
+        let now = h.now_fn();
+        let mut ctx = ctx!(reader, sink, now);
+        ctx.wedge_streak = 15;
+        let mut buf = [0u8; SECTOR as usize];
+        let bad = SubRanges::from_section(16 * SECTOR, SECTOR);
+        let hit = prime_read(&mut ctx, &mut buf, 14 * SECTOR, ReadParams::fast(), &bad);
+        assert!(matches!(hit, ReadHit::Bad), "{}", err());
+        assert_eq!(ctx.wedge_streak, want, "{} unit {unit}", err());
+    }
+}

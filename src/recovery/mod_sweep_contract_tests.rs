@@ -1810,3 +1810,62 @@ fn a_sweep_with_nothing_to_read_keeps_the_excess_it_cannot_check() {
     res.expect("nothing to read");
     assert!(after == image, "the excess was cut");
 }
+
+// A link cannot be swapped for a new file, so the late writer's hazard is at least logged.
+#[cfg(unix)]
+#[test]
+fn a_late_writer_behind_a_linked_image_is_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("held.iso");
+    let target = dir.path().join("nas.iso");
+    let d = disc(64);
+    std::fs::write(&target, vec![0u8; 64 * 2048]).unwrap();
+    std::os::unix::fs::symlink(&target, &iso).unwrap();
+    let writer = mapfile::Mapfile::create(&d.mapfile_for(&iso), 64 * 2048, "earlier run").unwrap();
+    writer.disown_handle().disown();
+    let text = logged(|| {
+        sweep(&d, &mut reader(64, |_| None), &iso, &opts(false, true)).unwrap();
+    });
+    drop(writer);
+    assert!(
+        text.contains("an abandoned writer still holds this image"),
+        "{text}"
+    );
+    let meta = std::fs::symlink_metadata(&iso).unwrap();
+    assert!(meta.file_type().is_symlink(), "the link was replaced");
+}
+
+// A drive that answers nothing shows neither whose the image is nor that the pass will write it.
+#[test]
+fn a_sweep_a_dead_drive_ends_keeps_the_excess() {
+    for finished in [100, 10] {
+        let dead: Before = Box::new(|_, _| {
+            Some(Error::ScsiError {
+                opcode: libfreemkv::scsi::SCSI_READ_10,
+                status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                sense: None,
+            })
+        });
+        let (res, after, image) = resume_labelled(8202, finished, b'A', dead);
+        assert!(res.is_err(), "finished={finished}: {res:?}");
+        assert!(after == image, "finished={finished}: the excess was cut");
+    }
+}
+
+// The undo is bound to the image's length: cut, it could never be applied.
+#[test]
+fn a_long_image_keeps_its_excess_while_an_undo_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("long.iso");
+    std::fs::write(&iso, vec![0x77u8; 100 * 2048]).unwrap();
+    let undo = names::names_undo_path(&iso);
+    std::fs::write(&undo, b"x").unwrap();
+    let cut = || {
+        let image = image_state(&iso, 64 * 2048).unwrap();
+        cut_if_checked(&iso, &image, true).unwrap();
+        std::fs::metadata(&iso).unwrap().len()
+    };
+    assert_eq!(cut(), 100 * 2048, "cut with an undo left");
+    std::fs::remove_file(&undo).unwrap();
+    assert_eq!(cut(), 64 * 2048);
+}

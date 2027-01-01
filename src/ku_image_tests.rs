@@ -265,6 +265,18 @@ fn a_segment_table_only_the_image_has_is_resolved_from_it() {
     };
     assert_eq!(open(both, &[F1, F2]).unwrap(), ForensicState::Resolved);
     assert_eq!(open(&[], &[]).unwrap(), ForensicState::None);
+
+    // The drive's keys serve, and the trace still says what was asked.
+    let opts = OpenImageOptions {
+        disc: Some(late_fmts_image().disc),
+        scope: Some(scope.clone()),
+        ..OpenImageOptions::seeded(fmts_factory(both, &[], &Calls::default()), set.clone())
+    };
+    let (r, trace) = crate::open_image_with_traced(&src, opts);
+    let opened = r.unwrap();
+    assert_eq!(opened.keys.status().forensic, ForensicState::None);
+    assert!(!trace.keys.is_empty(), "{trace:?}");
+    assert_eq!(opened.trace, trace);
 }
 
 /// EK12 (KU §3.2, §7.7 item 2): the engine image front door resolves once and hands the set

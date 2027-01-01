@@ -928,6 +928,61 @@ fn single_pass_reports_loss_as_unquantified_on_a_damaged_disc() {
 }
 
 #[test]
+fn a_stop_with_less_than_a_sector_damaged_is_not_clean() {
+    assert_eq!(
+        interrupted_severity(512, 0),
+        crate::DamageSeverity::Cosmetic
+    );
+}
+
+#[test]
+fn single_pass_damage_below_one_sector_is_not_clean() {
+    let (_dir, iso) = scratch_iso("single-sub-sector");
+    let sectors = 4096u32;
+    let disc = test_disc(sectors, vec![test_title(0, sectors)]);
+    let total = sectors as u64 * 2048;
+    let mapfile_path = disc.mapfile_for(&iso);
+    let _ = std::fs::remove_file(&mapfile_path);
+    let mut mf = crate::recovery::mapfile::Mapfile::create(&mapfile_path, total, "vTEST").unwrap();
+    mf.record(0, total, crate::recovery::mapfile::SectorStatus::Finished)
+        .unwrap();
+    mf.record(
+        1000 * 2048,
+        512,
+        crate::recovery::mapfile::SectorStatus::Unreadable,
+    )
+    .unwrap();
+    mf.flush().unwrap();
+    std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+
+    let mut reader = ZeroReader { capacity: sectors };
+    let mut job = raw_job(&iso);
+    job.mode = crate::RipMode::Single;
+    let opts = MultipassOpts {
+        max_passes: 0,
+        abort_on_lost_secs: 0,
+        is_iso_output: true,
+        ..Default::default()
+    };
+    let r = multipass_rip(
+        &disc,
+        &mut reader,
+        &iso,
+        &job,
+        &opts,
+        &crate::sink::NoopSink,
+    )
+    .expect("a fully-attempted mapfile with bad bytes is terminal");
+
+    assert_eq!(r.severity, crate::DamageSeverity::Cosmetic);
+    assert!(r.main_lost_ms.is_nan(), "{}", r.main_lost_ms);
+    assert_eq!(r.lost_bytes, 512);
+    assert!(!r.complete);
+
+    let _ = std::fs::remove_file(&mapfile_path);
+}
+
+#[test]
 fn multipass_rip_single_pass_mode_is_one_dispatch_no_retry_loop() {
     // max_passes == 0 -> plan_passes(0).multipass == false: one
     // `recovery::copy` dispatch, no sweep/patch split, no abort gate.
@@ -1391,7 +1446,7 @@ fn pass_should_decrypt_is_the_negation_of_raw() {
 }
 
 #[test]
-fn bad_sector_count_divides_bytes_into_whole_sectors() {
+fn bad_sector_count_counts_every_sector_begun() {
     assert_eq!(bad_sector_count(0, 0), 0);
     assert_eq!(bad_sector_count(2048, 0), 1);
     assert_eq!(bad_sector_count(0, 2048), 1);
@@ -1402,12 +1457,13 @@ fn bad_sector_count_divides_bytes_into_whole_sectors() {
     );
     assert_eq!(
         bad_sector_count(2047, 0),
-        0,
-        "a partial sector rounds down, it does not become a whole bad sector"
+        1,
+        "a partly bad sector is a bad sector"
     );
+    assert_eq!(bad_sector_count(1, 0), 1);
     assert_eq!(
         bad_sector_count(u64::MAX, u64::MAX),
-        u64::MAX / 2048,
+        u64::MAX.div_ceil(2048),
         "the sum saturates instead of wrapping to a tiny damage count"
     );
 }

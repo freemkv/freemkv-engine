@@ -228,7 +228,7 @@ fn sectors_bad_converts_bad_bytes_into_a_sector_count() {
 
     // 4096 unreadable + 2952 retryable = 7048 bytes, deliberately NOT a
     // multiple of 2048, so `/`, `%` and `*` all give different answers
-    // (3 vs 904 vs an overflow-saturated absurdity).
+    // (4 vs 904 vs an overflow-saturated absurdity).
     bridge.report_at(
         std::time::Instant::now(),
         &libfreemkv::progress::PassProgress {
@@ -250,9 +250,9 @@ fn sectors_bad_converts_bad_bytes_into_a_sector_count() {
 
     assert_eq!(
         sink.0.lock().unwrap().as_slice(),
-        &[3],
-        "7048 bad bytes is 3 whole bad sectors — unreadable and retryable \
-             are summed, then converted once, rounding down"
+        &[4],
+        "7048 bad bytes is 4 bad sectors, a partly bad sector is bad: unreadable \
+             and retryable are summed, then converted once"
     );
 }
 

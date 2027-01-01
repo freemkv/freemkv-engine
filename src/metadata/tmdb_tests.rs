@@ -1843,3 +1843,46 @@ fn a_capacity_code_is_no_disc_number() {
     assert_eq!(season_from_label("SHOW_S1_BD50"), Some(1));
     assert_eq!(season_from_label("FARGO_S2BD50"), Some(2));
 }
+
+#[test]
+fn a_bracketed_edition_or_format_word_is_peeled() {
+    for label in [
+        "Avatar (Extended Edition)",
+        "Avatar [Extended Edition]",
+        "Avatar ( Extended )",
+        "AVATAR_(EXTENDED_EDITION)",
+        "Avatar (UHD)",
+        "Avatar (2009) (Extended Edition)",
+        "Avatar (Director's Cut)",
+        "Avatar Director\u{2019}s Cut",
+        "Avatar Collectors' Edition",
+        "AVATAR_DIRECTOR_S_CUT",
+    ] {
+        assert!(
+            query_variants(label).contains(&"Avatar".to_string()),
+            "{label}"
+        );
+        assert!(is_confident_match(label, "Avatar", 2009), "{label}");
+    }
+    assert_eq!(
+        query_variants("Avatar (Extended Edition)"),
+        ["Avatar (extended Edition", "Avatar (extended", "Avatar"]
+    );
+}
+
+// In brackets a region names which show it is, and "Us?" ends a title: asked, never certain.
+#[test]
+fn a_bracketed_region_is_asked_not_confident() {
+    for (label, title, year) in [
+        ("Shameless (UK)", "Shameless", 2011),
+        ("SHAMELESS_(US)", "Shameless", 2011),
+        ("The Office (US Version)", "The Office", 2005),
+    ] {
+        assert!(
+            query_variants(label).contains(&title.to_string()),
+            "{label}"
+        );
+        assert!(!is_confident_match(label, title, year), "{label}");
+    }
+    assert!(!is_confident_match("Why Us?", "Why", 2000));
+}
