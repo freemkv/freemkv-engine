@@ -722,7 +722,12 @@ fn scoped_pass(
             && !within(&[S::NonTried])
             && within(&[S::NonTrimmed, S::NonScraped])
     };
-    if multipass && crate::Mapfile::load(&map_path).is_ok_and(|m| tried(&m)) {
+    // A patch refuses a cut image: the sweep reads its lost part again first.
+    let patchable = |m: &crate::Mapfile| {
+        let image = crate::recovery::image_state(path, m.total_size());
+        tried(m) && image.is_ok_and(|i| !i.is_short())
+    };
+    if multipass && crate::Mapfile::load(&map_path).is_ok_and(|m| patchable(&m)) {
         let opts = crate::PatchOptions {
             keys: job.keys.clone(),
             ..crate::PatchOptions::for_patch_pass(decrypt, Some(&bridge), None)

@@ -231,20 +231,15 @@ pub(crate) fn copy_titled(
         let image = image_state(path, disc_size)?;
         let iso_len = image.len;
         let iso_is_intact = image.is_intact();
-        // Damage recorded and the image cut short: the resumed sweep keeps what it still holds
-        // and reads the rest again.
-        if covers_disc
-            && bad_bytes > 0
-            && stats.bytes_nontried == 0
-            && image.is_short()
-            && iso_len >= 2048
-        {
+        // Fully attempted but the image cut short: the resumed sweep keeps what it still holds
+        // (damage recovered since may not read twice) and reads the rest again.
+        if covers_disc && stats.bytes_nontried == 0 && image.is_short() && iso_len >= 2048 {
             tracing::info!("copy dispatch: → sweep resume (the image was cut)");
             return sweep_internal(disc, reader, path, opts, true, halt, main_title);
         }
-        // Fully attempted, but the image is gone or short (with no damage recorded, a longer
-        // one is not intact either). Nothing below would read those sectors again: there is no
-        // NonTried range, a patch refuses the image and a terminal result has none. Start over.
+        // Fully attempted, but the image is gone (with no damage recorded, a longer one is not
+        // intact either). Nothing below would read those sectors again: there is no NonTried
+        // range, a patch refuses the image and a terminal result has none. Start over.
         let unusable = if bad_bytes == 0 {
             !iso_is_intact
         } else {
@@ -770,14 +765,25 @@ fn patch_internal(
         ..PatchOptions::for_patch_pass(opts.decrypt, opts.progress, opts.halt.clone())
     };
     let pr = patch::patch_titled(disc, reader, path, &patch_opts, halt, main_title)?;
-    tracing::info!(
-        target: "freemkv::disc",
-        phase = "patch_done",
-        bytes_recovered = pr.bytes_recovered_this_pass,
-        halted = pr.halted,
-        wedged_exit = pr.wedged_exit,
-        "Patch completed"
-    );
+    if pr.wedged_exit {
+        tracing::warn!(
+            target: "freemkv::disc",
+            phase = "patch_done",
+            bytes_recovered = pr.bytes_recovered_this_pass,
+            halted = pr.halted,
+            wedged_exit = true,
+            "Patch ended early: the drive stopped answering reads"
+        );
+    } else {
+        tracing::info!(
+            target: "freemkv::disc",
+            phase = "patch_done",
+            bytes_recovered = pr.bytes_recovered_this_pass,
+            halted = pr.halted,
+            wedged_exit = false,
+            "Patch completed"
+        );
+    }
     Ok(CopyResult::new(
         pr.bytes_total,
         pr.bytes_good,
