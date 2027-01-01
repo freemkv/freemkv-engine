@@ -14,6 +14,7 @@ use libfreemkv::sector::SectorSource;
 
 pub(crate) use patch::patch_titled;
 pub use patch::{patch, patch_with};
+pub(crate) use read_error::medium_absent;
 
 /// A genuine read fault — the drive answered with a status/sense, or the
 /// transport died under it. Everything else (a decrypt refusal, a contract

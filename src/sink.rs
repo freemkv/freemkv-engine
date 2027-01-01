@@ -153,8 +153,8 @@ pub enum RecoveryEvent<'a> {
     },
     /// Before pass `pass` the deliverable's scope was already fully recovered: the passes end.
     Converged { pass: u32 },
-    /// Patch pass `pass` failed with `error` under [`crate::OnPatchFailure::Finish`]: the
-    /// passes end and the recovery finishes with what was read.
+    /// Patch pass `pass` failed with `error` under [`crate::OnPatchFailure::Finish`]: the passes
+    /// end; the recovery finishes with what was read or, on a dead bus or no disc, wedged.
     PatchFailed {
         pass: u32,
         error: &'a libfreemkv::Error,

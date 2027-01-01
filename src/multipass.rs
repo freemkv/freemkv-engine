@@ -666,7 +666,7 @@ pub struct MultipassResult {
     pub aborted_for_loss: bool,
     /// Whether the rip was cancelled (halt) mid-pass.
     pub halted: bool,
-    /// Whether a TRANSPORT FAULT (a USB-bridge crash, `patch`'s `wedged_exit`) ended the run.
+    /// Whether a TRANSPORT FAULT (a dead bus, or no disc) ended the run, in or before a patch pass.
     ///
     /// Distinct from [`Self::halted`] (the user pressing Stop): its unreached ranges stay
     /// RETRYABLE, so the end-of-recovery promotion does not run. The front-end's cue to
@@ -740,8 +740,9 @@ pub enum OnPatchFailure {
     /// The run fails with the pass's error.
     Fail,
     /// The passes end and the recovery finishes with what was read (promotion, loss gate);
-    /// the failure is reported as [`RecoveryEvent::PatchFailed`]. A missing key (E7022,
-    /// E7032) or a disc change (UNIT ATTENTION) still fails the run: it is not disc damage.
+    /// the failure is reported as [`RecoveryEvent::PatchFailed`]. A dead bus or a missing disc
+    /// ends the run wedged instead under [`AfterWedge::Stop`]. A missing key (E7022, E7032) or
+    /// a disc change (UNIT ATTENTION) still fails the run: it is not disc damage.
     Finish,
 }
 
@@ -896,6 +897,36 @@ impl PassHost for ReaderHost<'_> {
 // The recovery milestone `e`, to the sink.
 fn milestone(sink: &dyn Sink, e: RecoveryEvent<'_>) {
     sink.event(&crate::sink::Event::Recovery(&e));
+}
+
+// A run that a dead bus or a missing disc ended: its damage stays retryable, so it is not
+// promoted, and a resume tries it again.
+fn wedged_result(
+    sink: &dyn Sink,
+    passes: u32,
+    good_bytes: u64,
+    unreadable_bytes: u64,
+    pending_bytes: u64,
+) -> MultipassResult {
+    sink.log(
+        Level::Warn,
+        "multipass_rip: patch pass ended on a transport fault — \
+         the remaining damage is still retryable; power-cycle the \
+         drive and resume from the mapfile",
+    );
+    MultipassResult {
+        unreadable_bytes,
+        pending_bytes,
+        good_bytes,
+        main_lost_ms: interrupted_lost_ms(unreadable_bytes, pending_bytes),
+        lost_bytes: unreadable_bytes,
+        severity: interrupted_severity(unreadable_bytes, pending_bytes),
+        passes,
+        aborted_for_loss: false,
+        halted: false,
+        wedged: true,
+        complete: false,
+    }
 }
 
 /// The one recovery implementation behind every `iso://` deliverable (CLI, app, server):
@@ -1120,6 +1151,26 @@ pub(crate) fn recover(
                     halted = true;
                     break;
                 }
+                // No bus or no disc as the pass was set up: the drive's fault, not damage.
+                // `IoError` is left out: it is the image's or the map's, not the drive's.
+                Err(e)
+                    if opts.on_patch_failure == OnPatchFailure::Finish
+                        && opts.after_wedge == AfterWedge::Stop
+                        && !halt.is_cancelled()
+                        && !matches!(e, libfreemkv::Error::IoError { .. })
+                        && (e.is_scsi_transport_failure()
+                            || crate::recovery::medium_absent(&e)) =>
+                {
+                    milestone(sink, RecoveryEvent::PatchFailed { pass, error: &e });
+                    halt.mark_wedged();
+                    return Ok(wedged_result(
+                        sink,
+                        passes,
+                        last_good,
+                        last_unreadable,
+                        last_pending,
+                    ));
+                }
                 Err(e)
                     if opts.on_patch_failure == OnPatchFailure::Finish
                         && !crate::recovery::is_key_stop(&e)
@@ -1157,25 +1208,13 @@ pub(crate) fn recover(
             // still retryable, and falling through would promote them to
             // permanently Unreadable, so a re-run would skip them forever.
             if exit == PassExit::Wedged && opts.after_wedge == AfterWedge::Stop {
-                sink.log(
-                    Level::Warn,
-                    "multipass_rip: patch pass ended on a transport fault — \
-                     the remaining damage is still retryable; power-cycle the \
-                     drive and resume from the mapfile",
-                );
-                return Ok(MultipassResult {
-                    unreadable_bytes: last_unreadable,
-                    pending_bytes: last_pending,
-                    good_bytes: last_good,
-                    main_lost_ms: interrupted_lost_ms(last_unreadable, last_pending),
-                    lost_bytes: last_unreadable,
-                    severity: interrupted_severity(last_unreadable, last_pending),
+                return Ok(wedged_result(
+                    sink,
                     passes,
-                    aborted_for_loss: false,
-                    halted: false,
-                    wedged: true,
-                    complete: false,
-                });
+                    last_good,
+                    last_unreadable,
+                    last_pending,
+                ));
             }
             sink.log(
                 Level::Info,
