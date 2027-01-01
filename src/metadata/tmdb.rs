@@ -758,16 +758,34 @@ fn strip_trailing_word_number<'a>(s: &'a str, words: &[&str]) -> Option<&'a str>
 /// A season marker is the signal that a disc is TV rather than a film, and the
 /// number is what the mover uses to place the rip under `Show (Year)/Season NN/`.
 /// Recognizes the spelled-out `SEASON_WORDS` followed by a number, or a
-/// compact `S<n>` token.
+/// compact `S<n>` token, alone or joined to the disc (`S2D3`).
 pub fn season_from_label(label: &str) -> Option<u16> {
-    number_after_word(label, SEASON_WORDS).or_else(|| compact_token_number(label, &["s"]))
+    number_after_word(label, SEASON_WORDS)
+        .or_else(|| joined_season_disc(label).map(|(season, _)| season))
+        .or_else(|| compact_token_number(label, &["s"]))
 }
 
 /// Parse a disc number from a `label`: "… Disc 2" → 2, "GOT_S3_D4" → 4,
-/// "BD1" → 1. Returns 1..=99, else `None`. Used to sequence a multi-disc set.
+/// "BD1" → 1, "S2D3" → 3. Returns 1..=99, else `None`. Used to sequence a multi-disc set.
 pub fn disc_from_label(label: &str) -> Option<u16> {
     number_after_word(label, DISC_WORDS)
-        .or_else(|| compact_token_number(label, &["disc", "disk", "bd", "d"]))
+        .or_else(|| joined_season_disc(label).map(|(_, disc)| disc))
+        .or_else(|| compact_token_number(label, DISC_PREFIXES))
+}
+
+const DISC_PREFIXES: &[&str] = &["disc", "disk", "bd", "d"];
+
+// The season and disc that one token joins: "S2D3", "S01D02", "SEASON2DISC3".
+fn joined_season_disc(label: &str) -> Option<(u16, u16)> {
+    label.split([' ', '_', '-', '.', ':']).find_map(|tok| {
+        let low = tok.to_lowercase();
+        let rest = (SEASON_WORDS.iter().find_map(|word| low.strip_prefix(word)))
+            .or_else(|| low.strip_prefix('s'))?;
+        let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let season = rest[..rest.len() - tail.len()].parse::<u16>().ok()?;
+        let disc = compact_token_number(tail, DISC_PREFIXES)?;
+        (1..=99).contains(&season).then_some((season, disc))
+    })
 }
 
 /// The number immediately following any of `words` in `s` (case-insensitive,
