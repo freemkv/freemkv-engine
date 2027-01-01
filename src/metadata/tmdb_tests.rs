@@ -1371,3 +1371,43 @@ fn pick_best_ranks_a_dated_film_above_an_undated_series_for_a_season_label() {
         assert_eq!(best.title, "Nightliner Rising");
     }
 }
+
+// The title asked with its season marker is an extra query: its loose hit or its failure
+// must not displace what the show's own title answers.
+#[test]
+fn a_season_label_takes_the_shortened_titles_guess() {
+    let show = "Law And Order";
+    for full in [
+        Ok(results_for("Law And Order Marathon", "2001-01-01", "tv")),
+        Err(Failure::Next),
+    ] {
+        let mut full = Some(full);
+        let full = std::cell::RefCell::new(&mut full);
+        let found = lookup_using("LAW_AND_ORDER_SEASON_5", |q| match q {
+            "Law And Order Season 5" => full.borrow_mut().take().unwrap(),
+            q if q == show => Ok(results_for("Law And Order UK", "2009-01-01", "tv")),
+            _ => Err(Failure::Stop),
+        });
+        assert_eq!(found.unwrap().unwrap().title, "Law And Order UK");
+    }
+}
+
+#[test]
+fn an_exact_shortened_title_is_the_guess_in_an_all_caps_label() {
+    let found = lookup_using("STAR_TREK_TMP", |q| match q {
+        "Star Trek Tmp" => Ok(results_for("Star Trek Memories", "2001-01-01", "movie")),
+        "Star Trek" => Ok(results_for("Star Trek", "2009-01-01", "movie")),
+        _ => Ok(serde_json::json!({"results": []})),
+    });
+    assert_eq!(found.unwrap().unwrap().title, "Star Trek");
+}
+
+#[test]
+fn no_query_follows_an_exact_shortened_title() {
+    let found = lookup_using("STAR_TREK_TMP", |q| match q {
+        "Star Trek Tmp" => Ok(serde_json::json!({"results": []})),
+        "Star Trek" => Ok(results_for("Star Trek", "2009-01-01", "movie")),
+        _ => Err(Failure::Stop),
+    });
+    assert_eq!(found.unwrap().unwrap().title, "Star Trek");
+}
