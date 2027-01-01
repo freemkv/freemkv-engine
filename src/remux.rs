@@ -622,8 +622,57 @@ fn with_mux_beat<R>(
     rio: &dyn RemuxIo,
     mux: impl FnOnce(&dyn Sink) -> R,
 ) -> R {
-    let _ = (dest, halt, rio);
-    mux(sink)
+    let beat = MuxBeat {
+        inner: sink,
+        path: output_file(dest),
+        every: rio.timing().lock_beat,
+        touch: rio.toucher(),
+        beat: Default::default(),
+    };
+    let r = mux(&beat);
+    if let Some(b) = beat.beat.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        b.stop(halt);
+    }
+    r
+}
+
+// The mux's sink, whose `"sync"` progress also beats the file the mux writes.
+struct MuxBeat<'a> {
+    inner: &'a dyn Sink,
+    path: Option<PathBuf>,
+    every: Duration,
+    touch: fn(&std::fs::File),
+    beat: std::sync::Mutex<Option<LockBeat>>,
+}
+
+impl Sink for MuxBeat<'_> {
+    fn log(&self, level: Level, msg: &str) {
+        self.inner.log(level, msg)
+    }
+    fn title_opened(&self, title: &libfreemkv::DiscTitle) {
+        self.inner.title_opened(title)
+    }
+    fn progress(&self, p: &crate::sink::Progress) {
+        self.inner.progress(p);
+        // The mux's last flush changes neither size nor mtime: its progress beats the file
+        // for a lock waiter (T10).
+        if p.pass == "sync"
+            && let Some(path) = &self.path
+        {
+            let mut beat = self.beat.lock().unwrap_or_else(|e| e.into_inner());
+            beat.get_or_insert_with(|| LockBeat::at(path.clone(), self.every, self.touch))
+                .progressed();
+        }
+    }
+    fn completed(&self, outcome: &crate::Outcome) {
+        self.inner.completed(outcome)
+    }
+    fn event(&self, e: &Event<'_>) {
+        self.inner.event(e)
+    }
+    fn should_cancel(&self) -> bool {
+        self.inner.should_cancel()
+    }
 }
 
 // The job's stream choice as PIDs for `title`; an unknown language tag is E9083.
@@ -1499,12 +1548,27 @@ struct LockBeat {
 impl LockBeat {
     // No file, or no thread for it: no beats (best effort).
     fn new(file: Option<std::fs::File>, every: Duration, touch: fn(&std::fs::File)) -> Self {
+        Self::spawn(file.map(|f| move || Some(f)), every, touch)
+    }
+
+    // `new` for a file not yet open: the beat's thread opens it, as a hung share must not
+    // block the caller.
+    fn at(path: PathBuf, every: Duration, touch: fn(&std::fs::File)) -> Self {
+        let open = move || std::fs::OpenOptions::new().write(true).open(path).ok();
+        Self::spawn(Some(open), every, touch)
+    }
+
+    fn spawn<F>(open: Option<F>, every: Duration, touch: fn(&std::fs::File)) -> Self
+    where
+        F: FnOnce() -> Option<std::fs::File> + Send + 'static,
+    {
         let (tick, ticks) = std::sync::mpsc::sync_channel::<()>(1);
         let (over, ended) = std::sync::mpsc::channel::<()>();
-        let started = file.and_then(|file| {
+        let started = open.and_then(|open| {
             let beats = move || {
                 // Dropped in reverse: `ended` closes only once the file is closed.
-                let (_over, file) = (over, file);
+                let _over = over;
+                let Some(file) = open() else { return };
                 while ticks.recv().is_ok() {
                     touch(&file);
                 }
