@@ -302,7 +302,7 @@ pub struct Mapfile {
     /// has been abandoned; once set, no further write reaches the path. See
     /// [`MapfileDisown`].
     disowned: Arc<AtomicBool>,
-    /// [`canonical`] of `path`, resolved when the first handle is made: at the start of a pass,
+    /// [`canonical`] of `path`, resolved at the first save or handle: at the start of a pass,
     /// while the output still answers.
     listed_as: OnceLock<PathBuf>,
     /// `stats()` as of the last save (or the load): what [`MapfileDisown::saved_stats`] gives.
@@ -943,7 +943,9 @@ impl Mapfile {
     }
 
     fn write_to_disk(&self) -> io::Result<()> {
-        with_commit_lock(&self.path, || self.write_locked())
+        // Resolved once, before any lock is held: on a hung mount only this map's writer waits.
+        let key = self.listed_as.get_or_init(|| canonical(&self.path));
+        with_commit_lock(key, || self.write_locked())
     }
 
     // Only under `with_commit_lock`: the disowned checks, tmp write and rename are then one
@@ -1105,20 +1107,20 @@ pub(crate) fn parent_dir(path: &Path) -> Option<&Path> {
 
 type CommitLocks = HashMap<PathBuf, Arc<Mutex<()>>>;
 
-// Runs `f` holding this process's lock for `path` (keyed as spelled: every pass builds its
-// mapfile path the same way). Per path, so one hung mount never stalls another rip's writes.
-fn with_commit_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+// Runs `f` holding this process's lock for `key`, a mapfile's [`canonical`] path, as the
+// abandoned-writer list uses. Per file, so one hung mount never stalls another rip's writes.
+fn with_commit_lock<T>(key: &Path, f: impl FnOnce() -> T) -> T {
     static LOCKS: LazyLock<Mutex<CommitLocks>> = LazyLock::new(Default::default);
     let locks = || LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
-    let lock = Arc::clone(locks().entry(path.to_path_buf()).or_default());
+    let lock = Arc::clone(locks().entry(key.to_path_buf()).or_default());
     let out = {
         let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
         f()
     };
     drop(lock);
     let mut map = locks();
-    if map.get(path).is_some_and(|l| Arc::strong_count(l) == 1) {
-        map.remove(path);
+    if map.get(key).is_some_and(|l| Arc::strong_count(l) == 1) {
+        map.remove(key);
     }
     out
 }
