@@ -969,6 +969,15 @@ fn wedged_result(
     }
 }
 
+// Whether `e` says the output stopped taking data: its mapfile is not read or written again.
+fn output_hung(e: &libfreemkv::Error) -> bool {
+    use libfreemkv::Error as E;
+    matches!(
+        e,
+        E::PipelineJoinTimeout | E::SyncTimeout | E::TimedOut { .. }
+    )
+}
+
 /// The one recovery implementation behind every `iso://` deliverable (CLI, app, server):
 /// a single pass (`max_passes == 0`), or a sweep then up to `max_passes` patch passes, the
 /// end-of-recovery promotion and the abort-on-loss gate, with `host`'s hooks between the
@@ -1121,6 +1130,8 @@ pub(crate) fn recover(
             pending: last_pending,
         },
     );
+    // The error of a pass whose output hung.
+    let mut hung: Option<std::io::Error> = None;
     if halted {
         milestone(sink, RecoveryEvent::Stopped { pass: 2 });
     } else {
@@ -1224,6 +1235,10 @@ pub(crate) fn recover(
                         && !e.scsi_sense().is_some_and(|s| s.is_unit_attention()) =>
                 {
                     milestone(sink, RecoveryEvent::PatchFailed { pass, error: &e });
+                    if output_hung(&e) {
+                        halt.mark_output_hung();
+                        hung = Some(e.into());
+                    }
                     break;
                 }
                 Err(e) => return Err(e),
@@ -1309,11 +1324,16 @@ pub(crate) fn recover(
 
     // ── End-of-recovery promotion + abort-on-loss gate. ──
     let effective_abort = effective_abort_secs(opts.is_iso_output, opts.abort_on_lost_secs);
+    // A hung output would hold this thread, and a Stop with it: its map counts as unreadable.
+    let loaded = match hung {
+        Some(e) => Err(e),
+        None => Mapfile::load(&mapfile_path),
+    };
     // `verdict` is the engine's one loss verdict; `bad_sectors` is carried out of the match,
     // not derived after: the Ok branch has the mapfile split; the Err branch has only
     // unsplittable counters.
     let (verdict, good_bytes, unreadable_bytes, pending_bytes, bad_sectors, titles_read) =
-        match Mapfile::load(&mapfile_path) {
+        match loaded {
             Ok(mut map) => {
                 // Only the pass's scope is promoted. The gate below counts every damage
                 // status, so what stays retryable never drops out of the loss.

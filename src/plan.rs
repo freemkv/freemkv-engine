@@ -139,7 +139,7 @@ pub enum Report {
         disc: Option<Box<libfreemkv::Disc>>,
         path: PathBuf,
         /// What the decrypted image did with its root `AACS` folder (renamed `SCAA`, or kept);
-        /// `None` for a raw, null, stopped, wedged or staged copy, or a disc without one.
+        /// `None` for a raw, null, stopped, wedged, hung or staged copy, or a disc without one.
         names: Option<libfreemkv::whole_disc::DecryptedNames>,
     },
     /// A file tree: per-file accounting.
@@ -672,10 +672,13 @@ fn image(
         }
     };
     let names = match &copied {
-        Ok(c) if !plan.raw && !null => image_names(c, recovery.as_ref(), &eh, path, disc),
+        Ok(c) if !plan.raw && !null && !eh.output_hung() => {
+            image_names(c, recovery.as_ref(), &eh, path, disc)
+        }
         _ => None,
     };
-    let done = matches!(&copied, Ok(r) if r.bytes_good > 0 && !r.halted);
+    // A hung output's lock is let go, not deleted, as after a Stop.
+    let done = matches!(&copied, Ok(r) if r.bytes_good > 0 && !r.halted) && !eh.output_hung();
     if let Some(lock) = lock
         && done
         && let Err(e) = lock.delete()

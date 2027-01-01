@@ -31,6 +31,8 @@ pub struct EngineHalt<'a> {
     seen: AtomicBool,
     // A pass ended on a transport fault (a one-pass copy reports no `wedged` of its own).
     wedged: AtomicBool,
+    // A pass's output stopped taking data: nothing at its path is touched again.
+    output_hung: AtomicBool,
     // Damage the last pass left retryable: neither pass result splits it from unread bytes.
     retryable: AtomicU64,
 }
@@ -45,6 +47,7 @@ impl std::fmt::Debug for EngineHalt<'_> {
             .field("sink_watched", &self.sink_watched)
             .field("seen", &self.seen)
             .field("wedged", &self.wedged)
+            .field("output_hung", &self.output_hung)
             .field("retryable", &self.retryable)
             .finish()
     }
@@ -61,6 +64,7 @@ impl EngineHalt<'static> {
             sink_watched: false,
             seen: AtomicBool::new(false),
             wedged: AtomicBool::new(false),
+            output_hung: AtomicBool::new(false),
             retryable: AtomicU64::new(0),
         }
     }
@@ -75,6 +79,7 @@ impl EngineHalt<'static> {
             sink_watched: false,
             seen: AtomicBool::new(false),
             wedged: AtomicBool::new(false),
+            output_hung: AtomicBool::new(false),
             retryable: AtomicU64::new(0),
         }
     }
@@ -94,6 +99,7 @@ impl<'a> EngineHalt<'a> {
             sink_watched: false,
             seen: self.seen,
             wedged: self.wedged,
+            output_hung: self.output_hung,
             retryable: self.retryable,
         }
     }
@@ -148,6 +154,14 @@ impl<'a> EngineHalt<'a> {
 
     pub(crate) fn wedged(&self) -> bool {
         self.wedged.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_output_hung(&self) {
+        self.output_hung.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn output_hung(&self) -> bool {
+        self.output_hung.load(Ordering::Acquire)
     }
 
     pub(crate) fn note_retryable(&self, bytes: u64) {
