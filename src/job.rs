@@ -106,6 +106,8 @@ pub enum StreamFilter {
     /// Keep streams whose language matches any listed tag. Tags are raw user
     /// input — a name (`"English"`), 639-1 (`"en"`), or 639-2/3 (`"eng"`) —
     /// normalized by language identity at resolve time (case-insensitive).
+    /// With no exact tag, a general code and its specific one match (`no`/`nob`, `zh`/`yue`).
+    /// A cut of title 0 with more exact tags displaces it when picking the main movie.
     Langs(Vec<String>),
     /// One-based positions in the complete class list, in source order.
     Indices(Vec<usize>),

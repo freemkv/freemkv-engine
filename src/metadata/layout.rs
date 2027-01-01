@@ -30,7 +30,8 @@ fn split_extension(leaf: &str) -> (&str, Option<&str>) {
 }
 
 /// `Title (Year)`, sanitized; the year only when known. Movie and show folders use it.
-/// A title with no ASCII letter or digit is `untitled tmdb-<id>`.
+/// A title with no ASCII letter or digit is `untitled tmdb-<id>`, or plain `untitled` without an
+/// id ([`relative_path`] then names a film by its leaf).
 pub fn title_with_year(meta: &MediaMetadata) -> String {
     let title = title_segment(meta).unwrap_or_else(|| SAFE_FALLBACK.to_string());
     with_year(title, meta.year)

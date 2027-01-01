@@ -62,9 +62,11 @@ MainMovie is title 0 unless another cut of it carries more of the wanted languag
 the authored content it shares with title 0 appears in the same order in both and is
 more than half of each, by the title's `selection_evidence.segments` (clip in/out on
 Blu-ray and UHD, clip range from `clipTimeBegin` on HD DVD; cell sectors on DVD; the
-same rule for every format). Ties go to the earlier title. Exact aliases qualify; so
-does an extended cut built by seamless branching. Logo-sharing extras, reordered decoys
-and separate full copies do not. An episode of a play-all qualifies only when it is
+same rule for every format). A cut with more exact tags ranks first and displaces title 0
+even when both cover as many wanted languages. Where no track has the exact code, a general
+language and its specific ones match (`no` with `nob`/`nno`, `zh` with `cmn`/`yue`). Ties go
+to the earlier title. Exact aliases qualify; so does an extended cut built by seamless
+branching. Logo-sharing extras, reordered decoys and separate full copies do not. An episode of a play-all qualifies only when it is
 itself more than half of the play-all's content (one episode of three or more
 comparable ones is not); the rule is about shared weight, not about what the title is.
 MainMovie never holds for review on language: an unknown or unmatched language keeps
