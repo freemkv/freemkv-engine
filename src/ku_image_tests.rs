@@ -1500,4 +1500,14 @@ fn a_vid_given_with_a_covering_seed_reaches_the_top_up() {
         assert!(keys.covers(&KeyScope::Titles(vec![1])));
         assert_eq!(calls.all().last().unwrap().vid, Some(VID));
     }
+    // The same at the open itself, when the seed does not cover it.
+    let calls = Calls::default();
+    let f = factory(&[(Answer::OnlineNeedsVid, &[K2])], &calls);
+    let opts = OpenImageOptions {
+        vid: Some([0; 16]),
+        scope: Some(KeyScope::Titles(vec![0, 1])),
+        ..OpenImageOptions::seeded(f, seed(Some(VID)))
+    };
+    open_image_with(&src, opts).expect("keyed with the seed's VID");
+    assert_eq!(calls.all().last().unwrap().vid, Some(VID));
 }

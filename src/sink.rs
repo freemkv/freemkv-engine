@@ -73,7 +73,8 @@ pub enum Event<'a> {
     /// [`crate::run_titles`] skipped title `idx`: an incidental stub in a multi-title rip
     /// (`empty` when it held no streams, else it could not be decrypted).
     TitleSkipped { idx: usize, empty: bool },
-    /// [`crate::run_titles`] stopped on title `idx`: the error, as the title failed with it.
+    /// [`crate::run_titles`] stopped on title `idx`, or [`crate::mux_image_titles`] was refused
+    /// its keys before its first title `idx`: the error, as the title failed with it.
     TitleFailed {
         idx: usize,
         error: &'a std::io::Error,

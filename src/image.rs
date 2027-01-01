@@ -368,6 +368,8 @@ fn probe(
         vid,
         halt,
     } = opts;
+    // All zeros is no VID, and would hide the one the disc or the seed holds.
+    let vid = vid.filter(|v| *v != [0u8; 16]);
     // One rule whether the disc is scanned here or given: a raised halt does no open work.
     halt.as_ref().map_or(Ok(()), libfreemkv::Halt::check)?;
     let sidecar = load_sidecar(src)?;
@@ -481,8 +483,7 @@ fn key(
         sources,
         prescanned,
         trace,
-        // All zeros is no VID, and would hide the one the seed holds.
-        vid: vid.filter(|v| *v != [0u8; 16]),
+        vid,
     })
 }
 

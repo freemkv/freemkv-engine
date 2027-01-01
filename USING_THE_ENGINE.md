@@ -212,6 +212,9 @@ scope or a damage measurement, but never authorize a rip.
 
 Pure and side-effect free. Call it on **every selection change** to grey out the
 Start button and say why. Never touches a drive or disk.
+Image, folder and drive read-test (`null://`) jobs ignore the stream and episode choice. A raw
+`dir://` job is not checked. A staged job's stream choice is checked only when `dest` is the
+final destination.
 
 ```rust
 match preflight(&disc, &job) {
