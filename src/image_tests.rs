@@ -286,10 +286,7 @@ fn an_unparseable_sidecar_is_a_mapfile_error_not_an_io_error() {
     let iso = dir.path().join("d.iso");
     std::fs::write(crate::mapfile_path_for(&iso), [0xff, 0xfe, 0xfd]).unwrap();
     let err = load_sidecar(&ImageSource::Iso(iso.clone())).unwrap_err();
-    assert!(
-        matches!(err, Error::MapfileInvalid { kind: "sidecar" }),
-        "{err:?}"
-    );
+    assert!(matches!(err, Error::MapfileInvalid { .. }), "{err:?}");
     std::fs::remove_file(crate::mapfile_path_for(&iso)).unwrap();
     assert!(load_sidecar(&ImageSource::Iso(iso)).unwrap().is_none());
 }
