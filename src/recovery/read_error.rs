@@ -457,6 +457,7 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     if err.is_bridge_degradation() && ctx.bridge_degradation_count < BRIDGE_DEGRADATION_MAX_RETRIES
     {
         ctx.bridge_degradation_count += 1;
+        ctx.absent_run = 0;
         return ReadAction::Retry {
             pause_secs: BRIDGE_DEGRADATION_PAUSE_SECS,
         };
