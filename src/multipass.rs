@@ -993,7 +993,7 @@ pub(crate) fn recover(
     // refuses another disc's map, sweeps the other raw/decrypt mode fresh, else re-reads
     // NonTried. A recovered transport fault sweeps again, resuming what that attempt wrote. ──
     let resume = opts.resume_sweep.unwrap_or(map_mode.is_some());
-    let resumed = match (&prior, resume && map_mode == Some(job.raw)) {
+    let resumed = match (&prior, resume && map_mode.is_none_or(|raw| raw == job.raw)) {
         (Some(m), true) => m
             .stats()
             .less(&crate::recovery::outside_scope(m, scope.as_deref())),
