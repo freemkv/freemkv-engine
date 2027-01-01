@@ -1549,3 +1549,14 @@ fn a_disc_that_cannot_be_checked_after_a_change_aborts_the_pass() {
     assert_eq!(reads, 1);
     assert_eq!(bad, vec![(100 * 2048, 2048), (150 * 2048, 2048)]);
 }
+
+// A drive still settling after a reset fails the check for a while: the pass waits it out,
+// both for a medium error tried again and for a drive that is not ready yet.
+#[test]
+fn a_drive_still_settling_after_a_reset_goes_on() {
+    for fails in [(2, 0x03, 0x11), (10, 0x02, 0x04)] {
+        let (r, _, bad) = patch_after_unit_attention(0x33, 0x5A, fails);
+        r.expect("the same disc");
+        assert!(bad.is_empty(), "{fails:?}: {bad:?}");
+    }
+}

@@ -4218,3 +4218,53 @@ fn a_dead_bus_as_a_patch_pass_starts_ends_the_run_wedged() {
         assert!(stats.bytes_retryable > 0, "{tag}");
     }
 }
+
+#[test]
+fn a_continue_policy_finishes_a_dead_bus_at_pass_setup() {
+    let (r, failed, _) = setup_fault_run(AfterWedge::Continue, dead_bus, "setup-continue");
+    assert!(!r.wedged && r.aborted_for_loss, "{r:?}");
+    assert!(r.unreadable_bytes > 0, "{r:?}");
+    assert_eq!(failed, 1);
+}
+
+// Its image is a directory by the time the retry pass opens it.
+struct ImageBreaker {
+    inner: MultiSpotReader,
+    iso: std::path::PathBuf,
+}
+impl PassHost for ImageBreaker {
+    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+        &mut self.inner
+    }
+    fn before_patch(&mut self, _pass: u32) {
+        std::fs::remove_file(&self.iso).unwrap();
+        std::fs::create_dir(&self.iso).unwrap();
+    }
+}
+
+// A local I/O error is the image's or the map's, not the drive's.
+#[test]
+fn an_image_that_cannot_be_opened_for_a_retry_pass_is_not_a_wedge() {
+    let (_dir, iso, _map, disc) = in_title_damage_fixture("setup-image-error");
+    let mut host = ImageBreaker {
+        inner: never_healing_reader(),
+        iso: iso.clone(),
+    };
+    let opts = MultipassOpts {
+        max_passes: 3,
+        on_patch_failure: OnPatchFailure::Finish,
+        after_wedge: AfterWedge::Stop,
+        ..Default::default()
+    };
+    let log = EventLog::default();
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None);
+    let job = raw_job(&iso);
+    let r = recover(&disc, &mut host, &iso, &job, &opts, None, &log, &halt)
+        .expect("Finish reports a result");
+    assert!(!r.wedged, "{r:?}");
+    assert_eq!(
+        log.patch_failed.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
