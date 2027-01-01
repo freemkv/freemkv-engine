@@ -169,8 +169,7 @@ impl ProgressBridge<'_> {
 
 // Runs a library stage that reports `Event::Pass` through its `Ctx` (a folder extraction),
 // the newest tick reaching `sink` through a [`ProgressBridge`]. A `Ctx` listener is `'static`
-// and the sink is borrowed, so a scoped watcher carries the ticks across. `events` is the
-// front end's own listener, hearing every event as it is raised.
+// and the sink is borrowed, so a scoped watcher carries the ticks across.
 pub(crate) fn with_pass_events<T>(
     sink: &dyn Sink,
     events: Option<std::sync::Arc<dyn libfreemkv::Events>>,
@@ -248,8 +247,7 @@ pub(crate) fn report_wedge(sink: &dyn Sink, c: &CopyResult, halt: &crate::Engine
 ///
 /// Returns the library's [`CopyResult`] (byte accounting + completion flags);
 /// the caller maps it into an [`crate::Outcome`] once the mux stage has run.
-/// A pass a transport fault ended is reported as [`crate::RecoveryEvent::PassDone`] with
-/// `wedged`.
+/// A pass ended by a transport fault reports `wedged` in [`crate::RecoveryEvent::PassDone`].
 pub fn recover_to_iso(
     disc: &libfreemkv::Disc,
     reader: &mut dyn libfreemkv::SectorSource,
