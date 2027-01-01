@@ -51,10 +51,10 @@ fn a_changed_or_missing_disc_is_not_a_dirty_disc() {
     };
     for (key, asc, ascq) in [(0x06, 0x28, 0x00), (0x06, 0x29, 0x00), (0x02, 0x3A, 0x00)] {
         for e in forms(key, asc, ascq) {
-            let sense = e.scsi_sense();
+            let sense = e.scsi_sense().copied();
             let got = classify_pass_abort(e, 9);
             assert_eq!(got.code(), E_SCSI_ERROR, "{key}/{asc}: {got:?}");
-            assert_eq!(got.scsi_sense(), sense);
+            assert_eq!(got.scsi_sense().copied(), sense);
         }
     }
     for (key, asc, ascq) in [(0x02, 0x04, 0x3E), (0x03, 0x11, 0x05)] {
