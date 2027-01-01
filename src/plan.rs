@@ -587,13 +587,11 @@ fn fresh_null_map(map: &std::path::Path) -> crate::Result<()> {
     crate::recovery::stale_mapfile_removed(std::fs::remove_file(map))
 }
 
+// A mount that gives every file one owner may refuse the mode or have none to set: the folder
+// is as safe as its parent.
 #[cfg(unix)]
 fn chmod_failed(e: std::io::Error, one_owner: bool) -> std::io::Result<()> {
-    if one_owner && e.kind() == std::io::ErrorKind::PermissionDenied {
-        Ok(())
-    } else {
-        Err(e)
-    }
+    if one_owner { Ok(()) } else { Err(e) }
 }
 
 // The folder was there already: it must be a real one, and ours to make private.
@@ -605,7 +603,7 @@ fn private_folder(folder: &std::path::Path) -> crate::Result<()> {
     if !found.is_dir() {
         return Err(io(std::io::ErrorKind::PermissionDenied.into()));
     }
-    // A mount that gives every file one owner refuses this: the folder is as safe as its parent.
+    // Whether the folder has its parent's owner, on its parent's mount.
     let one_owner = || {
         let parent = folder.parent().and_then(|p| std::fs::metadata(p).ok());
         parent.is_some_and(|p| (p.dev(), p.uid()) == (found.dev(), found.uid()))
