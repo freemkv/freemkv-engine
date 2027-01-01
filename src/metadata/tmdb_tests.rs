@@ -1413,3 +1413,64 @@ fn no_query_follows_an_exact_shortened_title() {
     });
     assert_eq!(found.unwrap().unwrap().title, "Star Trek");
 }
+
+#[test]
+fn a_season_number_out_of_range_stays_in_the_title() {
+    assert_eq!(clean_title("F1_SEASON_2021"), "F1 Season 2021");
+    assert_eq!(query_variants("F1_SEASON_2021"), ["F1 Season 2021"]);
+    assert!(!is_confident_match("F1_SEASON_2021", "F1", 2025));
+    assert_eq!(clean_title("Show Season 99"), "Show");
+}
+
+#[test]
+fn a_sequel_number_run_on_is_never_peeled() {
+    for (label, title, year) in [
+        ("DUNE_PART2", "Dune", 2021),
+        ("Dune Part2", "Dune", 2021),
+        ("DUNE_PART2_UHD_BD3", "Dune", 2021),
+        (
+            "GUARDIANS_OF_THE_GALAXY_VOL2",
+            "Guardians of the Galaxy",
+            2014,
+        ),
+        (
+            "GUARDIANS_OF_THE_GALAXY_VOL.2",
+            "Guardians of the Galaxy",
+            2014,
+        ),
+        ("IT_CHAPTER2", "It", 2017),
+        ("TOY_STORY3", "Toy", 2001),
+        ("SPIDER_MAN3", "Spider", 2002),
+        ("F1_SEASON2021", "F1", 2025),
+        ("AMERICAN_PIE2", "American", 1999),
+        ("MAD_MAX2", "Mad", 2000),
+        ("ICE_AGE2", "Ice", 2000),
+        ("DEEP_BLUE_SEA2", "Deep Blue", 2003),
+        ("IT_CH2", "It", 2017),
+        ("STAR_WARS_EP5", "Star Wars", 1977),
+        ("DUNE_PART2DISC1", "Dune", 2021),
+    ] {
+        assert!(!is_confident_match(label, title, year), "{label}: {title}");
+    }
+    let vol2 = "Guardians of the Galaxy Vol. 2";
+    assert!(is_confident_match(
+        "GUARDIANS_OF_THE_GALAXY_VOL2",
+        vol2,
+        2017
+    ));
+    assert!(is_confident_match("TOY_STORY3", "Toy Story 3", 2010));
+}
+
+#[test]
+fn a_sequel_is_looked_up_under_its_own_number() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let found = lookup_using("DUNE_PART2", |q| {
+        seen.borrow_mut().push(q.to_string());
+        match q {
+            "Dune" => Ok(results_for("Dune", "2021-09-15", "movie")),
+            _ => Ok(serde_json::json!({"results": []})),
+        }
+    });
+    assert_eq!(seen.into_inner(), ["Dune Part2", "Dune Part 2"]);
+    assert!(found.unwrap().is_none());
+}

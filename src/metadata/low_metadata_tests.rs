@@ -583,3 +583,21 @@ fn a_fetched_poster_is_an_image_within_the_cap() {
     assert!(fetch("200 OK", b"<html>login</html>").is_none());
     assert!(fetch("404 Not Found", &jpeg(64)).is_none());
 }
+
+#[test]
+fn one_clients_rejected_key_does_not_silence_another() {
+    let first = serve_once(status_response("401 Unauthorized"));
+    let quiet = Client::new("SECRETKEY123", &crate::NoopSink);
+    assert!(quiet.search("Heat", 5).is_empty());
+    first.join().unwrap();
+    let sink = RecordingSink::default();
+    let second = serve_once(status_response("401 Unauthorized"));
+    assert!(
+        Client::new("SECRETKEY123", &sink)
+            .search("Heat", 5)
+            .is_empty()
+    );
+    second.join().unwrap();
+    let logs = sink.0.lock().unwrap();
+    assert_eq!(*logs, ["TMDB API key rejected (HTTP 401)"]);
+}

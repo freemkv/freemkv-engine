@@ -813,7 +813,7 @@ fn a_posix_locale_without_a_territory_is_its_language() {
     }
 }
 
-// Well-formed locales keep the language 1.8.12 gave them, wherever a saved setting or a
+// Well-formed locales are their language, wherever a saved setting or a
 // command line flag brings them in; a mistyped tag is refused at each of those places.
 #[test]
 fn well_formed_locales_work_from_settings_and_the_command_line() {
@@ -821,10 +821,10 @@ fn well_formed_locales_work_from_settings_and_the_command_line() {
     title.streams = vec![audio(1, "jpn"), audio(2, "zho"), audio(3, "cat")];
     let langs = |tag: &str| StreamFilter::Langs(vec![tag.to_string()]);
     for (tag, code, pids) in [
-        // Extended language subtags.
-        ("zh-yue", "zho", vec![2]),
-        ("zh-cmn-Hans", "zho", vec![2]),
-        ("zh-yue-HK", "zho", vec![2]),
+        // Extended language subtags: a specific language we know, else the general one.
+        ("zh-yue", "yue", vec![2]),
+        ("zh-cmn-Hans", "cmn", vec![2]),
+        ("zh-yue-HK", "yue", vec![2]),
         ("ar-arz", "ara", vec![]),
         // Registered variants, and any variant once a script or region came first.
         ("ca-valencia", "cat", vec![3]),
@@ -996,4 +996,49 @@ fn an_absent_subtitle_language_is_logged_and_keeps_none() {
     let kept = choice(StreamFilter::All, german).resolve_or_keep(&t, &sink);
     assert_eq!(kept.unwrap().subtitle, PidFilter::Only(Vec::new()));
     assert_eq!(sink.0.into_inner().unwrap().len(), 1);
+}
+
+#[test]
+fn everyday_english_names_are_their_language() {
+    for (name, code) in [
+        ("Greek", "ell"),
+        ("GREEK", "ell"),
+        ("Cantonese", "yue"),
+        ("Mandarin", "cmn"),
+        ("Farsi", "fas"),
+        ("Flemish", "nld"),
+        ("Punjabi", "pan"),
+        ("Haitian Creole", "hat"),
+        ("Bokmål", "nob"),
+    ] {
+        assert_eq!(
+            canonical_language_code(name).as_deref(),
+            Some(code),
+            "{name}"
+        );
+    }
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.streams = vec![sub(1, "gre"), sub(2, "eng")];
+    let greek = StreamFilter::Langs(vec!["Greek".into()]);
+    let picked = resolve_stream_selection(&title, &StreamFilter::None, &greek);
+    assert_eq!(picked.unwrap().subtitle, PidFilter::Only(vec![1]));
+    assert!(!is_language_tag("Greekish"));
+}
+
+#[test]
+fn an_extended_language_tag_names_its_specific_language() {
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.streams = vec![audio(1, "cmn"), audio(2, "yue")];
+    for (tag, pids) in [
+        ("zh-yue", vec![2]),
+        ("zh-yue-HK", vec![2]),
+        ("zh-cmn-Hans", vec![1]),
+        ("zh", vec![1, 2]),
+    ] {
+        let langs = StreamFilter::Langs(vec![tag.to_string()]);
+        let picked = resolve_stream_selection(&title, &langs, &StreamFilter::All);
+        assert_eq!(picked.unwrap().audio, PidFilter::Only(pids), "{tag}");
+    }
+    assert_eq!(canonical_or_raw(Some("zh-yue")).as_deref(), Some("yue"));
+    assert_eq!(canonical_language_code("ar-arz").as_deref(), Some("ara"));
 }
