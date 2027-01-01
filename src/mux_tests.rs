@@ -1384,6 +1384,63 @@ fn a_burst_of_write_ticks_reaches_the_sink_as_the_newest() {
     assert!(ticks.windows(2).all(|w| w[0].bytes_done < w[1].bytes_done));
 }
 
+// The watcher reads the ticks before the openings, so a tick it reports never overtakes an
+// opening sent before it: what arrives while an opening is reported waits for the next drain.
+#[test]
+fn ticks_are_read_before_the_openings_they_follow() {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    struct Gate {
+        said: std::sync::Mutex<Vec<String>>,
+        opening: std::sync::Mutex<Option<Sender<()>>>,
+        sent: std::sync::Mutex<Option<Receiver<()>>>,
+    }
+    impl Gate {
+        fn say(&self, what: &str) {
+            self.said.lock().unwrap().push(what.to_string());
+        }
+    }
+    impl Sink for Gate {
+        fn should_cancel(&self) -> bool {
+            self.say("poll");
+            false
+        }
+        fn progress(&self, p: &crate::sink::Progress) {
+            self.say(&p.pass);
+        }
+        fn event(&self, e: &crate::sink::Event<'_>) {
+            if let crate::sink::Event::OutputOpened { .. } = e {
+                self.say("opened");
+                let _ = self.opening.lock().unwrap().take().map(|t| t.send(()));
+                if let Some(rx) = self.sent.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+            }
+        }
+    }
+    let (opening, reached) = channel();
+    let (sent, got) = channel();
+    let sink = Gate {
+        said: Default::default(),
+        opening: std::sync::Mutex::new(Some(opening)),
+        sent: std::sync::Mutex::new(Some(got)),
+    };
+    with_mux_watcher(&sink, "mkv:///o.mkv", |ctx| {
+        ctx.events.event(&libfreemkv::Event::OutputOpened {
+            title: &libfreemkv::DiscTitle::empty(),
+            file: None,
+        });
+        let _ = reached.recv_timeout(std::time::Duration::from_secs(5));
+        ctx.events
+            .event(&libfreemkv::Event::BytesWritten { bytes: 1, total: 2 });
+        ctx.events
+            .event(&libfreemkv::Event::BytesDurable { bytes: 1, total: 2 });
+        let _ = sent.send(());
+    });
+    let said = sink.said.lock().unwrap();
+    let at = said.iter().position(|s| s == "opened").unwrap();
+    assert_eq!(said[at..at + 4], ["opened", "poll", "mux", "sync"]);
+}
+
 // Bench (run with `--release -- --ignored bench_`): the cost of one per-frame write-progress
 // event through the watcher bridge; a 2 h UHD title emits about 10M of them.
 #[test]

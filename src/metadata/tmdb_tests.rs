@@ -1766,6 +1766,26 @@ fn a_hyphened_3_d_is_peeled_like_3d() {
 }
 
 #[test]
+fn a_hyphened_3_d_in_brackets_is_peeled_too() {
+    for label in ["Avatar (3-D)", "AVATAR_(3-D)", "Avatar [3-D]"] {
+        assert!(
+            query_variants(label).contains(&"Avatar".to_string()),
+            "{label}"
+        );
+        assert!(is_confident_match(label, "Avatar", 2009), "{label}");
+    }
+    assert_eq!(query_variants("ALIEN_3_(3-D)"), ["Alien 3 (3 D", "Alien 3"]);
+    // Without the hyphen it may be part 3.
+    for label in ["IRON_MAN_3_D", "IRON_MAN_(3_D)"] {
+        assert!(
+            !query_variants(label).contains(&"Iron Man".to_string()),
+            "{label}"
+        );
+        assert!(!is_confident_match(label, "Iron Man", 2008), "{label}");
+    }
+}
+
+#[test]
 fn an_apostrophe_is_missing_or_a_space_in_a_label() {
     for (label, title, year) in [
         ("SCHINDLERS_LIST", "Schindler's List", 1993),

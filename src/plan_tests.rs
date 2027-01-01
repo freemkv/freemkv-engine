@@ -2680,3 +2680,60 @@ fn a_keyed_title_run_judges_a_lost_mapfile_as_opened() {
         }
     }
 }
+
+// An image that cannot be measured is named as such, its mapfile not blamed: in a run that
+// opens nothing, and after the open, whether or not the mapfile still loads.
+#[cfg(unix)]
+#[test]
+fn an_image_that_cannot_be_measured_is_not_called_a_bad_mapfile() {
+    use crate::image::scan_hook::{self, At};
+    let fx = bd_image(&[Some(K1)], 1);
+    for (raw, map_lost) in [(true, false), (false, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = fx.write(dir.path(), "src.iso");
+        swept_sidecar(&fx.disc, &iso, None);
+        let image = iso.clone();
+        let lose = move || {
+            std::fs::remove_file(&image).unwrap();
+            std::os::unix::fs::symlink(&image, &image).unwrap();
+            if map_lost {
+                std::fs::write(crate::mapfile_path_for(&image), "not a mapfile\n").unwrap();
+            }
+        };
+        if raw {
+            lose();
+        } else {
+            scan_hook::set(move |at| {
+                if at == At::Done {
+                    lose();
+                }
+            });
+        }
+        let scheme = if raw { "m2ts" } else { "mkv" };
+        let out = dir.path().join(format!("o.{scheme}"));
+        let p = Plan {
+            titles: Selection::Titles(vec![0]),
+            raw,
+            ..plan(
+                &format!("iso://{}", iso.display()),
+                &format!("{scheme}://{}", out.display()),
+            )
+        };
+        let sink = Recorder::default();
+        let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+        // The mux itself then fails: only what was said first matters here.
+        let _ = run_with(&p, with(f), &sink);
+        scan_hook::clear();
+        let said = sink.lines(crate::Level::Warn);
+        let case = format!("raw {raw}, map lost {map_lost}: {said:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("image's length cannot be read")),
+            "{case}"
+        );
+        assert!(
+            !said.iter().any(|l| l.contains("mapfile cannot be read")),
+            "{case}"
+        );
+    }
+}

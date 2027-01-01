@@ -32,12 +32,17 @@ impl ImageScan {
     ) -> crate::Result<Self> {
         let before = FileStamp::of(source).filter(|s| s.settled(now));
         let (disc, _reader) = scan_image_halted(source, halt)?;
-        Ok(ImageScan {
+        Ok(Self::keep(source, disc, before))
+    }
+
+    // `disc` as scanned from `source`, whose file was as `before` when the scan began.
+    fn keep(source: &ImageSource, disc: libfreemkv::Disc, before: Option<FileStamp>) -> Self {
+        ImageScan {
             source: source.clone(),
             disc,
             // A file that changed under its scan is scanned again.
             stamp: before.filter(|s| FileStamp::of(source).as_ref() == Some(s)),
-        })
+        }
     }
 
     pub fn source(&self) -> &ImageSource {

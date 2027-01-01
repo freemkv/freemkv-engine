@@ -123,6 +123,36 @@ fn a_scan_of_a_file_just_written_is_not_used_again() {
     assert_eq!(scans, 1);
 }
 
+// A read error the scan met may be gone at the next open; what it found out about the disc is
+// not.
+#[test]
+fn a_scan_that_met_a_read_error_is_not_used_again() {
+    use libfreemkv::Error;
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let (_, src) = image(&fx, dir.path());
+    let eio = || Error::from(std::io::Error::from_raw_os_error(5));
+    for (aacs_error, css_error, want) in [
+        (Some(eio()), None, 1),
+        (None, Some(eio()), 1),
+        (Some(Error::AacsNoKeys), None, 0),
+    ] {
+        let case = format!("{aacs_error:?} {css_error:?}");
+        let ImageScan {
+            mut disc, stamp, ..
+        } = settled_scan(&src);
+        if aacs_error.is_some() {
+            disc.aacs = None;
+        }
+        disc.aacs_error = aacs_error;
+        disc.css_error = css_error;
+        let scan = ImageScan::keep(&src, disc, stamp);
+        let ((opened, _), scans) = counting(|| scan.open(options(&[K1])));
+        assert_eq!(scans, want, "{case}");
+        assert!(want == 0 || opened.is_ok(), "{case}");
+    }
+}
+
 // Where a disc given in the options is refused, a kept scan ends as a fresh one does: an image
 // whose key file cannot be read, and a folder, which is always scanned.
 #[test]

@@ -1040,6 +1040,8 @@ fn other_names_of_the_iso_639_2_list_are_their_language() {
         ("Gwich'in", "gwi"),
         ("tlhIngan-Hol", "tlh"),
         ("Zazaki", "zza"),
+        ("Dimli", "zza"),
+        ("Kirmanjki", "zza"),
     ] {
         assert_eq!(
             canonical_language_code(name).as_deref(),
