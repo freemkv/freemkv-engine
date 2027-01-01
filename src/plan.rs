@@ -573,15 +573,15 @@ fn fresh_null_map(map: &std::path::Path) -> crate::Result<()> {
     let builder = std::fs::DirBuilder::new();
     if let Some(folder) = map.parent() {
         // Usually there already; if it cannot be made, creating the map fails and says why.
-        match builder.create(folder) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => private_folder(folder)
-                .inspect_err(|_| {
-                    tracing::warn!(
-                        target: "freemkv::engine",
-                        "the null test's temp folder is not private to this user"
-                    );
-                })?,
-            _ => {}
+        if let Err(e) = builder.create(folder)
+            && e.kind() == std::io::ErrorKind::AlreadyExists
+        {
+            private_folder(folder).inspect_err(|_| {
+                tracing::warn!(
+                    target: "freemkv::engine",
+                    "the null test's temp folder is not private to this user"
+                );
+            })?;
         }
     }
     crate::recovery::stale_mapfile_removed(std::fs::remove_file(map))
