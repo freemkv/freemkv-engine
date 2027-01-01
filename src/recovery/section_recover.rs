@@ -179,11 +179,25 @@ pub(super) trait RecoverySink {
     fn recovered(&mut self, pos: u64, buf: &[u8]) -> Result<(), Error>;
 }
 
+/// What a pass reads through: a sector source that may widen reads to whole units.
+pub(super) trait PatchReader: SectorSource {
+    /// As `UnitAligned::unit_block_end`; a source without units keeps `end`.
+    fn unit_block_end(&self, _start: u64, end: u64) -> u64 {
+        end
+    }
+}
+
+impl PatchReader for super::whole_disc::WholeDiscReader<'_> {
+    fn unit_block_end(&self, start: u64, end: u64) -> u64 {
+        libfreemkv::whole_disc::UnitAligned::unit_block_end(self, start, end)
+    }
+}
+
 /// Everything a handler needs, borrowed for the duration of one `recover` call.
 /// The `deadline` is passed separately to `recover` (not stored here) so each
 /// handler invocation is independently bounded.
 pub(super) struct HandlerCtx<'a> {
-    pub reader: &'a mut dyn SectorSource,
+    pub reader: &'a mut dyn PatchReader,
     pub sink: &'a mut dyn RecoverySink,
     /// Clock seam — handlers read wall time through this, never `Instant::now()`
     /// inline, so tests advance a fake clock deterministically.
@@ -249,6 +263,56 @@ impl HandlerCtx<'_> {
     fn progress(&mut self) {
         if let Some(t) = self.tick.as_mut() {
             t();
+        }
+    }
+
+    // Head of the unit holding the sector at `pos`. This and the three below work in bytes.
+    fn unit_start(&self, pos: u64) -> u64 {
+        let lba = pos / SECTOR;
+        self.reader
+            .unit_block_end(lba.saturating_sub(BATCH_SECTORS), lba)
+            * SECTOR
+    }
+
+    // First unit head after the sector at `pos`.
+    fn unit_end(&self, pos: u64) -> u64 {
+        let next = pos + SECTOR;
+        (0..BATCH_SECTORS)
+            .map(|i| next + i * SECTOR)
+            .find(|&e| self.unit_start(e) == e)
+            .unwrap_or(next)
+    }
+
+    // End of a read of about `step` bytes from `pos` in a range ending at `end`: on a unit head,
+    // at least one unit, never past `end`.
+    fn block_end(&self, pos: u64, step: u64, end: u64) -> u64 {
+        let want = pos.saturating_add(step).min(end);
+        if want == end {
+            return end;
+        }
+        let head = self.unit_start(want);
+        if head > pos {
+            head
+        } else {
+            self.unit_end(pos).min(end)
+        }
+    }
+
+    // The same for a read that ends at `end` in a range starting at `floor`: where it starts.
+    fn block_start(&self, end: u64, step: u64, floor: u64) -> u64 {
+        let want = end.saturating_sub(step).max(floor);
+        if want == floor {
+            return floor;
+        }
+        let head = if self.unit_start(want) == want {
+            want
+        } else {
+            self.unit_end(want)
+        };
+        if head < end {
+            head
+        } else {
+            self.unit_start(end - SECTOR).max(floor)
         }
     }
 
@@ -611,21 +675,21 @@ impl SectionHandler for Linear {
         }
 
         for (rp, rl) in snapshot {
-            // Position within the range, in bytes, walked from whichever end.
-            let mut done = 0u64;
-            while done < rl {
+            // What is left of the range, walked from whichever end.
+            let (mut lo, mut hi) = (rp, rp + rl);
+            while lo < hi {
                 if ctx.halted() {
                     return HandlerOutcome::Halted;
                 }
                 if ctx.past(deadline) {
                     return HandlerOutcome::Remaining;
                 }
-                let span = batch_bytes.min(rl - done);
-                let pos = if reverse {
-                    rp + (rl - done - span)
+                let (pos, stop) = if reverse {
+                    (ctx.block_start(hi, batch_bytes, lo), hi)
                 } else {
-                    rp + done
+                    (lo, ctx.block_end(lo, batch_bytes, hi))
                 };
+                let span = stop - pos;
                 let count = (span / SECTOR) as u16;
                 match read_span(ctx, &mut buf, pos, count, self.params) {
                     ReadHit::Good => bad.remove(pos, span),
@@ -636,7 +700,11 @@ impl SectionHandler for Linear {
                     ReadHit::Transport => return HandlerOutcome::TransportFault,
                     ReadHit::Fatal => return HandlerOutcome::Fatal,
                 }
-                done += span;
+                if reverse {
+                    hi = pos;
+                } else {
+                    lo = stop;
+                }
             }
         }
 
@@ -667,7 +735,6 @@ impl SectionHandler for Bisect {
     ) -> HandlerOutcome {
         let batch = BATCH_SECTORS * SECTOR;
         let mut buf = vec![0u8; batch as usize];
-        let mut probe = [0u8; SECTOR as usize];
         // Work stack of still-bad chunks. A good probe recovers the readable island
         // and pushes the two smaller failing ends; a dead probe pushes the two
         // halves. Either way the stack shrinks toward small clusters, draining bounded.
@@ -684,11 +751,15 @@ impl SectionHandler for Bisect {
             }
             let end = rp + rl;
             let mid = rp + (rl / SECTOR / 2) * SECTOR;
-            match read_span(ctx, &mut probe, mid, 1, self.params) {
+            // The probe is the whole unit holding `mid`, as far as it lies in the chunk.
+            let lo = ctx.unit_start(mid).max(rp);
+            let hi = ctx.unit_end(mid).min(end);
+            let count = ((hi - lo) / SECTOR) as u16;
+            match read_span(ctx, &mut buf[..(hi - lo) as usize], lo, count, self.params) {
                 ReadHit::Good => {
-                    bad.remove(mid, SECTOR);
-                    // Expand FORWARD from mid+1 in batches until a read fails.
-                    let mut fwd = mid + SECTOR;
+                    bad.remove(lo, hi - lo);
+                    // Expand FORWARD from the probe in batches until a read fails.
+                    let mut fwd = hi;
                     let mut step = batch;
                     // End of the last failed span: the bad sector is before it, so the step
                     // grows back only once the walk is past it.
@@ -700,7 +771,7 @@ impl SectionHandler for Bisect {
                         if ctx.timed_out(deadline) {
                             return HandlerOutcome::Remaining;
                         }
-                        let span = step.min(end - fwd);
+                        let span = ctx.block_end(fwd, step, end) - fwd;
                         let count = (span / SECTOR) as u16;
                         match read_span(ctx, &mut buf[..span as usize], fwd, count, self.params) {
                             ReadHit::Good => {
@@ -714,9 +785,10 @@ impl SectionHandler for Bisect {
                             // the readable sectors right up to the dead one are
                             // recovered in ~log2(batch) reads (no per-sector grind).
                             ReadHit::Bad => {
-                                if span > SECTOR {
+                                let next = (span / SECTOR / 2).max(1) * SECTOR;
+                                if ctx.block_end(fwd, next, end) < fwd + span {
                                     edge = fwd + span;
-                                    step = ((span / SECTOR) / 2).max(1) * SECTOR;
+                                    step = next;
                                 } else {
                                     break;
                                 }
@@ -725,8 +797,8 @@ impl SectionHandler for Bisect {
                             ReadHit::Fatal => return HandlerOutcome::Fatal,
                         }
                     }
-                    // Expand BACKWARD from mid toward rp until a read fails.
-                    let mut bwd = mid;
+                    // Expand BACKWARD from the probe toward rp until a read fails.
+                    let mut bwd = lo;
                     let mut step = batch;
                     let mut edge = bwd;
                     while bwd > rp {
@@ -736,8 +808,8 @@ impl SectionHandler for Bisect {
                         if ctx.timed_out(deadline) {
                             return HandlerOutcome::Remaining;
                         }
-                        let span = step.min(bwd - rp);
-                        let pos = bwd - span;
+                        let pos = ctx.block_start(bwd, step, rp);
+                        let span = bwd - pos;
                         let count = (span / SECTOR) as u16;
                         match read_span(ctx, &mut buf[..span as usize], pos, count, self.params) {
                             ReadHit::Good => {
@@ -748,9 +820,10 @@ impl SectionHandler for Bisect {
                                 }
                             }
                             ReadHit::Bad => {
-                                if span > SECTOR {
+                                let next = (span / SECTOR / 2).max(1) * SECTOR;
+                                if ctx.block_start(bwd, next, rp) > pos {
                                     edge = pos;
-                                    step = ((span / SECTOR) / 2).max(1) * SECTOR;
+                                    step = next;
                                 } else {
                                     break;
                                 }
@@ -774,12 +847,11 @@ impl SectionHandler for Bisect {
                 }
                 ReadHit::Bad => {
                     // Dead middle: split and keep hunting for a good centre.
-                    if mid > rp {
-                        stack.push((rp, mid - rp));
+                    if lo > rp {
+                        stack.push((rp, lo - rp));
                     }
-                    let right = mid + SECTOR;
-                    if right < end {
-                        stack.push((right, end - right));
+                    if hi < end {
+                        stack.push((hi, end - hi));
                     }
                 }
                 ReadHit::Transport => return HandlerOutcome::TransportFault,
@@ -825,8 +897,8 @@ impl SectionHandler for Jump {
                 if ctx.past(deadline) {
                     return HandlerOutcome::Remaining;
                 }
-                let span = batch.min(rl - off);
                 let pos = rp + off;
+                let span = ctx.block_end(pos, batch, rp + rl) - pos;
                 let count = (span / SECTOR) as u16;
                 match read_span(ctx, &mut buf[..span as usize], pos, count, self.params) {
                     ReadHit::Good => {
@@ -842,7 +914,7 @@ impl SectionHandler for Jump {
                             // jump leapt over smaller ranges); skipped span stays bad.
                             let remaining = rl - off;
                             let step = ((remaining / 2) / SECTOR).max(1) * SECTOR;
-                            off += step;
+                            off = ctx.block_end(pos, step, rp + rl) - rp;
                             consec_fail = 0;
                         } else {
                             off += span;
@@ -881,7 +953,7 @@ impl SectionHandler for SpeedSweep {
         // Fastest first — resonance means the sweet spot isn't always the
         // slowest, and the fast read costs least when it happens to work.
         const SWEEP: [SpeedPref; 2] = [SpeedPref::Max, SpeedPref::Min];
-        let mut probe = [0u8; SECTOR as usize];
+        let mut probe = vec![0u8; (BATCH_SECTORS * SECTOR) as usize];
         let snapshot: Vec<(u64, u64)> = bad.ranges().to_vec();
         for (rp, rl) in snapshot {
             let mut off = 0u64;
@@ -893,15 +965,19 @@ impl SectionHandler for SpeedSweep {
                     return HandlerOutcome::Remaining;
                 }
                 let pos = rp + off;
+                // The rest of the unit: one read fails or succeeds as a whole.
+                let stop = ctx.unit_end(pos).min(rp + rl);
+                let span = stop - pos;
+                let count = (span / SECTOR) as u16;
                 for speed in SWEEP {
                     let params = ReadParams {
                         speed,
                         fua: self.params.fua,
                         timeout: self.params.timeout,
                     };
-                    match read_span(ctx, &mut probe, pos, 1, params) {
+                    match read_span(ctx, &mut probe[..span as usize], pos, count, params) {
                         ReadHit::Good => {
-                            bad.remove(pos, SECTOR);
+                            bad.remove(pos, span);
                             break;
                         }
                         // Next speed, checking for a stop between (each read is up to 60s).
@@ -920,7 +996,7 @@ impl SectionHandler for SpeedSweep {
                         ReadHit::Fatal => return HandlerOutcome::Fatal,
                     }
                 }
-                off += SECTOR;
+                off = stop - rp;
             }
         }
         if bad.is_empty() {
@@ -959,14 +1035,17 @@ impl SectionHandler for CachePrime {
             if ctx.past(deadline) {
                 return HandlerOutcome::Remaining;
             }
-            // Prime: read the good sector immediately before the island to lock
-            // the servo/PLL, so the boundary sector is read warm, not cold-seeked.
-            if rp >= SECTOR {
+            // Prime: read the sector before the island's first unit to lock the servo/PLL, so
+            // the boundary is read warm, not cold-seeked.
+            let head = ctx.unit_start(rp);
+            if head >= SECTOR {
                 // A bad/absent preceding sector just means no prime — read cold.
-                match prime_read(ctx, &mut prime, rp - SECTOR, self.params, bad) {
+                match prime_read(ctx, &mut prime, head - SECTOR, self.params, bad) {
                     ReadHit::Transport => return HandlerOutcome::TransportFault,
                     ReadHit::Fatal => return HandlerOutcome::Fatal,
-                    ReadHit::Good | ReadHit::Bad => {}
+                    // Claimed if it was still bad: its bytes are with the sink.
+                    ReadHit::Good => bad.remove(head - SECTOR, SECTOR),
+                    ReadHit::Bad => {}
                 }
             }
             // Now walk the island forward while warm; contiguous reads keep the
@@ -979,8 +1058,8 @@ impl SectionHandler for CachePrime {
                 if ctx.past(deadline) {
                     return HandlerOutcome::Remaining;
                 }
-                let span = batch_bytes.min(rl - done);
                 let pos = rp + done;
+                let span = ctx.block_end(pos, batch_bytes, rp + rl) - pos;
                 let count = (span / SECTOR) as u16;
                 match read_span(ctx, &mut buf[..span as usize], pos, count, self.params) {
                     ReadHit::Good => bad.remove(pos, span),
@@ -1026,7 +1105,7 @@ impl SectionHandler for Oscillate {
         bad: &mut SubRanges,
         deadline: Instant,
     ) -> HandlerOutcome {
-        let mut probe = [0u8; SECTOR as usize];
+        let mut probe = vec![0u8; (BATCH_SECTORS * SECTOR) as usize];
         let snapshot: Vec<(u64, u64)> = bad.ranges().to_vec();
         for (rp, rl) in snapshot {
             let mut off = 0u64;
@@ -1043,14 +1122,23 @@ impl SectionHandler for Oscillate {
                     off += SECTOR;
                     continue;
                 }
+                // The target is the rest of the unit; the primes sit just outside the unit.
+                let below = ctx.unit_start(pos);
+                let above = ctx.unit_end(pos);
+                let stop = above.min(rp + rl);
+                let span = stop - pos;
+                let count = (span / SECTOR) as u16;
+                let len = span as usize;
                 // Forward-into: prime from the sector below, then read the target. A
                 // successful prime must be claimed via bad.remove — read_span already
                 // handed the bytes to the sink; left in `bad` it reports false loss.
-                if pos >= SECTOR {
-                    match prime_read(ctx, &mut probe, pos - SECTOR, self.params, bad) {
+                if below >= SECTOR {
+                    let at = below - SECTOR;
+                    let one = &mut probe[..SECTOR as usize];
+                    match prime_read(ctx, one, at, self.params, bad) {
                         ReadHit::Transport => return HandlerOutcome::TransportFault,
                         ReadHit::Fatal => return HandlerOutcome::Fatal,
-                        ReadHit::Good => bad.remove(pos - SECTOR, SECTOR),
+                        ReadHit::Good => bad.remove(at, SECTOR),
                         ReadHit::Bad => {}
                     }
                 }
@@ -1062,9 +1150,9 @@ impl SectionHandler for Oscillate {
                 if ctx.past(deadline) {
                     return HandlerOutcome::Remaining;
                 }
-                let recovered = match read_span(ctx, &mut probe, pos, 1, self.params) {
+                let recovered = match read_span(ctx, &mut probe[..len], pos, count, self.params) {
                     ReadHit::Good => {
-                        bad.remove(pos, SECTOR);
+                        bad.remove(pos, span);
                         true
                     }
                     ReadHit::Transport => return HandlerOutcome::TransportFault,
@@ -1074,7 +1162,8 @@ impl SectionHandler for Oscillate {
                 // Reverse-into: prime from the sector above (head from higher LBA).
                 // Bounded at the top, mirroring the forward-into guard: unbounded, priming
                 // one-past-end draws a wedge sense / IO error and aborts the pass.
-                if !recovered && prime_above_is_in_range(pos, ctx.reader.capacity_sectors()) {
+                let capacity = ctx.reader.capacity_sectors();
+                if !recovered && prime_above_is_in_range(above - SECTOR, capacity) {
                     // The target-forward read above already committed any
                     // recovery via `bad.remove` — safe to check and return here.
                     if ctx.halted() {
@@ -1083,13 +1172,13 @@ impl SectionHandler for Oscillate {
                     if ctx.past(deadline) {
                         return HandlerOutcome::Remaining;
                     }
-                    // Claim a successful prime — see the prime-below comment. Above
-                    // `pos`, `pos + SECTOR` is the next still-bad sector for ranges
-                    // two+ sectors long, so a landed prime is a real recovery.
-                    match prime_read(ctx, &mut probe, pos + SECTOR, self.params, bad) {
+                    // Claim a successful prime — see the prime-below comment. `above` is the
+                    // next still-bad sector of a range that goes on past this unit.
+                    let one = &mut probe[..SECTOR as usize];
+                    match prime_read(ctx, one, above, self.params, bad) {
                         ReadHit::Transport => return HandlerOutcome::TransportFault,
                         ReadHit::Fatal => return HandlerOutcome::Fatal,
-                        ReadHit::Good => bad.remove(pos + SECTOR, SECTOR),
+                        ReadHit::Good => bad.remove(above, SECTOR),
                         ReadHit::Bad => {}
                     }
                     // The prime-above recovery above is already committed —
@@ -1100,14 +1189,14 @@ impl SectionHandler for Oscillate {
                     if ctx.past(deadline) {
                         return HandlerOutcome::Remaining;
                     }
-                    match read_span(ctx, &mut probe, pos, 1, self.params) {
-                        ReadHit::Good => bad.remove(pos, SECTOR),
+                    match read_span(ctx, &mut probe[..len], pos, count, self.params) {
+                        ReadHit::Good => bad.remove(pos, span),
                         ReadHit::Transport => return HandlerOutcome::TransportFault,
                         ReadHit::Fatal => return HandlerOutcome::Fatal,
                         ReadHit::Bad => {}
                     }
                 }
-                off += SECTOR;
+                off = stop - rp;
             }
         }
         if bad.is_empty() {

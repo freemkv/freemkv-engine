@@ -53,6 +53,8 @@ struct FakeDisc {
     speed_sets: Vec<u16>,
 }
 
+impl PatchReader for FakeDisc {}
+
 impl SectorSource for FakeDisc {
     fn read_sectors(
         &mut self,
@@ -736,6 +738,8 @@ struct HaltAfterN<'a> {
     seen: u64,
 }
 
+impl PatchReader for HaltAfterN<'_> {}
+
 impl SectorSource for HaltAfterN<'_> {
     fn read_sectors(
         &mut self,
@@ -1311,6 +1315,8 @@ fn cache_prime_recovers_a_boundary_sector_that_needs_a_warm_channel() {
 
 /// A source whose every read fails with one fixed, non-read error.
 struct FailingSource(fn() -> Error);
+impl PatchReader for FailingSource {}
+
 impl SectorSource for FailingSource {
     fn read_sectors(&mut self, _: u32, _: u16, _: &mut [u8], _: bool) -> Result<usize> {
         Err((self.0)())
@@ -1353,6 +1359,7 @@ fn a_non_read_error_ends_the_chain_fatal_not_as_a_transport_fault() {
 #[test]
 fn a_read_the_stop_interrupts_ends_the_chain_halted() {
     struct HaltingSource(Arc<AtomicBool>);
+    impl PatchReader for HaltingSource {}
     impl SectorSource for HaltingSource {
         fn read_sectors(&mut self, _: u32, _: u16, _: &mut [u8], _: bool) -> Result<usize> {
             self.0.store(true, Ordering::Relaxed);
@@ -1637,6 +1644,8 @@ fn a_span_is_handed_to_the_sink_only_when_committed_and_whole() {
 
 // A source that always transfers one sector less than asked.
 struct Short;
+impl PatchReader for Short {}
+
 impl SectorSource for Short {
     fn read_sectors(
         &mut self,
@@ -1918,4 +1927,16 @@ fn a_bisect_does_not_probe_a_dead_unit_twice() {
     };
     let (_, failed) = on_units(&mut bisect, 3, &[1]);
     assert_eq!(failed.len(), 1, "{failed:?}");
+}
+
+#[test]
+fn helpers_without_units_step_as_before() {
+    let (h, mut disc) = Harness::build(&[], None, Duration::ZERO);
+    let now = h.now_fn();
+    let mut sink = RecordSink::default();
+    let ctx = ctx!(disc, sink, now);
+    assert_eq!(ctx.block_end(0, 32 * SECTOR, 100 * SECTOR), 32 * SECTOR);
+    assert_eq!(ctx.block_start(100 * SECTOR, 32 * SECTOR, 0), 68 * SECTOR);
+    let p = 40 * SECTOR;
+    assert_eq!((ctx.unit_start(p), ctx.unit_end(p)), (p, p + SECTOR));
 }

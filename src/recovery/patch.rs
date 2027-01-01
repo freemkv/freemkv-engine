@@ -16,8 +16,8 @@ use super::ImageFile;
 use super::mapfile::{self, MapStats, Mapfile, SectorStatus};
 use super::section_recover::{
     AfterChange, Bisect, CachePrime, Direction, HandlerCtx, HandlerOutcome, HandlerScoreboard,
-    Jump, Linear, Oscillate, ReadParams, RecoverySink, SECTOR, SPEED_MAX_KBS, SectionHandler,
-    SpeedPref, SpeedSweep, TimeoutPref, disc_after_change, run_handlers,
+    Jump, Linear, Oscillate, PatchReader, ReadParams, RecoverySink, SECTOR, SPEED_MAX_KBS,
+    SectionHandler, SpeedPref, SpeedSweep, TimeoutPref, disc_after_change, run_handlers,
 };
 
 // Wall-clock budget one handler gets before the chain tries the next idea
@@ -796,7 +796,7 @@ pub(super) enum RegionOutcome {
 // ACROSS ranges; per-range scratch is reset at the top of `recover_section`.
 struct PatchCtx<'a, 'o> {
     disc: &'a libfreemkv::Disc,
-    reader: &'a mut dyn SectorSource,
+    reader: &'a mut dyn PatchReader,
     pipe: &'a Pipeline<PatchItem, PatchSummary>,
     // Recycled span buffers the consumer returns.
     pool: &'a super::BufPool,
