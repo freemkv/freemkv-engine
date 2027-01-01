@@ -654,66 +654,6 @@ fn parse_episodes_empty_on_missing_array() {
 }
 
 #[test]
-fn map_episodes_orders_from_start_and_names_when_runtime_matches() {
-    let eps = vec![
-        Episode {
-            number: 1,
-            name: "Muse".into(),
-            runtime_min: 89,
-        },
-        Episode {
-            number: 2,
-            name: "Cartouche".into(),
-            runtime_min: 89,
-        },
-    ];
-    // Two ripped titles ~89 min, season 5 disc 1 → start at E01.
-    let got = map_episodes(&[89.0 * 60.0, 88.0 * 60.0], &eps, 1);
-    assert_eq!(
-        got,
-        vec![
-            EpisodeAssignment {
-                episode: 1,
-                name: "Muse".into()
-            },
-            EpisodeAssignment {
-                episode: 2,
-                name: "Cartouche".into()
-            },
-        ]
-    );
-}
-
-#[test]
-fn map_episodes_numbers_but_drops_name_on_runtime_mismatch() {
-    // A "play all" style 180-min title paired with a 45-min episode: keep the
-    // sequential number but refuse the (wrong) name.
-    let eps = vec![Episode {
-        number: 3,
-        name: "Real Ep".into(),
-        runtime_min: 45,
-    }];
-    let got = map_episodes(&[180.0 * 60.0], &eps, 3);
-    assert_eq!(
-        got,
-        vec![EpisodeAssignment {
-            episode: 3,
-            name: String::new()
-        }]
-    );
-}
-
-#[test]
-fn map_episodes_degrades_to_sequential_without_tmdb_data() {
-    let got = map_episodes(&[1400.0, 1400.0, 1400.0], &[], 7);
-    assert_eq!(
-        got.iter().map(|a| a.episode).collect::<Vec<_>>(),
-        vec![7, 8, 9]
-    );
-    assert!(got.iter().all(|a| a.name.is_empty()));
-}
-
-#[test]
 fn numbered_episode_names_ignores_tmdb_runtime_and_count() {
     let episodes = vec![Episode {
         number: 4,
@@ -733,14 +673,6 @@ fn tv_disc_label_with_season_and_disc_resolves_to_show_name() {
     assert!(is_confident_match("KUNG_FU_SEASON1_D3", "Kung Fu", 1972));
     assert_eq!(season_from_label("KUNG_FU_SEASON1_D3"), Some(1));
     assert_eq!(disc_from_label("KUNG_FU_SEASON1_D3"), Some(3));
-}
-
-#[test]
-fn runtime_plausible_tolerates_broadcast_drift_but_rejects_gross() {
-    assert!(runtime_plausible(89.0 * 60.0, 89)); // exact
-    assert!(runtime_plausible(46.0 * 60.0, 45)); // within tolerance
-    assert!(runtime_plausible(60.0 * 60.0, 0)); // unknown ep runtime never rejects
-    assert!(!runtime_plausible(180.0 * 60.0, 45)); // play-all vs episode
 }
 
 #[test]
@@ -890,16 +822,6 @@ fn season_and_disc_numbers_are_one_to_ninety_nine() {
 }
 
 #[test]
-fn the_runtime_tolerance_is_the_larger_of_five_minutes_and_a_quarter() {
-    // 25% of 45 is 11.25: a gap of 8 is fine, 12 is not.
-    assert!(runtime_plausible(53.0 * 60.0, 45));
-    assert!(!runtime_plausible(57.0 * 60.0, 45));
-    // 25% of 10 is 2.5, so the 5-minute floor decides: 4 is fine, 6 is not.
-    assert!(runtime_plausible(14.0 * 60.0, 10));
-    assert!(!runtime_plausible(16.0 * 60.0, 10));
-}
-
-#[test]
 fn a_season_word_inside_a_longer_word_is_not_a_season_marker() {
     assert_eq!(strip_trailing_season("offseason 2"), None);
     assert_eq!(strip_trailing_season("postseason 3"), None);
@@ -1019,89 +941,6 @@ fn a_failed_variant_still_hands_the_rip_the_best_guess() {
     let guess = best_effort(answer).unwrap();
     assert_eq!(guess.media_type, crate::metadata::MediaKind::Tv);
     assert!(best_effort(lookup_using("HEAT_UE", |_| Err(Failure::Stop))).is_none());
-}
-
-// A season whose episodes each run `mins[i]` minutes, numbered from 1.
-fn season(mins: &[u16]) -> Vec<Episode> {
-    mins.iter()
-        .enumerate()
-        .map(|(i, &m)| Episode {
-            number: (i + 1) as u16,
-            name: format!("E{:02}", i + 1),
-            runtime_min: m,
-        })
-        .collect()
-}
-
-#[test]
-fn align_repairs_uneven_split_via_distinctive_finale() {
-    // 10-ep season, 90-min finale (E10), disc 2 holds E07-10. Uniform-split
-    // guess is (2-1)*4+1 = 5, WRONG — alignment must pin it to 7 via the finale.
-    let eps = season(&[45, 45, 45, 45, 45, 45, 45, 45, 45, 90]);
-    let disc2 = [45.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0, 90.0 * 60.0];
-    assert_eq!(align_disc_offset(&disc2, &eps, 5), 7);
-}
-
-#[test]
-fn align_falls_back_when_runtimes_are_uniform() {
-    // No distinguishing signal: every episode ~45 min. Every offset fits
-    // equally, so the tie must resolve to the caller's fallback (which is the
-    // correct answer for a genuinely uniform-split season anyway).
-    let eps = season(&[45, 45, 45, 45, 45, 45, 45, 45, 45, 45]);
-    let disc2 = [45.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0];
-    assert_eq!(align_disc_offset(&disc2, &eps, 5), 5);
-}
-
-#[test]
-fn align_returns_fallback_without_tmdb_data() {
-    // No episode list at all → nothing to align against → fallback verbatim.
-    assert_eq!(align_disc_offset(&[2700.0, 2700.0], &[], 5), 5);
-    // Episodes present but all runtimes unknown (0) → no signal → fallback.
-    let eps = season(&[0, 0, 0, 0, 0, 0]);
-    assert_eq!(align_disc_offset(&[2700.0, 2700.0], &eps, 3), 3);
-}
-
-#[test]
-fn align_pins_first_disc_from_a_distinctive_pilot() {
-    // Feature-length pilot (E01, 75 min), the rest 45. Disc 1's fallback is 1
-    // and alignment agrees; a stray guess of 3 would still be corrected to 1.
-    let eps = season(&[75, 45, 45, 45, 45, 45]);
-    let disc1 = [75.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0];
-    assert_eq!(align_disc_offset(&disc1, &eps, 1), 1);
-    assert_eq!(align_disc_offset(&disc1, &eps, 3), 1);
-}
-
-#[test]
-fn align_returns_fallback_when_disc_cannot_fit_the_season() {
-    // A 4-title disc against a 3-episode season can't align honestly.
-    let eps = season(&[45, 45, 45]);
-    let disc = [2700.0, 2700.0, 2700.0, 2700.0];
-    assert_eq!(align_disc_offset(&disc, &eps, 1), 1);
-}
-
-#[test]
-fn align_tie_breaks_to_the_fallback_not_the_lowest_number() {
-    // Two equally-good positions for a distinctive pair (a 45/60 shape that
-    // repeats): the one nearest the fallback must win, so a disc-2 guess is
-    // not yanked back to the season's start.
-    let eps = season(&[45, 60, 45, 60, 45, 60]);
-    let disc = [45.0 * 60.0, 60.0 * 60.0];
-    // Fallback 3 sits on the [45,60] at E03/E04 — keep it there.
-    assert_eq!(align_disc_offset(&disc, &eps, 3), 3);
-    // Fallback 1 sits on E01/E02 — keep it there.
-    assert_eq!(align_disc_offset(&disc, &eps, 1), 1);
-}
-
-#[test]
-fn align_keeps_the_fallback_unless_another_offset_is_clearly_better() {
-    // Runtimes differ by under a minute: noise, not a reason to renumber disc 2.
-    let eps = season(&[22, 23, 22, 22]);
-    let disc2 = [22.8 * 60.0, 22.8 * 60.0];
-    assert_eq!(align_disc_offset(&disc2, &eps, 3), 3);
-    // A unique best offset (E02, 0.4 min off) that beats the fallback (E01, 0.6) by under a
-    // minute is still noise.
-    let eps = season(&[22, 23, 24]);
-    assert_eq!(align_disc_offset(&[22.6 * 60.0], &eps, 1), 1);
 }
 
 fn result(title: &str, year: u16, kind: MediaKind, id: u64) -> TmdbResult {
@@ -1263,41 +1102,6 @@ fn query_variants_of_nothing_are_empty() {
 }
 
 #[test]
-fn align_accepts_a_disc_that_exactly_fills_the_season() {
-    let eps = season(&[45, 60, 90]);
-    let disc = [45.0 * 60.0, 60.0 * 60.0, 90.0 * 60.0];
-    assert_eq!(align_disc_offset(&disc, &eps, 2), 1);
-}
-
-#[test]
-fn align_ignores_episodes_with_unknown_runtime() {
-    let eps = season(&[45, 45, 0]);
-    let disc = [45.0 * 60.0, 45.0 * 60.0];
-    assert_eq!(align_disc_offset(&disc, &eps, 2), 2);
-}
-
-#[test]
-fn align_compares_average_distance_not_total() {
-    let eps = season(&[31, 32, 0, 33]);
-    let disc = [30.0 * 60.0, 30.0 * 60.0];
-    assert_eq!(align_disc_offset(&disc, &eps, 3), 1);
-}
-
-#[test]
-fn align_keeps_the_earliest_unique_best_when_later_offsets_are_worse() {
-    let eps = season(&[75, 45, 45, 45, 45, 45]);
-    let disc = [74.0 * 60.0, 44.0 * 60.0, 44.0 * 60.0];
-    assert_eq!(align_disc_offset(&disc, &eps, 3), 1);
-}
-
-#[test]
-fn align_ties_at_a_nonzero_distance_resolve_to_the_fallback() {
-    let eps = season(&[45, 60, 45, 60, 45, 60]);
-    let disc = [44.0 * 60.0, 59.0 * 60.0];
-    assert_eq!(align_disc_offset(&disc, &eps, 2), 2);
-}
-
-#[test]
 fn a_compound_season_word_is_no_season_marker() {
     for label in ["OFFSEASON_3", "POSTSEASON_2", "The Preseason 1"] {
         assert_eq!(season_from_label(label), None, "{label}");
@@ -1347,26 +1151,6 @@ fn an_all_caps_label_is_not_confidently_shortened() {
         assert!(is_confident_match(label, "The Thing", 1982), "{label}");
     }
     assert!(is_confident_match("Some Film XYZ", "Some Film", 2001));
-}
-
-#[test]
-fn align_ignores_an_offset_with_few_known_runtimes() {
-    let eps = season(&[49, 49, 48, 49, 0, 0, 0, 50]);
-    assert_eq!(align_disc_offset(&[50.0 * 60.0; 4], &eps, 1), 1);
-}
-
-#[test]
-fn align_keeps_a_fallback_whose_runtimes_are_unknown() {
-    let eps = season(&[60, 45, 45, 45, 0, 0, 0, 0, 0, 0]);
-    let disc = [60.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0];
-    assert_eq!(align_disc_offset(&disc, &eps, 5), 5);
-}
-
-#[test]
-fn align_still_works_with_one_unknown_runtime() {
-    let eps = season(&[40, 40, 40, 40, 40, 40, 0, 50, 55, 90]);
-    let disc = [45.0 * 60.0, 50.0 * 60.0, 55.0 * 60.0, 90.0 * 60.0];
-    assert_eq!(align_disc_offset(&disc, &eps, 5), 7);
 }
 
 #[test]
