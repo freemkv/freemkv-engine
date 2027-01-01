@@ -858,14 +858,17 @@ pub fn sweep_scoped(
     )
 }
 
-/// Refuse the image at `path` as a whole-disc image (`iso://` copy, `dir://` extract)
-/// when its sidecar mapfile records a scope: it was staged for an MKV rip, and nothing
-/// outside that scope was read. A missing mapfile is fine; an unreadable one is an error.
+/// Refuse the image at `path` as a whole-disc image (`iso://` copy, `dir://` extract) when
+/// its sidecar mapfile says part of the disc was never read: it was staged for an MKV rip (a
+/// recorded scope), or its rip was stopped. Those sectors are zeros. Damage that was tried
+/// and recorded does not refuse it. A missing mapfile is fine; an unreadable one is an error.
 pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
     match mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)) {
-        Ok(map) if map.scope().is_some() => Err(Error::ImageScoped {
-            path: path.display().to_string(),
-        }),
+        Ok(map) if map.scope().is_some() || map.stats().bytes_nontried > 0 => {
+            Err(Error::ImageScoped {
+                path: path.display().to_string(),
+            })
+        }
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::from(e)),
