@@ -102,10 +102,10 @@ pub(crate) struct ReadCtx {
 }
 
 impl ReadCtx {
-    /// Initial context for a Pass 1 sweep: `batch` sectors per read. Every failed batch jumps
-    /// ahead (zero-filled NonTrimmed, left for Pass N to revisit) rather than grinding the same
-    /// LBA. Transient errors still get a small bounded number of retries
-    /// (`NOT_READY_MAX_RETRIES` / `BRIDGE_DEGRADATION_MAX_RETRIES`).
+    /// Initial context for a Pass 1 sweep: `batch` sectors per read. A batch that fails to read
+    /// jumps ahead (zero-filled NonTrimmed, left for Pass N to revisit) rather than grinding the
+    /// same LBA; a RECOVERED ERROR skips only its own batch. Transient errors still get a small
+    /// bounded number of retries (`NOT_READY_MAX_RETRIES` / `BRIDGE_DEGRADATION_MAX_RETRIES`).
     pub(crate) fn for_sweep(batch: u16) -> Self {
         Self {
             batch,

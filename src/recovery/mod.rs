@@ -1335,13 +1335,20 @@ fn sweep_linked(
     } else {
         let create = || mapfile::Mapfile::create(&mapfile_path, total_bytes, MAPFILE_CREATOR);
         match create() {
-            // A full volume: the old map and undo make room for the new map.
+            // A full volume: the image to be replaced makes room, then its map and undo. Emptied
+            // first, as an image left without its map passes for a whole one.
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
                 ) =>
             {
+                if let Some(f) = &opened
+                    && output_is_regular(f.metadata())
+                    && !abandoned_writer_alive(&mapfile_path)
+                {
+                    f.set_len(0).map_err(Error::from)?;
+                }
                 stale_mapfile_removed(std::fs::remove_file(&mapfile_path))?;
                 drop_names_undo(path);
                 create()
@@ -1350,6 +1357,10 @@ fn sweep_linked(
         }
         .map_err(Error::from)?
     };
+    // The undo describes the image this pass replaces: its statuses must not reach the new map.
+    if !resume {
+        drop_names_undo(path);
+    }
 
     // The disc's identity for a later resume (KU §4.1): its hash and VID fingerprint only,
     // never a key byte or a raw VID (J6).
@@ -1406,11 +1417,6 @@ fn sweep_linked(
         }
         (f, reg, reg && !late_writer)
     };
-    // The undo described the image just emptied.
-    if !resume {
-        drop_names_undo(path);
-    }
-
     // Wrap the raw `File` in our bounded-cache `WritebackFile` (drains dirty
     // pages continuously instead of bursting; see `libfreemkv::io`). It moves
     // into the consumer thread.
