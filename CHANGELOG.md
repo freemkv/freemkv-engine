@@ -59,6 +59,16 @@ project follows semantic versioning.
 - A title number past the end is a title range error, and a stream choice on a container source says why it is refused.
 - Title runs report opening their source (`Phase "open"`, `SourceOpened`).
 - A failed title's file that cannot be removed is named in the log.
+- An HD DVD's image, and a decrypted image made by the engine, open with the scan of the disc they came from. Both were refused as another disc's (E6011).
+- A Volume ID given with keys already held is used when another title needs a key. The disc was asked for again (E7034).
+- A staged remux whose staging path is the target under another name (a linked folder, other letter case) is refused (E9079). It deleted the file in the library.
+- A remux that waited for another one of the same file is refused at once when the file now exists, not after muxing the whole title.
+- A remux no longer leaves `<target>.partial` behind on shares that publish by hard link.
+- `preflight` no longer blocks a title because of forensic keys only another title needs, nor an image or folder copy because of its stream or episode choice. It now blocks a drive read test (`null://`) whose keys do not cover the whole disc.
+- A title run that reads an image without opening it warns when the image's mapfile cannot be read.
+- Syncing and verifying report their speed and time left; they looked stalled.
+- Muxing, copying and extracting between fast disks show speeds above 1 GiB/s.
+- A key refusal before the first title also sends `Event::TitleFailed`.
 
 ## [1.8.15] — 2026-12-30
 

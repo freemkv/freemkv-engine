@@ -882,7 +882,6 @@ fn live_progress_never_reports_zero_filled_damage_as_good_bytes() {
     // ...and the damage must land in a BUCKET, not merely be absent from
     // `good`: good, unreadable and pending partition the disc
     // (retryable is a part of pending).
-
     let total = capacity_sectors as u64 * SECTOR_SIZE as u64;
     let (g, u, p, r) = worst.totals().expect("at least one tick");
     assert_eq!(
