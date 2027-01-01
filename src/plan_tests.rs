@@ -2432,3 +2432,43 @@ fn a_title_run_reports_a_default_language_no_track_has() {
         assert_eq!(said, warns, "{asked}: {lines:?}");
     }
 }
+
+// A folder found already there is used only if it is a real one, made private first.
+#[cfg(unix)]
+#[test]
+fn a_null_map_is_never_kept_in_a_folder_others_can_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let folder = |name: &str, bits: u32| {
+        let f = dir.path().join(name);
+        std::fs::create_dir(&f).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(bits)).unwrap();
+        std::fs::write(f.join("x.mapfile"), b"old").unwrap();
+        f
+    };
+
+    let real = folder("real", 0o700);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let err = fresh_null_map(&link.join("x.mapfile")).unwrap_err();
+    assert!(
+        matches!(&err, libfreemkv::Error::IoError { source }
+            if source.kind() == std::io::ErrorKind::PermissionDenied),
+        "{err:?}"
+    );
+    assert!(real.join("x.mapfile").exists());
+
+    let open = folder("open", 0o777);
+    fresh_null_map(&open.join("x.mapfile")).unwrap();
+    assert_eq!(mode(&open), 0o700);
+
+    let own = folder("own", 0o700);
+    fresh_null_map(&own.join("x.mapfile")).unwrap();
+    assert!(!own.join("x.mapfile").exists());
+
+    let missing = dir.path().join("missing");
+    fresh_null_map(&missing.join("x.mapfile")).unwrap();
+    assert_eq!(mode(&missing), 0o700);
+}

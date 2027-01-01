@@ -100,7 +100,7 @@ fn a_key_file_read_error_is_an_io_error_not_a_disc_mismatch() {
         anchor_reads: 0,
         fail: Some((inf.0, inf.0 + inf.1)),
     };
-    let err = check_prescanned(&fx.disc, &mut r, None, None, &[]).unwrap_err();
+    let err = check_prescanned(&fx.disc, &mut r, None, None, &[], None).unwrap_err();
     assert!(
         matches!(&err, Error::IoError { source, .. } if source.raw_os_error() == Some(5)),
         "{err:?}"
@@ -120,7 +120,7 @@ fn a_prescanned_check_parses_the_udf_once() {
         anchor_reads: 0,
         fail: None,
     };
-    check_prescanned(&fx.disc, &mut r, Some(&map), None, &[]).unwrap();
+    check_prescanned(&fx.disc, &mut r, Some(&map), None, &[], None).unwrap();
     assert_eq!(r.anchor_reads, 1);
 }
 
@@ -206,7 +206,7 @@ fn a_prescanned_non_aacs_disc_matches_its_image_without_a_key_file() {
     for format in [libfreemkv::DiscFormat::BluRay, libfreemkv::DiscFormat::Dvd] {
         disc.format = format;
         assert!(disc.aacs.is_none() && disc.intrinsic_id().is_none());
-        check_prescanned(&disc, reader.as_mut(), None, None, &[]).expect("its own image");
+        check_prescanned(&disc, reader.as_mut(), None, None, &[], None).expect("its own image");
     }
     let fx = bd_image(&[Some(K1)], 1);
     let hash = fx.disc.aacs.as_ref().map(|a| a.disc_hash.as_str());
@@ -235,7 +235,7 @@ fn a_prescanned_disc_larger_than_its_image_is_truncated() {
     let fx = bd_image(&[Some(K1)], 1);
     let want = fx.disc.capacity_sectors;
     let mut short = Capacity(fx.source(), want - 1);
-    let err = check_prescanned(&fx.disc, &mut short, None, None, &[]).unwrap_err();
+    let err = check_prescanned(&fx.disc, &mut short, None, None, &[], None).unwrap_err();
     assert!(
         matches!(
             err,
@@ -245,7 +245,7 @@ fn a_prescanned_disc_larger_than_its_image_is_truncated() {
         "{err:?}"
     );
     let mut long = Capacity(fx.source(), want + 1);
-    let err = check_prescanned(&fx.disc, &mut long, None, None, &[]).unwrap_err();
+    let err = check_prescanned(&fx.disc, &mut long, None, None, &[], None).unwrap_err();
     assert!(
         matches!(
             err,
@@ -339,4 +339,44 @@ fn an_unread_copy_of_a_read_bd_key_file_does_not_count_as_unread() {
     map.record(lba as u64 * 2048, 2048, crate::SectorStatus::NonTrimmed)
         .unwrap();
     assert!(!key_file_unread(Some(&map), Some(&fs), &mut r).unwrap());
+}
+
+#[test]
+fn a_stopped_prescanned_check_is_halted() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let halt = libfreemkv::Halt::new();
+    halt.cancel();
+    let got = check_prescanned(&fx.disc, &mut fx.source(), None, None, &[], Some(&halt));
+    assert!(matches!(got, Err(Error::Halted)), "{got:?}");
+}
+
+// A title key file is 2480 bytes: one far larger is none, and is never read.
+#[test]
+fn an_oversized_title_key_file_is_not_read() {
+    use libfreemkv::SectorSource;
+    let mut fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("disc");
+    fx.write_folder(&folder);
+    std::fs::write(folder.join("AACS/VTKF000.AACS"), vec![0x5A; 1 << 20]).unwrap();
+    let mut r = libfreemkv::DirImage::open(&folder).unwrap();
+    fx.disc.capacity_sectors = r.capacity_sectors();
+    fx.disc.aacs.as_mut().unwrap().disc_hash = "0".repeat(40);
+    let fs = libfreemkv::read_filesystem(&mut r).unwrap();
+    let (lba, sectors) = fs.file_extents(&mut r, "/AACS/VTKF000.AACS").unwrap()[0];
+    let mut r = Probe {
+        inner: r,
+        anchor_reads: 0,
+        fail: Some((lba, lba + sectors)),
+    };
+    let err = check_prescanned(&fx.disc, &mut r, None, None, &[], None).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::MapfileInvalid {
+                kind: "disc-mismatch"
+            }
+        ),
+        "{err:?}"
+    );
 }

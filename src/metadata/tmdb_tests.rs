@@ -1600,3 +1600,48 @@ fn a_one_word_sequel_is_asked_with_its_space() {
     assert!(query_variants("DISC1").is_empty());
     assert!(!is_confident_match("CARS2", "Cars", 2006));
 }
+
+// A number with a word run onto it may be the title's: peeling it is only a guess.
+#[test]
+fn a_word_run_onto_its_number_is_the_titles() {
+    for (label, title, year) in [
+        ("STEP_UP_2THESTREETS", "Step Up", 2006),
+        ("Step_Up_2TheStreets", "Step Up", 2006),
+        ("ANOTHER_48HRS", "Another", 2001),
+        ("2_FAST_2FURIOUS", "2 Fast", 2003),
+        ("FRIDAY_THE_13TH", "Friday The", 1980),
+        ("FRIDAY_THE_13TH_UE", "Friday The", 1980),
+        ("CARS_2BD", "Cars", 2006),
+        ("TOY_STORY_2D1", "Toy Story", 1995),
+        ("NEXT_3DAYS", "Next", 2007),
+        ("LUPIN_2ND_BD1", "Lupin", 2021),
+    ] {
+        assert!(!is_confident_match(label, title, year), "{label}: {title}");
+    }
+}
+
+// A disc label is untrusted: it reaches the log escaped.
+#[test]
+fn a_query_is_logged_with_its_control_characters_escaped() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    // As in `a_transport_failure_never_logs_the_api_key`.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let buf = LogBuf::default();
+    let sink = buf.clone();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(move || sink.clone())
+            .with_ansi(false),
+    );
+    let got = tracing::subscriber::with_default(subscriber, || {
+        fetch_url_checked(
+            "api_key=SECRETKEY123",
+            "a\u{1b}[31mb\nc",
+            &Client::new("", &crate::NoopSink),
+        )
+    });
+    assert!(got.is_err());
+    let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(out.contains(r"a\u{1b}[31mb\nc"), "logged: {out}");
+    assert!(!out.contains('\u{1b}'), "raw escape: {out}");
+}

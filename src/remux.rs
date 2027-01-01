@@ -606,8 +606,24 @@ fn remux_opening(
         &halt,
         &OsRemuxIo,
         staged_partial,
-        |dest| mux_opened_title(&opened, &keys, idx, selection, dest, &options, sink),
+        |dest| {
+            with_mux_beat(dest, sink, &halt, &OsRemuxIo, |sink| {
+                mux_opened_title(&opened, &keys, idx, selection, dest, &options, sink)
+            })
+        },
     )
+}
+
+// `mux`, given the sink the mux of `dest` reports to.
+fn with_mux_beat<R>(
+    dest: &str,
+    sink: &dyn Sink,
+    halt: &EngineHalt<'_>,
+    rio: &dyn RemuxIo,
+    mux: impl FnOnce(&dyn Sink) -> R,
+) -> R {
+    let _ = (dest, halt, rio);
+    mux(sink)
 }
 
 // The job's stream choice as PIDs for `title`; an unknown language tag is E9083.

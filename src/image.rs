@@ -391,7 +391,7 @@ fn probe(
                 .map(|s| s.proven_key_fingerprints())
                 .unwrap_or_default();
             let map = sidecar.as_ref();
-            check_prescanned(&disc, reader.as_mut(), map, in_hand, &proven)?;
+            check_prescanned(&disc, reader.as_mut(), map, in_hand, &proven, halt.as_ref())?;
             ((disc, reader), true)
         }
         None => match scan.and_then(ImageScan::reopened) {
@@ -705,6 +705,7 @@ fn check_prescanned(
     sidecar: Option<&Mapfile>,
     vid_in_hand: Option<[u8; 32]>,
     proven: &[[u8; 8]],
+    _halt: Option<&libfreemkv::Halt>,
 ) -> crate::Result<()> {
     let have = reader.capacity_sectors();
     if have < disc.capacity_sectors {

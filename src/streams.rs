@@ -558,6 +558,7 @@ fn same_language(a: Language, b: Language) -> bool {
 #[cfg(test)]
 thread_local! {
     pub(crate) static LANG_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static NAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether selection understands `tag` as a language: an ISO 639 code, a BCP-47 or POSIX
@@ -643,7 +644,12 @@ pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
 // The first language isolang calls `name` (lowercase). Its own lookup folds ASCII letters only.
 fn isolang_name(name: &str) -> Option<Language> {
     let name = name.to_owned();
-    Language::match_names(move |known| known.to_lowercase() == name).next()
+    Language::match_names(move |known| {
+        #[cfg(test)]
+        NAMES_READ.with(|n| n.set(n.get() + 1));
+        known.to_lowercase() == name
+    })
+    .next()
 }
 
 // A lowercase code's language: 639-1 two-letter (withdrawn codes that discs carry through their

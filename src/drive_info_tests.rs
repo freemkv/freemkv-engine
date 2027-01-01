@@ -324,3 +324,78 @@ fn the_vendor_windows_are_read_only_on_a_renesas_drive() {
         assert_eq!(after.iter().filter(|c| window(c)).count(), 2);
     }
 }
+
+// Answers every command with a SCSI error of `status` and `sense`, as the transports do for
+// any status but GOOD.
+struct Refusing {
+    status: u8,
+    sense: Option<libfreemkv::ScsiSense>,
+}
+
+impl libfreemkv::ScsiTransport for Refusing {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: libfreemkv::scsi::DataDirection,
+        _data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> libfreemkv::Result<libfreemkv::scsi::ScsiResult> {
+        Err(libfreemkv::Error::ScsiError {
+            opcode: cdb[0],
+            status: self.status,
+            sense: self.sense,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// What `raw` logs at WARN for one command `drive` does not answer with GOOD.
+fn warnings_of_raw(drive: &mut Drive) -> String {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    // A second live dispatcher, so a parallel test cannot cache the callsite as unwanted.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let buf = LogBuf::default();
+    let sink = buf.clone();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::LevelFilter::WARN)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || sink.clone())
+                .with_ansi(false),
+        );
+    let cdb = [0x3Cu8, 0x02, 0xF1, 0, 0, 0, 0, 0, 48, 0];
+    let got = tracing::subscriber::with_default(subscriber, || {
+        raw(drive, &cdb, libfreemkv::scsi::DataDirection::FromDevice, 48)
+    });
+    assert_eq!(got, None);
+    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+// A drive refuses a buffer it does not have: that is no failure of the capture.
+#[test]
+fn a_refused_command_is_not_logged_as_a_failure() {
+    let refusing = |status, sense| Drive::from_transport(Box::new(Refusing { status, sense }));
+    let illegal = libfreemkv::ScsiSense {
+        sense_key: 5,
+        asc: 0x24,
+        ascq: 0,
+    };
+    let log = warnings_of_raw(&mut refusing(2, Some(illegal)));
+    assert!(log.is_empty(), "{log}");
+    let log = warnings_of_raw(&mut refusing(0xFF, None));
+    assert!(log.contains("failed"), "{log}");
+    let log = warnings_of_raw(&mut session(0, 0, 0, true).0);
+    assert!(log.contains("failed"), "{log}");
+}
