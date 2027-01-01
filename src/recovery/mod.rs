@@ -43,6 +43,9 @@ fn setup_fault(e: Error, halt: &EngineHalt<'_>) -> Error {
 /// The image passes' own reader does not: it blanks such a unit and counts it (see
 /// [`mapfile::Mapfile::blanked`]). Fatal in every pass, but for a patch's warm-up read, which
 /// writes nothing: never retried, skipped or counted as damage.
+/// Not asked here, but as fatal: E7013, which that reader still answers for a unit split by its
+/// file's extents, and for a wrong forensic key or a Title Key not held. A pass cannot tell
+/// these apart.
 pub(crate) fn is_key_stop(err: &Error) -> bool {
     matches!(err, Error::NoDiscKey { .. } | Error::WholeDiscKeyMissing)
 }
