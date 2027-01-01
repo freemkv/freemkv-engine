@@ -130,29 +130,21 @@ fn apply(
     let records: Vec<Record> = {
         let mut file = std::fs::File::open(path)?;
         let mut out = Vec::with_capacity(plan.sectors.len());
-        for (&(lba, _), &status) in plan.sectors.iter().zip(statuses) {
+        for ((lba, planned), &status) in plan.sectors.iter().zip(statuses) {
             let mut bytes = Box::new([0u8; SECTOR as usize]);
-            file.seek(SeekFrom::Start(lba as u64 * SECTOR))?;
+            file.seek(SeekFrom::Start(*lba as u64 * SECTOR))?;
             file.read_exact(&mut bytes[..])?;
-            let fill = plan.restored.contains(&lba);
+            let fill = plan.restored.contains(lba);
             out.push(Record {
-                lba,
+                lba: *lba,
                 fill,
                 status,
-                planned: Box::new([0; SECTOR as usize]),
+                planned: planned.clone(),
                 bytes,
             });
         }
         out
     };
-    let records: Vec<Record> = records
-        .into_iter()
-        .zip(&plan.sectors)
-        .map(|(r, (_, planned))| Record {
-            planned: planned.clone(),
-            ..r
-        })
-        .collect();
     let image_len = std::fs::metadata(path)?.len();
     let undo = names_undo_path(path);
     if let Err(e) = write_undo(&undo, image_len, &records) {
