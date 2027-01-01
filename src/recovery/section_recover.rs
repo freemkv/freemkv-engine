@@ -34,6 +34,13 @@ const UNPRODUCTIVE_YIELD: u32 = 4;
 /// `Transport` and the whole pass aborts rather than hammering remaining sections.
 const WEDGE_ABORT_STREAK: u32 = 16;
 
+/// How much one "no disc in the drive" reply (02/3A) adds to the wedge streak: four in a row,
+/// which even a one-sector range reaches, end the pass with its damage still retryable.
+const MEDIUM_ABSENT_STREAK: u32 = WEDGE_ABORT_STREAK / 4;
+
+/// Pass 1's pause after a "no disc" reply (none in unit tests).
+const ABSENT_PAUSE_MS: u64 = if cfg!(test) { 0 } else { 3000 };
+
 /// A wedge-family failure only counts toward WEDGE_ABORT_STREAK if it came back faster than
 /// this, so slow genuine ECC recovery doesn't false-trip the wedge abort.
 const WEDGE_FASTFAIL_MS: u64 = 500;
@@ -203,6 +210,8 @@ pub(super) struct HandlerCtx<'a> {
     /// The error behind a [`HandlerOutcome::Fatal`] (a key stop, or the sink
     /// refusing a span); the caller surfaces it instead of recording damage.
     pub fatal: Option<Error>,
+    /// The image's volume descriptors, to tell another disc from a reset drive on 06/28.
+    pub witness: Option<&'a [u8]>,
 }
 
 impl HandlerCtx<'_> {
@@ -251,6 +260,32 @@ enum ReadHit {
     Transport,
     /// A non-read error, recorded in [`HandlerCtx::fatal`]. End the chain now.
     Fatal,
+}
+
+// Waits it out; a Stop, which the tick carries, cuts it short.
+fn pause_absent(ctx: &mut HandlerCtx) {
+    let mut left = ABSENT_PAUSE_MS;
+    while left > 0 {
+        ctx.progress();
+        if ctx.halted() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        left = left.saturating_sub(100);
+    }
+}
+
+// Whether the drive still holds the disc the image came from: a drive that was reset reports
+// 06/28 too. With nothing to compare, or no answer, it is not known to be another one.
+fn same_disc(reader: &mut dyn SectorSource, witness: Option<&[u8]>) -> bool {
+    let Some(want) = witness else { return true };
+    let mut got = vec![0u8; want.len()];
+    let count = (want.len() as u64 / SECTOR) as u16;
+    let lba = super::patch::WITNESS_LBA;
+    match recovery_read(reader, lba, count, &mut got, false, false) {
+        Ok(_) => got == want,
+        Err(_) => true,
+    }
 }
 
 /// Read `count` sectors at byte offset `pos` and, on success, hand them to the
@@ -353,6 +388,21 @@ fn read_span_as(
             ctx.fatal = Some(e);
             ReadHit::Fatal
         }
+        // Another disc: nothing read from here on belongs to this image. The same disc (a
+        // reset drive) is an ordinary bad read.
+        Err(e)
+            if super::read_error::medium_changed(&e)
+                && !same_disc(&mut *ctx.reader, ctx.witness) =>
+        {
+            tracing::warn!(
+                target: "freemkv::disc",
+                phase = "section_recover.medium_change",
+                lba,
+                "UNIT ATTENTION and another disc in the drive; aborting the pass"
+            );
+            ctx.fatal = Some(super::classify_pass_abort(e, lba));
+            ReadHit::Fatal
+        }
         Err(e) => {
             // Wedge watch: only a wedge-family sense AND a fast return (<
             // WEDGE_FASTFAIL_MS) count toward the streak. The latency gate keeps a
@@ -363,8 +413,10 @@ fn read_span_as(
                 .unwrap_or(false);
             let elapsed = (ctx.now)().duration_since(read_started);
             let fast_fail = elapsed.as_millis() < WEDGE_FASTFAIL_MS as u128;
-            if sense_is_wedge && fast_fail {
-                ctx.wedge_streak = ctx.wedge_streak.saturating_add(1);
+            let absent = super::read_error::medium_absent(&e);
+            if absent || (sense_is_wedge && fast_fail) {
+                let step = if absent { MEDIUM_ABSENT_STREAK } else { 1 };
+                ctx.wedge_streak = ctx.wedge_streak.saturating_add(step);
                 if ctx.wedge_streak >= WEDGE_ABORT_STREAK {
                     tracing::warn!(
                         target: "freemkv::disc",
@@ -373,10 +425,13 @@ fn read_span_as(
                         streak = ctx.wedge_streak,
                         code = e.code(),
                         sense = ?e.scsi_sense(),
-                        "consecutive fast-fail wedge senses; ending the pass as a transport fault"
+                        "the drive answers no read (wedged, or no disc in it); ending the pass as a transport fault"
                     );
                     ReadHit::Transport
                 } else {
+                    if absent {
+                        pause_absent(ctx);
+                    }
                     ReadHit::Bad
                 }
             } else {

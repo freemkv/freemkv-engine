@@ -383,6 +383,26 @@ pub(super) fn compute_initial_state(
     })
 }
 
+/// Where a disc says which one it is: the ISO 9660 and UDF volume descriptors.
+pub(super) const WITNESS_LBA: u32 = 16;
+const WITNESS_SECTORS: u64 = 32;
+
+// Those sectors as the image holds them. `None`: not all were read, or they are blank.
+fn disc_witness(path: &std::path::Path, map: &Mapfile) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _};
+    let want = (WITNESS_LBA as u64 * SECTOR, WITNESS_SECTORS * SECTOR);
+    let read = map.ranges_with(&[SectorStatus::Finished]);
+    let held: u64 = mapfile::intersect(&[want], &read).iter().map(|r| r.1).sum();
+    if held != want.1 {
+        return None;
+    }
+    let mut buf = vec![0u8; want.1 as usize];
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(want.0)).ok()?;
+    f.read_exact(&mut buf).ok()?;
+    buf.iter().any(|&b| b != 0).then_some(buf)
+}
+
 // One recovery read of `[lba, lba+count)` into `buf[..count*2048]`. `recovery` selects the SCSI
 // timeout (60 s deep vs fast); `fua` forces the drive to bypass readahead and re-fetch.
 pub(super) fn recovery_read<R: SectorSource + ?Sized>(
@@ -669,6 +689,8 @@ struct PatchCtx<'a, 'o> {
     wedge_streak: u32,
     /// The read speed the drive was last set to, carried across ranges; `None` until set.
     drive_speed: Option<u16>,
+    /// The image's volume descriptors (see [`disc_witness`]).
+    witness: Option<Vec<u8>>,
 }
 
 // Build the handler chain for one breadth-first tier (0 fast scouts, 1 slow-deep, 2 marginal
@@ -1067,6 +1089,7 @@ impl PatchCtx<'_, '_> {
                 wedge_streak: self.wedge_streak,
                 // The drive is at max (above); read_span tracks changes.
                 cur_speed: SPEED_MAX_KBS,
+                witness: self.witness.as_deref(),
             };
             // Per-handler time budget. FLAT is EXPLORE-first: a short slice per handler
             // so all 16 get a quick turn and the scorecard learns which land bytes.
@@ -1408,6 +1431,7 @@ fn patch_linked(
     // Logged from the live map before it moves into the sink (no entry copy).
     log_patch_start_snapshot(map.entries(), &initial_stats, bytes_good_before);
 
+    let witness = disc_witness(path, &map);
     // Spawn the consumer: `WritebackFile`/`Mapfile` move into the sink; the shared
     // snapshot lets producer callbacks read consumer effects. Disown taken
     // BEFORE the move so abandoned teardown can still stop a stale mapfile write.
@@ -1487,6 +1511,7 @@ fn patch_linked(
         scoreboard: HandlerScoreboard::default(),
         wedge_streak: 0,
         drive_speed: None,
+        witness,
     };
     // Hold the pass result rather than `?`-ing it: the teardown below runs
     // `PatchSink::close` (sync_all + mapfile.flush), and returning early here

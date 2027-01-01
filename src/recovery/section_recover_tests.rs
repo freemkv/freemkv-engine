@@ -247,6 +247,7 @@ macro_rules! ctx {
             fatal: None,
             wedge_streak: 0,
             cur_speed: SPEED_MAX_KBS,
+            witness: None,
         }
     };
 }
@@ -659,6 +660,7 @@ fn wedge_streak_persists_across_sections_for_tier1() {
             fatal: None,
             wedge_streak: carried,
             cur_speed: SPEED_MAX_KBS,
+            witness: None,
         };
         // Distinct 100-sector section per iteration, all within the wedge set.
         let pos = (section as u64) * 100 * SECTOR;
@@ -711,6 +713,7 @@ fn halt_token_returns_promptly() {
         fatal: None,
         wedge_streak: 0,
         cur_speed: SPEED_MAX_KBS,
+        witness: None,
     };
     let mut bad = SubRanges::from_section(0, 100 * SECTOR);
     let deadline = (ctx.now)() + Duration::from_secs(10);
@@ -794,6 +797,7 @@ fn oscillate_halt_after(flip_after: u64) -> (HandlerOutcome, u64) {
         fatal: None,
         wedge_streak: 0,
         cur_speed: SPEED_MAX_KBS,
+        witness: None,
     };
     let mut bad = SubRanges::from_section(5 * SECTOR, 2 * SECTOR);
     let deadline = (ctx.now)() + Duration::from_secs(10);
@@ -871,6 +875,7 @@ fn speed_sweep_halt_after(flip_after: u64) -> (HandlerOutcome, u64) {
         fatal: None,
         wedge_streak: 0,
         cur_speed: SPEED_MAX_KBS,
+        witness: None,
     };
     let mut bad = SubRanges::from_section(5 * SECTOR, 2 * SECTOR);
     let deadline = (ctx.now)() + Duration::from_secs(10);

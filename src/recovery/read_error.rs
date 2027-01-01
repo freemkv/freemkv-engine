@@ -69,6 +69,9 @@ pub(crate) struct ReadCtx {
     /// position moves on (a success, or a NOT_READY past its budget) and on any
     /// other response.
     pub(crate) not_ready_retries: u32,
+    /// "No disc in the drive" retries used in this run of them, apart from NOT READY's: a bad
+    /// sector's retries must not use up a missing disc's.
+    pub(crate) absent_run: u32,
     /// Bridge-degradation cooldowns used so far.
     pub(crate) bridge_degradation_count: u32,
     /// Which pass this context belongs to: `false` = Pass 1 sweep,
@@ -149,6 +152,7 @@ impl ReadCtx {
             fast_jump_threshold: 1,
             jump_multiplier: 1,
             not_ready_retries: 0,
+            absent_run: 0,
             bridge_degradation_count: 0,
             patch_pass: false,
             wedge_count: 0,
@@ -185,6 +189,7 @@ impl ReadCtx {
             fast_jump_threshold: u64::MAX,
             jump_multiplier: 1,
             not_ready_retries: 0,
+            absent_run: 0,
             bridge_degradation_count: 0,
             patch_pass: true,
             wedge_count: 0,
@@ -206,6 +211,7 @@ impl ReadCtx {
         self.consecutive_good += 1;
         self.consecutive_failures = 0;
         self.not_ready_retries = 0;
+        self.absent_run = 0;
         // Any successful read clears the wedge-skip counter — the
         // drive recovered, so further wedges should reset the skip
         // budget instead of accumulating toward a real abort.
@@ -457,6 +463,24 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     }
 
     let sense_key = err.scsi_sense().map(|s| s.sense_key).unwrap_or(0);
+
+    // 2b. No disc in the drive. Nothing here is damage: after the same retries as NOT READY,
+    //     abort as for a medium change, so every sector not read yet stays NonTried.
+    if medium_absent(err) {
+        if ctx.absent_run < NOT_READY_MAX_RETRIES {
+            ctx.absent_run += 1;
+            return ReadAction::Retry {
+                pause_secs: NOT_READY_PAUSE_SECS,
+            };
+        }
+        tracing::warn!(
+            target: "freemkv::disc",
+            phase = "medium_absent",
+            "no disc in the drive; aborting the pass"
+        );
+        return ReadAction::AbortPass;
+    }
+    ctx.absent_run = 0;
 
     // 3. Generic NOT_READY (other ASC codes): drive's mechanical
     //    pickup may be moving. Pause and retry briefly.
