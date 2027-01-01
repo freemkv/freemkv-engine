@@ -106,23 +106,22 @@ pub enum Output {
 impl Plan {
     /// What this plan writes.
     pub fn output(&self) -> Output {
-        match libfreemkv::parse_url(&self.dest) {
-            libfreemkv::StreamUrl::Iso { path } => Output::Image { path, null: false },
-            libfreemkv::StreamUrl::Null if self.whole_disc_source() => Output::Image {
-                path: libfreemkv::io::null_device().to_path_buf(),
-                null: true,
-            },
-            libfreemkv::StreamUrl::Dir { path } => Output::Tree { path },
-            _ => Output::Titles,
-        }
+        output_of(&self.source, &self.dest)
     }
+}
 
-    // A live drive: `null://` from it is a whole-disc read test, not a title mux.
-    fn whole_disc_source(&self) -> bool {
-        matches!(
-            libfreemkv::parse_url(&self.source),
-            libfreemkv::StreamUrl::Disc { .. }
-        )
+// What a run from `source` to `dest` writes: the one rule `run` and `preflight` share.
+// `null://` from a live drive is a whole-disc read test, not a title mux.
+pub(crate) fn output_of(source: &str, dest: &str) -> Output {
+    use libfreemkv::StreamUrl as U;
+    match libfreemkv::parse_url(dest) {
+        U::Iso { path } => Output::Image { path, null: false },
+        U::Null if matches!(libfreemkv::parse_url(source), U::Disc { .. }) => Output::Image {
+            path: libfreemkv::io::null_device().to_path_buf(),
+            null: true,
+        },
+        U::Dir { path } => Output::Tree { path },
+        _ => Output::Titles,
     }
 }
 

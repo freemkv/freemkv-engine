@@ -78,9 +78,10 @@ impl Reason {
 /// Validate `job` against the already-scanned `disc`. Pure and side-effect
 /// free — safe to call on every UI selection change.
 ///
-/// Checks, cheapest first: the disc has titles; the selection resolves to a non-empty set of
-/// in-range indices; every requested language tag names a language; every language-filtered
-/// stream class the job asks for is carried by a selected title; and, if the disc is encrypted and the job is not `raw`, a usable key exists.
+/// Checks, cheapest first: the disc has titles; explicit indices are in range; for a title rip,
+/// the selection resolves, every language tag names a language and some selected title carries
+/// each class asked for; and, unless `raw`, the keys cover what the run decrypts. Not checked:
+/// a raw `dir://` job, which the run refuses (`DirRawRejected`).
 pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
     let mut reasons = Vec::new();
 
@@ -108,33 +109,39 @@ pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
         Selection::MainMovie | Selection::All | Selection::Longest | Selection::Episodes => {}
     }
 
+    // An image or folder run copies every stream of every title: the stream choice and an
+    // episode review stop only a title rip.
+    let titles_out = crate::plan::output_of(&job.source, &job.dest) == crate::plan::Output::Titles;
+
     // Does the selection resolve to a title? Ask the ONE function that decides
     // it (pure) rather than restate the policy here: `Longest` can resolve to
     // NOTHING (all-NaN durations), which a prior duplicated assumption missed.
     let resolved = match crate::resolve_selection(disc, &job.selection, &job.streams.audio, None) {
         Ok(indices) => indices,
         Err(review) => {
-            reasons.push(Reason::with_detail(
-                "selection-review-required",
-                review.reason.key(),
-            ));
+            if titles_out {
+                reasons.push(Reason::with_detail(
+                    "selection-review-required",
+                    review.reason.key(),
+                ));
+            }
             Vec::new()
         }
     };
-    if reasons.is_empty() && resolved.is_empty() {
+    if titles_out && reasons.is_empty() && resolved.is_empty() {
         reasons.push(Reason::new("empty-selection"));
     }
 
     // A tag that names no language fails the rip only after the image opens; refuse it
     // here by name (and skip the class check below, which would blame the disc instead).
-    if reasons.is_empty() {
+    if titles_out && reasons.is_empty() {
         for tag in job.streams.unknown_language_tags() {
             reasons.push(Reason::with_detail("unknown-language", tag));
         }
     }
 
     // Numeric choices must be valid on every selected title, before any media is written.
-    if reasons.is_empty() {
+    if titles_out && reasons.is_empty() {
         for &i in &resolved {
             if let Some(title) = disc.titles.get(i)
                 && let Err(crate::StreamSelError::IndexOutOfRange {
@@ -154,7 +161,7 @@ pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
     // A language request no selected title can honour. Previously `-a jpn` on a
     // disc with no Japanese audio silently muxed a video-only MKV, exit 0.
     // Judged across the whole selection so multi-title rips aren't over-refused.
-    if reasons.is_empty() {
+    if titles_out && reasons.is_empty() {
         for class in job
             .streams
             .unmatched_everywhere(resolved.iter().filter_map(|&i| disc.titles.get(i)))
@@ -163,29 +170,20 @@ pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
         }
     }
 
-    // Decrypt gate: an encrypted disc muxed WITHOUT raw needs a usable key set (KU §3.5) over
-    // what the rip decrypts (its titles; the whole disc for an image or folder), else the
-    // executors' gate (KU-X1), so preflight can't pass a rip the passes refuse.
-    use libfreemkv::StreamUrl as U;
-    let whole = job.mode == crate::RipMode::Multi
-        || matches!(
-            libfreemkv::parse_url(&job.dest),
-            U::Iso { .. } | U::Dir { .. }
-        );
+    // Decrypt gate: the run's own (KU §3.5), over what the rip decrypts: its titles, or the
+    // whole disc for an image, a folder, a drive read test or a multipass rip.
+    let whole = job.mode == crate::RipMode::Multi || !titles_out;
     let scope = match whole {
         true => libfreemkv::keys::KeyScope::WholeDisc,
         false => libfreemkv::keys::KeyScope::Titles(resolved),
     };
-    let keyed = match &job.keys {
-        Some(set) => {
-            matches!(
-                crate::keys::key_status(disc, set),
-                libfreemkv::keys::DecryptStatus::Ready
-                    | libfreemkv::keys::DecryptStatus::NotEncrypted
-            ) && set.covers(&scope)
-        }
-        None => crate::resolve::ensure_decryptable_with(disc, false, None).is_ok(),
-    };
+    // Coverage is asked first: the gate logs an uncovered scope as a caller bug.
+    let covered = job
+        .keys
+        .as_ref()
+        .is_none_or(|set| crate::keys::covers_scope(set, disc, &scope));
+    let keyed = covered
+        && libfreemkv::keys::check_decryptable(disc, job.raw, job.keys.as_ref(), &scope).is_ok();
     if disc.encrypted && !job.raw && !keyed {
         reasons.push(Reason::new("encrypted-no-key"));
     }
