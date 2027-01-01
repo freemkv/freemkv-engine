@@ -1869,3 +1869,22 @@ fn a_long_image_keeps_its_excess_while_an_undo_is_left() {
     std::fs::remove_file(&undo).unwrap();
     assert_eq!(cut(), 64 * 2048);
 }
+
+// The check gets no answer, but the pass then writes into the image: the excess goes.
+#[test]
+fn a_sweep_that_reads_cuts_the_excess_it_could_not_check() {
+    let unreadable: Before = Box::new(|lba, _| {
+        (lba == 16).then_some(Error::DiscRead {
+            sector: 16,
+            status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+            sense: Some(libfreemkv::scsi::ScsiSense {
+                sense_key: 0x03,
+                asc: 0x11,
+                ascq: 0x00,
+            }),
+        })
+    });
+    let (res, after, _) = resume_labelled(8202, 100, b'A', unreadable);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(after.len(), 8192 * 2048);
+}

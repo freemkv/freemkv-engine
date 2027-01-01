@@ -1886,3 +1886,19 @@ fn a_bracketed_region_is_asked_not_confident() {
     }
     assert!(!is_confident_match("Why Us?", "Why", 2000));
 }
+
+#[test]
+fn a_title_that_holds_a_bracket_keeps_its_words() {
+    assert_eq!(
+        query_variants("(500) Days of Summer"),
+        ["(500) Days Of Summer"]
+    );
+    assert!(is_confident_match("[REC]", "[REC]", 2007));
+    for (label, title, year) in [("Rocky (II)", "Rocky", 1976), ("Alien (3)", "Alien", 1979)] {
+        assert!(!is_confident_match(label, title, year), "{label}");
+        assert!(
+            !query_variants(label).contains(&title.to_string()),
+            "{label}"
+        );
+    }
+}
