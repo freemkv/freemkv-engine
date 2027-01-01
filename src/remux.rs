@@ -779,29 +779,69 @@ fn remove_stale_partial(path: &Path) -> io::Result<()> {
 
 // §4.2: remux keeps no resumable state, "so the sidecar is **deleted while held on every
 // exit**" — a panic included.
-struct DeleteOnDrop(Option<ArtifactLock>);
+// Every exit of a landing, a panic included: the files not published are removed, then
+// `<target>.lock` is deleted while held (§4.2). On a worker, so a hung mount costs the caller
+// `wait` at most; the lock stays held until the removal ends.
+struct Cleanup {
+    partials: Vec<PathBuf>,
+    lock: Option<ArtifactLock>,
+    remove: fn(&Path) -> io::Result<()>,
+    wait: Duration,
+}
 
-impl Drop for DeleteOnDrop {
-    fn drop(&mut self) {
-        if let Some(lock) = self.0.take() {
-            let _ = lock.delete();
+impl Cleanup {
+    fn disarm(&mut self, published: &Path) {
+        self.partials.retain(|p| p != published);
+    }
+}
+
+// What the cleanup worker takes: the files to remove and the lock to delete after them.
+type Work = (Vec<PathBuf>, Option<ArtifactLock>);
+
+fn clean((partials, lock): Work, remove: fn(&Path) -> io::Result<()>) {
+    for p in partials {
+        match remove(&p) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => tracing::warn!(
+                target: "freemkv::engine",
+                path = %p.display(),
+                "could not remove a partial file: {e}"
+            ),
+            _ => {}
         }
     }
-}
-
-// Removes the partial file unless disarmed — every early return and a panic included.
-struct PartialFile<'a>(Option<&'a Path>, fn(&Path) -> io::Result<()>);
-
-impl PartialFile<'_> {
-    fn disarm(&mut self) {
-        self.0 = None;
+    if let Some(Err(e)) = lock.map(ArtifactLock::delete) {
+        tracing::warn!(target: "freemkv::engine", "could not delete the artifact lock: {e}");
     }
 }
 
-impl Drop for PartialFile<'_> {
+impl Drop for Cleanup {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = (self.1)(path);
+        let work = (std::mem::take(&mut self.partials), self.lock.take());
+        let (slot, remove) = (Arc::new(std::sync::Mutex::new(Some(work))), self.remove);
+        // Captures only a fn pointer, so it is `Copy`: run here if no thread starts.
+        let run = move |slot: &std::sync::Mutex<Option<Work>>| {
+            let work = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(work) = work {
+                clean(work, remove);
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let theirs = slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("freemkv-remux-cleanup".into())
+            .stack_size(crate::run::SMALL_STACK)
+            .spawn(move || {
+                run(&theirs);
+                drop(tx);
+            });
+        if spawned.is_err() {
+            return run(&slot);
+        }
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(self.wait) {
+            tracing::warn!(
+                target: "freemkv::engine",
+                "the remux cleanup is still waiting on its folder"
+            );
         }
     }
 }
@@ -817,6 +857,8 @@ pub(crate) struct RemuxTiming {
     pub(crate) activity_every: Duration,
     /// How often real sync/verify progress refreshes the file's mtime for a lock waiter (T10).
     pub(crate) lock_beat: Duration,
+    /// How long a return waits for the cleanup, which goes on without it.
+    pub(crate) cleanup_wait: Duration,
 }
 
 impl Default for RemuxTiming {
@@ -826,6 +868,7 @@ impl Default for RemuxTiming {
             copy_stall: Duration::from_secs(60),
             activity_every: Duration::from_millis(250),
             lock_beat: libfreemkv::io::artifact_lock::ARTIFACT_LOCK_WINDOW / 10,
+            cleanup_wait: Duration::from_secs(5),
         }
     }
 }
@@ -944,9 +987,14 @@ fn land_verified(
     // libfreemkv's lock watches `<target>.partial` as the holder's T10 progress.
     let watch: Vec<&Path> = staged_partial.into_iter().collect();
     let lock = halt.linked(|h| ArtifactLock::acquire(&job.target, &watch, h))?;
-    let _lock = DeleteOnDrop(Some(lock));
+    let mut cleanup = Cleanup {
+        partials: Vec::new(),
+        lock: Some(lock),
+        remove: rio.remover(),
+        wait: timing.cleanup_wait,
+    };
     remove_stale_partial(partial)?;
-    let mut guard = PartialFile(Some(partial), rio.remover());
+    cleanup.partials.push(partial.to_path_buf());
 
     sink.event(&Event::Phase { name: "mux" });
     let dest = format!("mkv://{partial_str}");
@@ -977,11 +1025,10 @@ fn land_verified(
     };
     let verified = verify(partial)?;
 
-    let mut remote_guard = None;
     if staged_partial.is_some() {
         sink.event(&Event::Phase { name: "copy" });
         remove_stale_partial(&target_partial)?;
-        remote_guard = Some(PartialFile(Some(&target_partial), rio.remover()));
+        cleanup.partials.push(target_partial.clone());
         copy_staged(partial, &target_partial, halt, sink, rio, timing)?;
         durable_sync(rio, &target_partial, halt, sink, timing)?;
         // Check the NAS copy itself before replacing an existing library file.
@@ -1009,13 +1056,13 @@ fn land_verified(
             && e.kind() == io::ErrorKind::Unsupported
             && let Some(kept) = keep_unpublished(landing, &job.target, sink, rio)
         {
-            remote_guard.as_mut().unwrap_or(&mut guard).disarm();
+            cleanup.disarm(landing);
             let kind = e.kind();
             return Err(io::Error::new(kind, RemuxUnpublished { kept, error: e }));
         }
         return Err(e);
     }
-    remote_guard.as_mut().unwrap_or(&mut guard).disarm();
+    cleanup.disarm(landing);
     // The rename committed: a Stop or a failure during the folder sync cuts only the sync
     // short (§2.6, §4.4), and the caller is still told the target was replaced.
     match sync_parent(rio, &job.target, halt) {
@@ -1268,14 +1315,19 @@ fn durable_sync(
         .open(partial)?;
     let mut every = Activity::new(timing.activity_every);
     let mut beat = LockBeat::new(file.try_clone().ok(), timing.lock_beat);
-    halt.linked(|h| {
+    let synced = halt.linked(|h| {
         rio.sync(&file, h, &mut |done, total| {
             beat.progressed();
             if every.due(done, done >= total) {
                 sink.progress(&activity("sync", done, total));
             }
         })
-    })
+    });
+    if synced.is_err() {
+        // Closing may flush to the mount that just stalled (detached, best effort).
+        let _ = std::thread::Builder::new().spawn(move || drop((file, beat)));
+    }
+    synced
 }
 
 // Makes the rename durable through the same stall-based, halt-aware sync. Windows cannot
@@ -1355,6 +1407,11 @@ fn verify_watched(
     check_probe(path, title, probe?)
 }
 
+// Closing a beat's file may flush to the mount that just stalled: off the caller (best effort).
+fn detach(beat: LockBeat) {
+    let _ = std::thread::Builder::new().spawn(move || drop(beat));
+}
+
 // Waits halt-aware on a worker whose forward progress is the byte count `moved`, reported
 // through `report` and `beat`: `Halted` on a cancel, `TimedOut { op }` after `stall` with no
 // progress. Either return leaks the worker.
@@ -1392,9 +1449,11 @@ fn watch_worker<T>(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if halt.is_cancelled() {
+            detach(beat);
             return Err(libfreemkv::Error::Halted.into());
         }
         if timer.poll(&progress) == Stall::Expired {
+            detach(beat);
             return Err(libfreemkv::Error::TimedOut { op }.into());
         }
     }

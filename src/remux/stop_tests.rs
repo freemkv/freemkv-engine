@@ -86,6 +86,7 @@ impl FakeIo {
                 copy_stall: WINDOW,
                 activity_every: Duration::from_millis(10),
                 lock_beat: Duration::from_millis(10),
+                cleanup_wait: Duration::from_millis(200),
             },
             sync,
             read,
@@ -431,9 +432,12 @@ fn remux_takes_target_lock() {
 fn remux_lock_wait_times_out_on_a_frozen_holder() {
     let dir = tempfile::tempdir().unwrap();
     let (target, mtime) = old_target(dir.path());
-    let _held = DeleteOnDrop(Some(
-        ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap(),
-    ));
+    let _held = Cleanup {
+        partials: Vec::new(),
+        lock: Some(ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()),
+        remove: OsRemuxIo.remover(),
+        wait: Duration::from_secs(5),
+    };
     let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
     let muxed = AtomicBool::new(false);
     let e = run(&target, &Events::default(), &Halt::new(), &rio, |_| {
@@ -621,9 +625,12 @@ fn remux_should_cancel_still_cancels_everywhere() {
     );
     untouched(&target, mtime);
     // (c) while waiting for the sidecar lock: no `.partial` is ever created.
-    let held = DeleteOnDrop(Some(
-        ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap(),
-    ));
+    let held = Cleanup {
+        partials: Vec::new(),
+        lock: Some(ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()),
+        remove: OsRemuxIo.remover(),
+        wait: Duration::from_secs(5),
+    };
     let w = Arc::new(Watch::default());
     let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
     let _ = flip(&w);
