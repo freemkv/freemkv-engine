@@ -190,23 +190,21 @@ pub(crate) fn copy_titled(
         };
         // Another disc's map with no image beside it guards no data (a consumer deleted the
         // ISO after muxing it): start fresh instead of refusing every later rip.
-        if mapfile::check_mapfile_identity(&map, disc, opts.keys.as_ref()).is_err()
-            && no_image(path)?
-        {
+        let identity = mapfile::check_mapfile_identity(&map, disc, opts.keys.as_ref());
+        if identity.is_err() && no_image(path)? {
             tracing::info!("copy dispatch: → sweep (another disc's mapfile has no image)");
             return sweep_internal(disc, reader, path, opts, false, halt, main_title);
-        }
-        // A scoped (MKV-staging) image resumed as iso://: the gate above proved every
-        // stream file is now located, so widen it and let the dispatch fill the rest.
-        if map.scope().is_some() {
-            mapfile::check_mapfile_identity(&map, disc, opts.keys.as_ref()).map_err(Error::from)?;
-            map.clear_scope();
-            map.flush().map_err(Error::from)?;
         }
         // BEFORE any resume decision, including "already complete" below: a wrong
         // disc whose predecessor finished would otherwise report the job done
         // having never touched the disc actually in the drive.
-        mapfile::check_mapfile_identity(&map, disc, opts.keys.as_ref()).map_err(Error::from)?;
+        identity.map_err(Error::from)?;
+        // A scoped (MKV-staging) image resumed as iso://: the gate above proved every
+        // stream file is now located, so widen it and let the dispatch fill the rest.
+        if map.scope().is_some() {
+            map.clear_scope();
+            map.flush().map_err(Error::from)?;
+        }
         if map.is_raw().is_some_and(|raw| raw == opts.decrypt) {
             // An image of the other raw/decrypt mode: resuming or patching it would mix the two.
             tracing::warn!("copy dispatch: image is in the other raw/decrypt mode; overwriting it");

@@ -1455,7 +1455,7 @@ pub(crate) fn check_identity(map: &Mapfile, disc: &DiscIdentity) -> io::Result<(
         tracing::warn!(
             target: "freemkv::disc",
             rule,
-            "mapfile identity does not match the disc in hand — refusing to resume"
+            "mapfile identity does not match the disc in hand"
         );
         invalid("disc-mismatch")
     };
