@@ -705,7 +705,7 @@ fn check_prescanned(
     sidecar: Option<&Mapfile>,
     vid_in_hand: Option<[u8; 32]>,
     proven: &[[u8; 8]],
-    _halt: Option<&libfreemkv::Halt>,
+    halt: Option<&libfreemkv::Halt>,
 ) -> crate::Result<()> {
     let have = reader.capacity_sectors();
     if have < disc.capacity_sectors {
@@ -727,6 +727,7 @@ fn check_prescanned(
     let (mut checked, mut named) = (false, false);
     if let (Some(fs), Some(want)) = (&fs, &disc_hash) {
         for path in key_files(fs) {
+            halt.map_or(Ok(()), libfreemkv::Halt::check)?;
             let Some(data) = not_os_error(fs.read_file(reader, &path))? else {
                 continue;
             };
@@ -776,14 +777,19 @@ fn key_files(fs: &libfreemkv::UdfFs) -> Vec<String> {
     ];
     let mut files: Vec<String> = fixed.iter().map(|p| p.to_string()).collect();
     files.extend(fixed.iter().map(|p| p.replacen("/AACS/", "/SCAA/", 1)));
-    for dir in fs.root.entries.iter().filter(|e| e.is_dir) {
-        for file in dir.entries.iter().filter(|e| !e.is_dir) {
+    // A title key file is 2480 bytes (HD_VTKF_SIZE), and its name has three digits.
+    const MAX_VTKF_BYTES: u64 = 64 * 1024;
+    const MAX_VTKF_FILES: usize = 1000;
+    let folders = fs.root.entries.iter().filter(|e| e.is_dir);
+    let title_keys = folders.flat_map(|dir| {
+        let keys = dir.entries.iter().filter(|file| {
             let name = file.name.to_ascii_uppercase();
-            if name.starts_with("VTKF") && name.ends_with(".AACS") {
-                files.push(format!("/{}/{}", dir.name, file.name));
-            }
-        }
-    }
+            let named = name.starts_with("VTKF") && name.ends_with(".AACS");
+            !file.is_dir && named && file.size <= MAX_VTKF_BYTES
+        });
+        keys.map(move |file| format!("/{}/{}", dir.name, file.name))
+    });
+    files.extend(title_keys.take(MAX_VTKF_FILES));
     files
 }
 
