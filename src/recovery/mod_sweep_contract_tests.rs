@@ -1357,6 +1357,7 @@ fn a_title_past_the_end_of_a_cut_image_is_refused() {
         ),
         "{r:?}"
     );
+    ensure_titles_staged(&iso, &d, &[0, 1]).expect("one of them can still be muxed");
     stage(mapfile::SectorStatus::NonTrimmed);
     ensure_titles_staged(&iso, &d, &[1]).expect("damage past the end is no loss");
 }

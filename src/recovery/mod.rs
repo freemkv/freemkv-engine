@@ -1028,7 +1028,7 @@ pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
 /// Refuse muxing `titles` (indices into `disc.titles`, scanned from the image at `path`) when
 /// some sector of their extents is not in the image: outside the scope of an image staged for
 /// an MKV rip, or never read (a sweep stopped part-way, or past the end of a cut mapfile), both
-/// [`Error::ImageScoped`]; or read, but past the end of an image cut since
+/// [`Error::ImageScoped`]; or when an image cut since it was read holds none of them whole
 /// ([`Error::ImageTruncated`]). Checked by extents, so a staging mux that re-maps its titles
 /// against the staged image still passes. An image with no mapfile passes unchecked. Units that
 /// could not be decrypted are not looked for.
@@ -1066,33 +1066,34 @@ pub(crate) fn titles_staged_in(
     if let Some(&index) = titles.iter().find(|&&i| i >= count) {
         return Err(Error::DiscTitleRange { index, count });
     }
-    let extents = titles.iter().flat_map(|&i| &disc.titles[i].extents);
     // Read once, but past the end of an image that was cut since.
     let lost = cut.map_or_else(Vec::new, |(have, want)| {
         let finished = map.ranges_with(&[mapfile::SectorStatus::Finished]);
         mapfile::intersect(&finished, &[(have, want - have)])
     });
-    for e in extents {
-        let want = (e.start_lba as u64 * 2048, e.sector_count as u64 * 2048);
-        let staged = map.scope().is_none_or(|scope| {
-            let have: u64 = mapfile::intersect(&[want], scope).iter().map(|r| r.1).sum();
-            have == want.1
-        });
-        if !staged || !mapfile::intersect(&[want], &unread).is_empty() {
-            return Err(Error::ImageScoped {
-                path: path.display().to_string(),
+    let mut held = titles.is_empty();
+    for &i in titles {
+        let mut whole = true;
+        for e in &disc.titles[i].extents {
+            let want = (e.start_lba as u64 * 2048, e.sector_count as u64 * 2048);
+            let staged = map.scope().is_none_or(|scope| {
+                let have: u64 = mapfile::intersect(&[want], scope).iter().map(|r| r.1).sum();
+                have == want.1
             });
+            if !staged || !mapfile::intersect(&[want], &unread).is_empty() {
+                return Err(Error::ImageScoped {
+                    path: path.display().to_string(),
+                });
+            }
+            whole &= mapfile::intersect(&[want], &lost).is_empty();
         }
-        if let Some((have, want_end)) = cut
-            && !mapfile::intersect(&[want], &lost).is_empty()
-        {
-            return Err(Error::ImageTruncated {
-                have,
-                want: want_end,
-            });
-        }
+        held |= whole;
     }
-    Ok(())
+    // A title ahead of the cut can still be muxed: only a list without one is refused.
+    match cut {
+        Some((have, want)) if !held => Err(Error::ImageTruncated { have, want }),
+        _ => Ok(()),
+    }
 }
 
 // Whether `map`, of the image at `path`, leaves room for an unread title: it records a scope,
