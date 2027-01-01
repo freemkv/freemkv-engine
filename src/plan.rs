@@ -28,6 +28,7 @@ pub struct Plan {
     /// Which audio and subtitle streams a title rip keeps. An image run (`iso://`, `null://`)
     /// copies sectors, not streams, but its audio filter picks which `MainMovie` cut the run
     /// measures for `MultipassResult::main_lost_ms` and reports as its progress main title.
+    /// A container or stream source takes no choice: it is refused (E9002).
     pub streams: StreamChoice,
     /// Keep the ciphertext (`--raw`, "Keep encrypted"): nothing is decrypted and no key
     /// is acquired. Default decrypts.
@@ -830,7 +831,7 @@ fn title(
             skip_errors: topts.skip_errors,
             batch_sectors: topts.batch_sectors,
             raw: plan.raw,
-            selection: selection(plan, &topts, title)?,
+            selection: selection(plan, &topts, title, sink)?,
             title_index: idx,
             default_audio_language: crate::streams::canonical_or_raw(
                 topts.default_audio_language.as_deref(),
@@ -1009,6 +1010,14 @@ fn url_source(
             keys_event(&Default::default(), None);
         })?,
     };
+    let count = probed.disc().titles.len();
+    if idx >= count {
+        keys_event(&Default::default(), None);
+        return Err(match count {
+            0 => libfreemkv::Error::NoStreams,
+            _ => libfreemkv::Error::DiscTitleRange { index: idx, count },
+        });
+    }
     let scope = match need_keys {
         true => libfreemkv::keys::KeyScope::Titles(vec![idx]),
         false => libfreemkv::keys::KeyScope::None,
@@ -1025,6 +1034,12 @@ fn url_source(
 // is title 0. Anything naming several titles is not a title run.
 fn title_index(plan: &Plan, disc: Option<&libfreemkv::Disc>) -> crate::Result<usize> {
     match (&plan.titles, disc) {
+        (crate::Selection::Titles(t), Some(disc)) if t.len() == 1 && t[0] >= disc.titles.len() => {
+            Err(match disc.titles.len() {
+                0 => libfreemkv::Error::NoStreams,
+                count => libfreemkv::Error::DiscTitleRange { index: t[0], count },
+            })
+        }
         (crate::Selection::Titles(t), _) if t.len() == 1 => Ok(t[0]),
         (crate::Selection::MainMovie, None) => Ok(0),
         (sel, Some(disc))
@@ -1052,6 +1067,7 @@ fn selection(
     plan: &Plan,
     topts: &TitleOptions,
     title: Option<&libfreemkv::DiscTitle>,
+    sink: &dyn Sink,
 ) -> crate::Result<libfreemkv::StreamSelection> {
     if let Some(sel) = &topts.selection {
         return Ok(sel.clone());
@@ -1059,8 +1075,13 @@ fn selection(
     if plan.streams.is_all() {
         return Ok(libfreemkv::StreamSelection::default());
     }
-    let title = title.ok_or_else(|| libfreemkv::Error::StreamUrlInvalid {
-        url: plan.source.clone(),
+    let title = title.ok_or_else(|| {
+        let line = "choosing streams needs a disc, image or folder source; this source can \
+                    only be copied whole";
+        sink.log(crate::Level::Error, line);
+        libfreemkv::Error::StreamUrlInvalid {
+            url: plan.source.clone(),
+        }
     })?;
     plan.streams.resolve(title).map_err(libfreemkv::Error::from)
 }
