@@ -133,8 +133,9 @@ pub enum Report {
     /// verdict when it ran passes ([`RunWith::passes`]), the scanned disc when the run
     /// opened the source itself (its titles and mapfile locate any loss) and the image path.
     /// A null test's mapfile (`Disc::mapfile_for(path)`) is in a temp folder every null test of
-    /// this process shares: read the mapfile, then remove it, not the folder. Two tests at once
-    /// of two copies of one disc share one mapfile too, and it is the last writer's.
+    /// this process shares: read the mapfile and remove it, then the folder with
+    /// `std::fs::remove_dir` when no null test is running (never `remove_dir_all`). Two tests at
+    /// once of two copies of one disc share one mapfile too, and it is the last writer's.
     Image {
         copy: CopyResult,
         recovery: Option<MultipassResult>,

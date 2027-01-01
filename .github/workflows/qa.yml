@@ -76,6 +76,10 @@ jobs:
   # branch is a candidate: a dispatch from any other ref must not stamp an rc.
   rc-tag:
     if: github.ref_name == 'qa'
+    # A version-bump run has its own group above: two runs must not pick the same rc number.
+    concurrency:
+      group: ${{ github.workflow }}-rc-tag
+      cancel-in-progress: false
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',rc-tag,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     permissions:

@@ -166,9 +166,9 @@ pub fn effective_abort_secs(is_iso_output: bool, configured: u64) -> u64 {
     if is_iso_output { 0 } else { configured }
 }
 
-/// The damaged byte count (unreadable or still retryable) that the abort gate scopes to: whole-disc for an
-/// ISO deliverable, in-title only for a muxed output (a scratched menu/trailer
-/// outside the muxed title does not count for an MKV/M2TS mux). This is the RAW
+/// The damaged byte count (unreadable or still retryable) that the abort gate scopes to:
+/// whole-disc for an ISO deliverable, in-title only for a muxed output (a scratched
+/// menu/trailer outside the muxed title does not count for an MKV/M2TS mux). This is the RAW
 /// source of truth the `abort_on_lost_secs == 0` ("perfect") gate keys on — no
 /// bitrate, no float — so a zero-bitrate title can never hide loss.
 ///
