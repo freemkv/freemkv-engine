@@ -23,6 +23,9 @@ const MAGIC: &[u8; 8] = b"FMKVUND4";
 const STATE_AT: usize = 8;
 const HEADER: usize = 8 + 1 + 8 + 4 + 8;
 const RECORD: usize = 4 + 1 + 1 + 2 * SECTOR as usize;
+// Far past any real undo: it holds both copies of a few directory sectors, and libfreemkv
+// reads no directory over 1 MiB (1024 records for both copies; this allows about 4000).
+const MAX_UNDO_BYTES: u64 = 16 << 20;
 const PENDING: u8 = 0;
 const COMMITTED: u8 = 1;
 
@@ -210,15 +213,27 @@ pub(crate) enum Settled {
     Unknown,
 }
 
+// The undo's bytes; one byte past the cap is enough to know it is too large.
+fn read_undo(undo: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(undo)?;
+    file.take(MAX_UNDO_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Settle a leftover `<iso>.names-undo`: roll a pending one back, drop a committed one or one
 /// whose image is gone, resized or no longer holds what it wrote. Anything it cannot finish
 /// keeps the undo for the next run.
 pub(crate) fn settle_names_undo(path: &Path) -> Settled {
     let undo = names_undo_path(path);
-    let bytes = match std::fs::read(&undo) {
+    let bytes = match read_undo(&undo) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Settled::Done,
         Err(e) => {
             tracing::error!(target: "freemkv::udf", undo = %undo.display(), error = %e, "decrypted-name undo unreadable; kept");
+            return Settled::Unknown;
+        }
+        Ok(bytes) if bytes.len() as u64 > MAX_UNDO_BYTES => {
+            tracing::error!(target: "freemkv::udf", undo = %undo.display(), "decrypted-name undo is too large to be one; kept");
             return Settled::Unknown;
         }
         Ok(bytes) => bytes,
@@ -228,31 +243,42 @@ pub(crate) fn settle_names_undo(path: &Path) -> Settled {
         return Settled::Unknown;
     };
     let lbas = || Settled::Unrestored(records.iter().map(|r| r.lba).collect());
+    let failed = |step: &str, e: &io::Error| {
+        tracing::error!(target: "freemkv::udf", undo = %undo.display(), step, error = %e, "decrypted-name undo not settled; kept");
+    };
     let len = match std::fs::metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return lbas(),
+        Err(e) => {
+            failed("stat image", &e);
+            return lbas();
+        }
         Ok(m) => Some(m.len()),
     };
     if len != Some(image_len) {
         tracing::warn!(target: "freemkv::udf", "dropping a decrypted-name undo whose image changed");
     } else if state == PENDING {
         match ours(path, &records) {
-            Err(_) => return lbas(),
+            Err(e) => {
+                failed("read image", &e);
+                return lbas();
+            }
             Ok(None) => {
                 tracing::warn!(target: "freemkv::udf", "dropping a decrypted-name undo the image no longer matches");
             }
-            Ok(Some(undo)) => {
-                let undo: Vec<&Record> = records
+            Ok(Some(mixed)) => {
+                let todo: Vec<&Record> = records
                     .iter()
-                    .zip(undo)
+                    .zip(mixed)
                     .filter_map(|(r, u)| u.then_some(r))
                     .collect();
-                if restore(path, &undo).is_err() {
+                if let Err(e) = restore(path, &todo) {
+                    failed("restore", &e);
                     return lbas();
                 }
                 // The bytes are the originals now: a pass re-reading a mirror sector reads
                 // the disc's own copy, which matches the restored main.
-                if reset_fills(path, &undo).is_err() {
+                if let Err(e) = reset_fills(path, &todo) {
+                    failed("reset status", &e);
                     return Settled::StatusOwed;
                 }
             }
@@ -260,8 +286,14 @@ pub(crate) fn settle_names_undo(path: &Path) -> Settled {
     }
     match remove_undo(&undo) {
         Ok(()) => Settled::Done,
-        Err(_) if state == PENDING => Settled::StatusOwed,
-        Err(_) => Settled::Done,
+        Err(e) => {
+            failed("remove", &e);
+            if state == PENDING {
+                Settled::StatusOwed
+            } else {
+                Settled::Done
+            }
+        }
     }
 }
 
