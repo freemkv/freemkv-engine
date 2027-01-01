@@ -34,7 +34,8 @@ pub struct Plan {
     /// is acquired. Default decrypts.
     pub raw: bool,
     /// Recover over passes: a sweep that skips past bad sectors, then patch passes over
-    /// what it skipped, against the image's mapfile. Orthogonal to `raw`.
+    /// what it skipped, against the image's mapfile. Orthogonal to `raw`. A null read test starts
+    /// over on each run.
     pub multipass: bool,
     /// Where keys are looked up (never the keys themselves): the keydb and key service.
     pub keys: KeyParamsData,
@@ -131,8 +132,9 @@ pub enum Report {
     /// A sector image (or a null read test): the copy's byte accounting, the recovery's
     /// verdict when it ran passes ([`RunWith::passes`]), the scanned disc when the run
     /// opened the source itself (its titles and mapfile locate any loss) and the image path.
-    /// A null test's mapfile (`Disc::mapfile_for(path)`) is in a temp folder of its own, which
-    /// the run leaves for the front end to read and then remove.
+    /// A null test's mapfile (`Disc::mapfile_for(path)`) is in a temp folder every null test of
+    /// this process shares: read the mapfile, then remove it, not the folder. Two tests at once
+    /// of two copies of one disc share one mapfile too, and it is the last writer's.
     Image {
         copy: CopyResult,
         recovery: Option<MultipassResult>,
@@ -203,7 +205,7 @@ pub struct RunWith<'a> {
     pub title: TitleOptions,
     /// An image run's recovery passes (sweep, patch passes, promotion and the loss gate).
     /// `None` is one pass: a plain copy, or with [`Plan::multipass`] one resumable pass
-    /// (sweep, then each re-run patches).
+    /// (sweep, then each re-run patches); a null read test always starts over.
     /// A transport fault that ends the one pass is [`crate::RecoveryEvent::PassDone`] (`wedged`).
     pub passes: Option<MultipassOpts>,
     /// An image run's staged scope (`(lba, sectors)`): the passes read only these sectors.
@@ -564,6 +566,25 @@ impl Sink for Tee<'_> {
     }
 }
 
+// A null read test reads the whole disc each time, so an earlier one's map goes first. Its folder
+// is the library's, one per process, and a front end may have removed it: made again, private.
+fn fresh_null_map(map: &std::path::Path) -> crate::Result<()> {
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut b = std::fs::DirBuilder::new();
+        b.mode(0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    if let Some(folder) = map.parent() {
+        // Usually there already; if it cannot be made, creating the map fails and says why.
+        let _ = builder.create(folder);
+    }
+    crate::recovery::stale_mapfile_removed(std::fs::remove_file(map))
+}
+
 // A whole-disc copy (decrypted unless raw) into `path`: one plain pass, one resumable pass
 // (`plan.multipass` with no `with.passes`), or the full recovery loop; resumable against
 // the image's mapfile.
@@ -622,6 +643,9 @@ fn image(
             (&o.disc, Reading::Reader(o.reader.as_mut()), keys)
         }
     };
+    if null {
+        fresh_null_map(&disc.mapfile_for(path))?;
+    }
     let job = crate::Job {
         selection: plan.titles.clone(),
         streams: plan.streams.clone(),
