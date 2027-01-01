@@ -985,7 +985,8 @@ pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
 /// some sector of their extents is not in the image: outside the scope of an image staged for
 /// an MKV rip, or never read (a sweep stopped part-way, or past the end of a cut mapfile).
 /// Those would mux zeros. Checked by extents, so a staging mux that re-maps its titles against
-/// the staged image still passes. An image with no mapfile passes unchecked.
+/// the staged image still passes. An image with no mapfile passes unchecked. Units that could
+/// not be decrypted are not looked for.
 pub fn ensure_titles_staged(
     path: &std::path::Path,
     disc: &libfreemkv::Disc,
