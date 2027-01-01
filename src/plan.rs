@@ -590,12 +590,21 @@ fn fresh_null_map(map: &std::path::Path) -> crate::Result<()> {
 // The folder was there already: it must be a real one, and ours to make private.
 #[cfg(unix)]
 fn private_folder(folder: &std::path::Path) -> crate::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let io = |e: std::io::Error| libfreemkv::Error::from(e);
-    if !std::fs::symlink_metadata(folder).map_err(io)?.is_dir() {
+    let found = std::fs::symlink_metadata(folder).map_err(io)?;
+    if !found.is_dir() {
         return Err(io(std::io::ErrorKind::PermissionDenied.into()));
     }
-    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).map_err(io)
+    // A mount that gives every file one owner refuses this: the folder is as safe as its parent.
+    let one_owner = || {
+        let parent = folder.parent().and_then(|p| std::fs::metadata(p).ok());
+        parent.is_some_and(|p| (p.dev(), p.uid()) == (found.dev(), found.uid()))
+    };
+    match std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && one_owner() => Ok(()),
+        set => set.map_err(io),
+    }
 }
 
 #[cfg(not(unix))]
