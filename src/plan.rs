@@ -285,15 +285,18 @@ pub(crate) fn writes_over(src: &std::path::Path, dest: &std::path::Path) -> bool
     inside(&file) || named.is_some_and(|f| inside(&f))
 }
 
+// The folders a disc keeps at its root: the same list as libfreemkv's own check of a title
+// output (`DISC_FOLDERS` in its mux/pes_output.rs).
 fn is_disc_dir(name: &std::ffi::OsStr) -> bool {
-    const DISC_DIRS: [&str; 7] = [
+    const DISC_DIRS: [&str; 8] = [
         "BDMV",
+        "CERTIFICATE",
+        "AACS",
+        "SCAA",
         "VIDEO_TS",
         "AUDIO_TS",
         "HVDVD_TS",
-        "AACS",
-        "SCAA",
-        "CERTIFICATE",
+        "ADV_OBJ",
     ];
     DISC_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d))
 }
