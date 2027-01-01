@@ -546,7 +546,7 @@ fn raw_copy_reaches_the_scan_options() {
         src[start..end].to_string()
     };
     assert!(
-        body("pub fn open_scan_with(").contains("scan_options_with(raw_copy, halt)")
+        body("fn open_scan_spec(").contains("scan_options_with(raw_copy, halt)")
             && scan_options_with(true, &libfreemkv::Halt::new()).raw_copy,
         "open_scan must hand its own raw_copy parameter to the scan, \
              not a hardcoded default"
@@ -569,6 +569,14 @@ fn open_scan_signature() {
         &libfreemkv::halt::Liveness,
     ) -> Result<libfreemkv::DiscSession, libfreemkv::Error>;
     let _: OpenScanWith = open_scan_with;
+    type OpenScanFrom = fn(
+        libfreemkv::DeviceTarget,
+        Vec<Box<dyn libfreemkv::KeySource>>,
+        bool,
+        &libfreemkv::Halt,
+        &libfreemkv::halt::Liveness,
+    ) -> Result<libfreemkv::DiscSession, libfreemkv::Error>;
+    let _: OpenScanFrom = open_scan_from;
 }
 
 // ET9 `open_scan_with_locks_tray_after_scan` — stop design v5 §4.2: "KU's `open_scan`
@@ -604,7 +612,7 @@ fn open_scan_with_locks_tray_after_scan() {
     assert_eq!(*steps.borrow(), ["scan", "lock"]);
     // `open_scan` needs a live drive: pin that it goes through the ordered helper.
     let src = include_str!("mux.rs").replace("\r\n", "\n");
-    let start = src.find("pub fn open_scan_with(").unwrap();
+    let start = src.find("fn open_scan_spec(").unwrap();
     let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
     assert!(body.contains("scan_then_lock(") && !body.contains("session.lock_tray()"));
 }
@@ -619,16 +627,24 @@ fn open_scan_with_threads_the_open_token_into_the_scan() {
         let start = src.find(name).expect("definition present");
         src[start..start + src[start..].find("\n}\n").unwrap()].to_string()
     };
-    let with = body("pub fn open_scan_with(");
+    let with = body("fn open_scan_spec(");
     for wiring in [
-        "DiscSession::open_with(target, build_keyspec(credentials), halt)",
+        "DiscSession::open_with(target, spec, halt)",
         "session.attach_progress(progress);",
         "let opts = scan_options_with(raw_copy, halt);",
         "session.scan_with(opts)",
         "scan_then_lock(",
     ] {
-        assert!(with.contains(wiring), "open_scan_with lacks {wiring}");
+        assert!(with.contains(wiring), "open_scan_spec lacks {wiring}");
     }
+    assert!(
+        body("pub fn open_scan_with(").contains(
+            "open_scan_spec(target, build_keyspec(credentials), raw_copy, halt, progress)"
+        )
+    );
+    let from = body("pub fn open_scan_from(");
+    assert!(from.contains("key_sources: sources,"), "{from}");
+    assert!(from.contains("open_scan_spec(target, spec, raw_copy, halt, progress)"));
     assert!(
         body("pub fn open_scan(").contains("open_scan_with("),
         "open_scan delegates"

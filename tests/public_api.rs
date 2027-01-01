@@ -137,6 +137,15 @@ fn key_front_door_is_nameable() {
         Option<libfreemkv::DriveCredentials>,
         bool,
     ) -> Result<libfreemkv::DiscSession, libfreemkv::Error> = freemkv_engine::open_scan;
+    type Sources = Vec<Box<dyn libfreemkv::KeySource>>;
+    let _: fn(&freemkv_engine::KeyParamsData) -> Sources = freemkv_engine::KeyParamsData::sources;
+    let _: fn(
+        libfreemkv::DeviceTarget,
+        Sources,
+        bool,
+        &libfreemkv::Halt,
+        &libfreemkv::halt::Liveness,
+    ) -> Result<libfreemkv::DiscSession, libfreemkv::Error> = freemkv_engine::open_scan_from;
 }
 
 /// KU-E1 (KU §3.2, §12.1): the one image-open API the server calls, and what it returns.

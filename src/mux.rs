@@ -624,9 +624,8 @@ pub(crate) fn with_mux_watcher_for<T>(
     })
 }
 
-// Lifted out of `open_scan`'s struct literal so the one field that
-// matters (`credentials`, the sole input to the SCSI AACS handshake) is
-// unit-testable — dropped, every caller silently authenticates as no-one.
+// Lifted out of `open_scan_with` to be unit-testable: with `credentials` dropped, its callers
+// silently authenticate as no-one.
 fn build_keyspec(credentials: Option<libfreemkv::DriveCredentials>) -> libfreemkv::KeySpec {
     libfreemkv::KeySpec {
         credentials,
@@ -667,7 +666,36 @@ pub fn open_scan_with(
     halt: &libfreemkv::Halt,
     progress: &libfreemkv::halt::Liveness,
 ) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
-    let mut session = libfreemkv::DiscSession::open_with(target, build_keyspec(credentials), halt)?;
+    open_scan_spec(target, build_keyspec(credentials), raw_copy, halt, progress)
+}
+
+/// [`open_scan_with`] taking the configured key sources ([`crate::key_sources`]) instead of
+/// certificates already read: the scan of an AACS disc asks them for host certificates, in
+/// order and under `halt`, when no other unlocker opened the drive. The session keeps them for
+/// a later scan. No key is looked up here.
+pub fn open_scan_from(
+    target: libfreemkv::DeviceTarget,
+    sources: Vec<Box<dyn libfreemkv::KeySource>>,
+    raw_copy: bool,
+    halt: &libfreemkv::Halt,
+    progress: &libfreemkv::halt::Liveness,
+) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
+    let spec = libfreemkv::KeySpec {
+        key_sources: sources,
+        ..Default::default()
+    };
+    open_scan_spec(target, spec, raw_copy, halt, progress)
+}
+
+// The open, the scan and the tray lock of `open_scan_with` and `open_scan_from`.
+fn open_scan_spec(
+    target: libfreemkv::DeviceTarget,
+    spec: libfreemkv::KeySpec,
+    raw_copy: bool,
+    halt: &libfreemkv::Halt,
+    progress: &libfreemkv::halt::Liveness,
+) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
+    let mut session = libfreemkv::DiscSession::open_with(target, spec, halt)?;
     session.attach_progress(progress);
     let opts = scan_options_with(raw_copy, halt);
     scan_then_lock(

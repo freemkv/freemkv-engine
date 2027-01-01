@@ -55,7 +55,8 @@ pub struct KeyParamsData {
     pub key_auth: Option<String>,
     /// Skip the local keydb even when `keydb_path` is set.
     pub online_only: bool,
-    /// The keydb a live drive's AACS handshake takes host certificates from.
+    /// Not read: a drive's host certificates come from [`Self::sources`], as the keys do. Kept so
+    /// that existing front ends compile.
     pub cert_keydb: Option<String>,
 }
 
@@ -82,14 +83,9 @@ impl KeyParamsData {
         }
     }
 
-    // The drive handshake's host certificates, from `cert_keydb`.
-    fn credentials(&self, halt: &libfreemkv::Halt) -> Option<libfreemkv::DriveCredentials> {
-        let path = self.cert_keydb.as_ref()?;
-        let credentials = crate::keys::drive_credentials_with(std::path::Path::new(path), halt);
-        if credentials.is_none() && !halt.is_cancelled() {
-            tracing::warn!(target: "freemkv::engine", "cert keydb {path}: no host certificate read");
-        }
-        credentials
+    /// The configured key sources in order, for the keys and for the drive's host certificates.
+    pub fn sources(&self) -> Vec<Box<dyn libfreemkv::KeySource>> {
+        crate::keys::key_sources(&self.params())
     }
 }
 
@@ -400,7 +396,7 @@ fn open(
     sink.event(&Event::Phase { name: "open" });
     match libfreemkv::parse_url(&plan.source) {
         libfreemkv::StreamUrl::Disc { device } => {
-            let mut session = open_drive(device, plan, halt)?;
+            let mut session = open_drive(device, plan, sources, halt)?;
             let device = session.device_path().to_string();
             let disc = session.take_disc().ok_or(libfreemkv::Error::NoStreams)?;
             session.stage_drive_as_reader();
@@ -485,10 +481,12 @@ fn open(
     }
 }
 
-// Bring up and scan the drive at `device` (autodetect when `None`), locking its tray.
+// Bring up and scan the drive at `device` (autodetect when `None`), locking its tray. Its host
+// certificates come from the run's key `sources`.
 fn open_drive(
     device: Option<std::path::PathBuf>,
     plan: &Plan,
+    sources: &libfreemkv::KeySourceFactory,
     halt: &libfreemkv::Halt,
 ) -> crate::Result<libfreemkv::DiscSession> {
     let target = device.map_or(
@@ -496,13 +494,7 @@ fn open_drive(
         libfreemkv::DeviceTarget::Path,
     );
     let progress = libfreemkv::halt::Liveness::new();
-    crate::mux::open_scan_with(
-        target,
-        plan.keys.credentials(halt),
-        plan.raw,
-        halt,
-        &progress,
-    )
+    crate::mux::open_scan_from(target, sources(), plan.raw, halt, &progress)
 }
 
 // What the run reads for an image or tree: what the front end holds, or what `open` opened.
@@ -995,7 +987,7 @@ fn title_off_drive(
 ) -> crate::Result<Report> {
     let halt = watch.halt.clone().unwrap_or_default();
     watch.sink.event(&Event::Phase { name: "open" });
-    let mut session = open_drive(device, plan, &halt)?;
+    let mut session = open_drive(device, plan, sources, &halt)?;
     if let Some(disc) = session.disc() {
         let device = session.device_path().to_string();
         watch.sink.event(&Event::SourceOpened {

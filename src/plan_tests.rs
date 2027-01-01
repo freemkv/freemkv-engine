@@ -1168,7 +1168,7 @@ fn an_image_run_recovery_reports_the_audio_picked_main_title() {
 }
 
 #[test]
-fn key_params_data_round_trips_its_fields_and_reads_cert_credentials() {
+fn key_params_data_round_trips_its_fields() {
     let data = KeyParamsData {
         keydb_path: Some("/k/keydb.cfg".into()),
         key_url: Some("https://keys.example.test/k".into()),
@@ -1181,34 +1181,111 @@ fn key_params_data_round_trips_its_fields_and_reads_cert_credentials() {
     assert_eq!(p.key_url.as_deref(), Some("https://keys.example.test/k"));
     assert_eq!(p.key_auth.as_deref(), Some("token"));
     assert!(p.online_only);
-    assert!(
-        data.credentials(&libfreemkv::Halt::new()).is_none(),
-        "no cert keydb named"
-    );
+}
 
+// One list for both: each key setting gives the certificates the sources the keys get, in the
+// same order, and `cert_keydb` adds none.
+#[test]
+fn each_key_setting_gives_certificates_and_keys_the_same_sources() {
+    let labels = |s: &[Box<dyn libfreemkv::KeySource>]| -> Vec<&'static str> {
+        s.iter().map(|k| k.label()).collect()
+    };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keydb.cfg");
-    let with_cert = |p: &std::path::Path| KeyParamsData {
-        cert_keydb: Some(p.display().to_string()),
-        ..KeyParamsData::default()
-    };
-    assert!(
-        with_cert(&path)
-            .credentials(&libfreemkv::Halt::new())
-            .is_none(),
-        "unreadable keydb"
-    );
     let hc = format!(
         "| HC | HOST_PRIV_KEY 0x{} | HOST_CERT 0x{}\n",
         "00".repeat(20),
         "00".repeat(92)
     );
     std::fs::write(&path, hc).unwrap();
-    assert!(
-        with_cert(&path)
-            .credentials(&libfreemkv::Halt::new())
-            .is_some()
+    let keydb = || Some(path.display().to_string());
+    let url = || Some("https://8.8.8.8/decode".to_string());
+    for (keydb_path, key_url, online_only, want) in [
+        (keydb(), None, false, vec!["keydb"]),
+        (keydb(), url(), false, vec!["keydb", "online"]),
+        (keydb(), url(), true, vec!["online"]),
+        (None, url(), false, vec!["online"]),
+        (None, None, false, vec![]),
+    ] {
+        let data = KeyParamsData {
+            keydb_path,
+            key_url,
+            online_only,
+            cert_keydb: keydb(),
+            ..KeyParamsData::default()
+        };
+        let sources = data.sources();
+        assert_eq!(labels(&sources), want, "{data:?}");
+        let keys = crate::keys::key_source_factory(&data.params())();
+        assert_eq!(labels(&keys), want, "{data:?}");
+        // The keydb's own certificate is there; the service is not asked here.
+        if want.first() == Some(&"keydb") {
+            assert_eq!(sources[0].host_certs(None).len(), 1, "{data:?}");
+        }
+    }
+}
+
+// Both of a run's drive scans need a live drive, so this reads the wiring: the certificates
+// come from the factory the run asks for keys, `RunWith::sources` included.
+#[test]
+fn a_run_scans_its_drive_with_the_sources_it_asks_for_keys() {
+    let src = include_str!("plan.rs").replace("\r\n", "\n");
+    assert!(src.contains("open_scan_from(target, sources(), plan.raw, halt, &progress)"));
+    assert_eq!(
+        src.matches("= open_drive(device, plan, sources, ").count(),
+        2
     );
+    for other in ["open_scan_with(", "open_scan(", "drive_credentials"] {
+        assert!(!src.contains(other), "{other}");
+    }
+}
+
+// The keydb is first read inside the drive's scan; on a pipe nothing writes to, a Stop ends
+// that read and with it the scan.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_a_drive_scan_that_waits_for_its_certificate_source() {
+    use std::sync::mpsc::channel;
+    let wait = std::time::Duration::from_secs(20);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keydb.cfg");
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.expect("mkfifo").success());
+    let data = KeyParamsData {
+        keydb_path: Some(path.display().to_string()),
+        ..KeyParamsData::default()
+    };
+    let image = bd_image(&[Some(K1)], 1).img.image.clone();
+    let halt = libfreemkv::Halt::new();
+    let (ended, scan_end) = channel();
+    let under = halt.clone();
+    std::thread::spawn(move || {
+        let (t, _fake) = libfreemkv::test_util::FakeTransport::new();
+        let drive = libfreemkv::Drive::from_transport(Box::new(t.with_image(image)));
+        let opts = libfreemkv::ScanOptions {
+            key_sources: data.sources(),
+            halt: Some(under),
+            ..Default::default()
+        };
+        let mut session = libfreemkv::DiscSession::from_drive(drive);
+        let _ = ended.send(session.scan_with(opts).map(drop));
+    });
+    // Opening a pipe to write waits for its reader; held open, it gives the reader nothing.
+    let (opened, reading) = channel();
+    std::thread::spawn(move || {
+        let _ = opened.send(std::fs::File::options().write(true).open(&path));
+    });
+    let writer = reading
+        .recv_timeout(wait)
+        .expect("the scan reads the keydb");
+    assert!(scan_end.try_recv().is_err(), "the scan waits for the keydb");
+    halt.cancel();
+    let scanned = scan_end.recv_timeout(wait).expect("the Stop ends the read");
+    assert!(
+        matches!(scanned, Err(libfreemkv::Error::Halted)),
+        "{scanned:?}"
+    );
+    drop(writer);
 }
 
 #[test]
