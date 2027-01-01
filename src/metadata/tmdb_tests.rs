@@ -1355,8 +1355,8 @@ fn align_keeps_a_fallback_whose_runtimes_are_unknown() {
 
 #[test]
 fn align_still_works_with_one_unknown_runtime() {
-    let eps = season(&[45, 45, 45, 45, 45, 45, 0, 45, 45, 90]);
-    let disc = [45.0 * 60.0, 45.0 * 60.0, 45.0 * 60.0, 90.0 * 60.0];
+    let eps = season(&[40, 40, 40, 40, 40, 40, 0, 50, 55, 90]);
+    let disc = [45.0 * 60.0, 50.0 * 60.0, 55.0 * 60.0, 90.0 * 60.0];
     assert_eq!(align_disc_offset(&disc, &eps, 5), 7);
 }
 
