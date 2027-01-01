@@ -1383,17 +1383,20 @@ fn sweep_linked(
     } else {
         let create = || mapfile::Mapfile::create(&mapfile_path, total_bytes, MAPFILE_CREATOR);
         match create() {
-            // A full volume: the image to be replaced makes room, then its map and undo. Emptied
-            // first, as an image left without its map passes for a whole one.
+            // A full volume: the image to be replaced makes room, then its map and undo. The image
+            // first, as one left without its map passes for a whole one.
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
                 ) =>
             {
+                // An abandoned writer still holds the image: removing it frees nothing, so both stay.
+                if abandoned_writer_alive(&mapfile_path) {
+                    return Err(Error::from(e));
+                }
                 if let Some(f) = &opened
                     && output_is_regular(f.metadata())
-                    && !abandoned_writer_alive(&mapfile_path)
                 {
                     f.set_len(0).map_err(Error::from)?;
                 }
