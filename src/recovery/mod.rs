@@ -865,7 +865,7 @@ pub fn sweep_scoped(
 /// and recorded does not refuse it. A missing mapfile is fine; an unreadable one is an error.
 pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
     match mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)) {
-        Ok(map) if map.scope().is_some() || map.stats().bytes_nontried > 0 => {
+        Ok(map) if map.is_partial() => {
             Err(Error::ImageScoped {
                 path: path.display().to_string(),
             })
@@ -921,12 +921,7 @@ pub fn ensure_titles_staged(
 // Whether the mapfile of the image at `path` leaves room for an unread title: it records a
 // scope, or has sectors never read. False with no mapfile or one that does not load.
 pub(crate) fn may_lack_titles(path: &std::path::Path) -> bool {
-    mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)).is_ok_and(|map| {
-        map.scope().is_some()
-            || !map
-                .ranges_with(&[mapfile::SectorStatus::NonTried])
-                .is_empty()
-    })
+    mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)).is_ok_and(|map| map.is_partial())
 }
 
 /// `(lba, sectors)` ranges as the mapfile's `(pos, size)` byte ranges.

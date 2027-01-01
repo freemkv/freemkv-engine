@@ -823,6 +823,12 @@ impl Mapfile {
         outside
     }
 
+    /// Whether part of the disc was never read into the image: it was staged for a scope, or its
+    /// sweep was stopped.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.scope.is_some() || self.stats().bytes_nontried > 0
+    }
+
     /// The byte ranges a scoped (MKV-staging) image covers; `None` = the whole disc.
     pub fn scope(&self) -> Option<&[(u64, u64)]> {
         self.scope.as_deref()
