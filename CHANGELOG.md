@@ -15,6 +15,10 @@ project follows semantic versioning.
 - **A run takes the drive's host certificates from the same key sources as its keys, in the same order.** They came from the keydb in `KeyParamsData::cert_keydb`, also for a request that asks only the online service. That field is no longer read.
 - A keydb is read for host certificates only when a drive's scan needs one, no longer before every drive scan.
 
+### Removed
+
+- `map_episodes` and `align_disc_offset`. The app stopped using them: it numbers episodes in disc order from the first episode you give (`numbered_episode_names`), not from runtimes.
+
 ### Fixed
 
 - A folder run (`Output::Tree`, `extract_tree`, `extract_tree_with`) reports its progress: `Sink::progress` with pass `"extract"`, and the raw passes as `Event::Pass`. It reported nothing until it ended.
@@ -24,7 +28,6 @@ project follows semantic versioning.
 - `OFFSEASON_3` and similar labels are no longer read as a TV season.
 - A film whose title ends like a season ("Open Season 2") is looked up under its whole title and stays a film.
 - TMDB: in an all-capitals disc label, a match found by dropping short words is a guess for review, no longer a confident match.
-- Episode numbering by runtime ignores positions where few runtimes are known, and keeps the expected position when none is known there.
 - The log line for a rejected TMDB key no longer names one app's settings page.
 - Long episode names keep their file extension and episode number.
 - Titles without Latin letters no longer share one `untitled` library path: the TMDB id, or for films the file's name, tells them apart. Such episode names are left out instead of shown as `untitled`.
