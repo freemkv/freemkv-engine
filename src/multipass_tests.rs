@@ -4729,6 +4729,40 @@ fn a_scoped_disc_image_is_scored_by_damage_outside_its_scope() {
     assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
 }
 
+// A title with no extents cannot be placed, so a staged pass is scored by all recorded damage.
+#[test]
+fn a_scoped_title_without_extents_is_scored_by_all_damage() {
+    for max_passes in [0, 1] {
+        let (_dir, iso) = scratch_iso("scoped-extentless-score");
+        let disc = test_disc(4096, vec![libfreemkv::DiscTitle::empty()]);
+        std::fs::write(&iso, vec![0u8; disc.capacity_bytes as usize]).unwrap();
+        let mut map = Mapfile::create(&disc.mapfile_for(&iso), disc.capacity_bytes, "t").unwrap();
+        map.set_raw(true);
+        map.record(0, disc.capacity_bytes, SectorStatus::Finished)
+            .unwrap();
+        map.record(1000 * 2048, 600 * 2048, SectorStatus::NonTrimmed)
+            .unwrap();
+        map.flush().unwrap();
+        drop(map);
+        // A tolerance, so that the unmeasured loss does not abort: an abort is Serious anyway.
+        let opts = MultipassOpts {
+            max_passes,
+            abort_on_lost_secs: GENEROUS_TOLERANCE_SECS,
+            ..Default::default()
+        };
+        let mut reader = ZeroReader { capacity: 4096 };
+        let sink = crate::sink::NoopSink;
+        let scope = Some(&[(0u32, 20u32)][..]);
+        let job = raw_job(&iso);
+        let r = multipass_rip_staged(&disc, &mut reader, &iso, &job, &opts, scope, &sink)
+            .expect("a rip");
+        let case = format!("max_passes {max_passes}: {r:?}");
+        assert!(!r.aborted_for_loss && !r.complete, "{case}");
+        assert!(r.main_lost_ms.is_nan(), "{case}");
+        assert_eq!(r.severity, crate::DamageSeverity::Serious, "{case}");
+    }
+}
+
 // A patch pass whose output hung: the mapfile on that output is not read again, so the loss
 // is unmeasured, the run aborts and the damage stays retryable.
 #[test]
@@ -5453,4 +5487,31 @@ fn a_staged_single_pass_says_why_its_titles_cannot_be_checked() {
     assert!(!r.complete, "{r:?}");
     assert!(sink.milestones.lock().unwrap().is_empty());
     assert!(sink.logged(Level::Error, "mapfile could not be loaded"));
+}
+
+// A staged single pass that read everything, but cannot load its mapfile back, is not rated Clean.
+#[test]
+fn a_staged_single_pass_that_cannot_be_checked_is_not_clean() {
+    use crate::recovery::mapfile::ENTRY_CAP;
+    let (_dir, iso) = scratch_iso("staged-uncheckable");
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None);
+    // No mapfile is there yet: the only load of one that exists is the check after the pass.
+    ENTRY_CAP.set(Some(0));
+    let r = recover(
+        &test_disc(4096, vec![test_title(0, 4096)]),
+        &mut ReaderHost(&mut ZeroReader { capacity: 4096 }),
+        &iso,
+        &raw_job(&iso),
+        &MultipassOpts::default(),
+        Some(&[(0, 4096)]),
+        &crate::sink::NoopSink,
+        &halt,
+    );
+    ENTRY_CAP.set(None);
+    let r = r.expect("an unreadable mapfile is not an Err");
+    assert_eq!((r.unreadable_bytes, r.pending_bytes), (0, 0), "{r:?}");
+    assert!(!r.complete, "{r:?}");
+    assert_eq!(r.severity, crate::DamageSeverity::Cosmetic, "{r:?}");
+    assert!(r.main_lost_ms.is_nan(), "{r:?}");
 }

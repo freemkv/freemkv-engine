@@ -548,6 +548,47 @@ fn a_sink_dropped_without_close_saves_only_synced_batches() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// A map save that failed after the image was synced is tried again when the sink drops.
+#[test]
+fn a_failed_map_save_after_a_sync_is_retried_on_drop() {
+    let dir = scratch("drop-retries-save");
+    let (mut sink, img) = mem_sink(&dir, 4 * B);
+    sink.persist_every = Duration::ZERO;
+    let tmp = dir.join("out.map.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let r = sink.apply(WorkItem::Good {
+        pos: 0,
+        buf: batch(0),
+    });
+    assert!(r.is_err(), "the map cannot be saved");
+    assert_eq!(img.state().syncs, 1);
+    std::fs::remove_dir(&tmp).unwrap();
+    drop(sink);
+    let on_disk = Mapfile::load(&dir.join("out.map")).unwrap();
+    assert_eq!(on_disk.ranges_with(&[SectorStatus::Finished]), vec![(0, B)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// An output that cannot sync has nothing to wait for: its map is saved on drop.
+#[cfg(unix)]
+#[test]
+fn a_device_sink_dropped_without_close_saves_its_map() {
+    let dir = scratch("drop-devnull");
+    let mut sink = sink_over_dev_null(&dir);
+    sink.apply(WorkItem::Good {
+        pos: 0,
+        buf: vec![0x5Au8; 2048],
+    })
+    .unwrap();
+    drop(sink);
+    let on_disk = Mapfile::load(&dir.join("out.map")).unwrap();
+    assert_eq!(
+        on_disk.ranges_with(&[SectorStatus::Finished]),
+        vec![(0, 2048)]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Benches: run with `--release -- --ignored bench_`. They print figures and never assert.
 const BENCH_BATCH: u64 = 64 * 1024;
 

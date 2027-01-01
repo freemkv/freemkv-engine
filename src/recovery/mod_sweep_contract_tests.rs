@@ -1716,8 +1716,27 @@ fn a_terminator_does_not_prove_the_disc() {
     assert_eq!(map.disc_hash(), None);
 }
 
+#[derive(Default)]
+struct Lines(std::sync::Mutex<Vec<String>>);
+impl crate::sink::Sink for Lines {
+    fn log(&self, _: crate::sink::Level, msg: &str) {
+        self.0.lock().unwrap().push(msg.to_string());
+    }
+}
+
+impl Lines {
+    // How often the user was told an other-mode image is overwritten.
+    fn overwrites(&self) -> usize {
+        let lines = self.0.lock().unwrap();
+        let said = lines
+            .iter()
+            .filter(|m| m.contains("other raw/decrypt mode"));
+        said.count()
+    }
+}
+
 // A volume too full for a new mapfile, with an abandoned writer still on the image: removing
-// it frees nothing, so the image and its map both stay.
+// it frees nothing, so the image and its map both stay, and no overwrite is announced.
 #[test]
 fn a_full_volume_leaves_no_image_without_its_map() {
     for full in [1, 2] {
@@ -1734,8 +1753,13 @@ fn a_full_volume_leaves_no_image_without_its_map() {
         writer.disown_handle().disown();
         let map_before = std::fs::read(&mf).unwrap();
 
+        let sink = Lines::default();
+        let op = libfreemkv::Halt::new();
+        let halt = EngineHalt::new(&op, None).with_sink(&sink);
+        halt.note_other_mode();
         mapfile::CREATE_FULL.set(full);
-        let res = sweep(&d, &mut reader(64, |_| None), &iso, &opts(false, true));
+        let mut r = reader(64, |_| None);
+        let res = sweep_in(&d, &mut r, &iso, &opts(false, true), None, &halt);
         mapfile::CREATE_FULL.set(0);
         assert!(res.is_err(), "{full}: {res:?}");
         assert!(
@@ -1746,6 +1770,7 @@ fn a_full_volume_leaves_no_image_without_its_map() {
             std::fs::read(&mf).ok() == Some(map_before),
             "{full}: the map was changed"
         );
+        assert_eq!(sink.overwrites(), 0, "{full}: said, but the image stays");
         drop(writer);
     }
 }
@@ -1753,13 +1778,6 @@ fn a_full_volume_leaves_no_image_without_its_map() {
 // On a full volume the image is emptied before its new map is made: the user is told then, once.
 #[test]
 fn a_full_volume_says_an_other_mode_image_is_overwritten() {
-    #[derive(Default)]
-    struct Lines(std::sync::Mutex<Vec<String>>);
-    impl crate::sink::Sink for Lines {
-        fn log(&self, _: crate::sink::Level, msg: &str) {
-            self.0.lock().unwrap().push(msg.to_string());
-        }
-    }
     // Full once: the emptied image made room. Full twice: the pass fails, the image is gone.
     for full in [1, 2] {
         let dir = tempfile::tempdir().unwrap();
@@ -1781,11 +1799,7 @@ fn a_full_volume_says_an_other_mode_image_is_overwritten() {
             vec![0x5Au8; 64 * 2048],
             "{full}"
         );
-        let lines = sink.0.lock().unwrap();
-        let said = lines
-            .iter()
-            .filter(|m| m.contains("other raw/decrypt mode"));
-        assert_eq!(said.count(), 1, "{full}");
+        assert_eq!(sink.overwrites(), 1, "{full}");
     }
 }
 
