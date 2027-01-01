@@ -205,11 +205,22 @@ pub fn resolve_loose_clip(
         return (Ok(None), ResolutionTrace::new());
     };
     // A folder that is not a readable disc looks up nothing: a clear clip still opens, an
-    // encrypted one refuses E7022 in `input()`. An OS read error (EIO, EACCES), a file changed
-    // under the scan and a Stop surface: the scan runs under the run's halt.
+    // encrypted one refuses E7022 in `input()`. A scan that fails on an OS read error (EIO,
+    // EACCES), a file changed under the scan and a Stop surface: the scan runs under the run's
+    // halt.
     let src = crate::ImageSource::Dir(root.clone());
     let scanned = match crate::image::scan_image_halted(&src, halt) {
-        Ok((disc, _)) if !disc.needs_key_lookup() => return (Ok(None), ResolutionTrace::new()),
+        Ok((disc, _)) if !disc.needs_key_lookup() => {
+            // The clip may be clear, so it is still tried without keys.
+            if let Some(e) = disc.aacs_error.as_ref().filter(|e| scan_error_surfaces(e)) {
+                tracing::warn!(
+                    target: "freemkv::keys",
+                    error = %e,
+                    "loose clip: the disc's key file cannot be read; an encrypted clip is refused as having no key"
+                );
+            }
+            return (Ok(None), ResolutionTrace::new());
+        }
         r => r,
     };
     let (disc, mut reader) = match scanned {
