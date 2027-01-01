@@ -232,22 +232,19 @@ pub(crate) fn report_wedge(sink: &dyn Sink, c: &CopyResult, halt: &crate::Engine
     }));
     sink.log(
         crate::Level::Warn,
-        "the drive stopped answering (a transport fault, not disc damage): power-cycle it \
-         and run again to resume",
+        "the drive stopped answering reads (a fault, or no disc in it; not disc damage): check \
+         the disc, power-cycle the drive and run again to resume",
     );
 }
 
-/// Recover a disc to an ISO image at `iso_path`, driving the relocated
-/// multipass sweep/patch strategy and reporting through `sink`.
+/// Recover `disc` (already scanned) to an ISO image at `iso_path`, reporting through `sink`.
+/// `reader` is the sector source: a live drive session's reader, or an ISO to re-recover.
+/// The [`RipMode`] on `job` selects one pass (it stops at the first read error) or multipass
+/// (a sweep, then a patch pass on each re-run). Decryption is on unless `job.raw`.
 ///
-/// `reader` is the sector source (a live drive session's reader, or an ISO for
-/// re-recovery). `disc` is the already-scanned disc. The [`RipMode`] on `job`
-/// selects single-pass (`recovery::copy`, aborts on first read error) vs
-/// multipass (sweep + patch dispatch). Decryption is on unless `job.raw`.
-///
-/// Returns the library's [`CopyResult`] (byte accounting + completion flags);
-/// the caller maps it into an [`crate::Outcome`] once the mux stage has run.
-/// A pass ended by a transport fault reports `wedged` in [`crate::RecoveryEvent::PassDone`].
+/// Returns the byte accounting and completion flags; the caller maps them into an
+/// [`crate::Outcome`] once the mux has run. A pass ended by a transport fault reports
+/// `wedged` in [`crate::RecoveryEvent::PassDone`].
 pub fn recover_to_iso(
     disc: &libfreemkv::Disc,
     reader: &mut dyn libfreemkv::SectorSource,
