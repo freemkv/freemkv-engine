@@ -567,17 +567,8 @@ impl Mapfile {
     /// to disk once `FLUSH_INTERVAL` has elapsed since the last persist (see
     /// `flush()`/`Drop` for guaranteed durability).
     pub fn record(&mut self, pos: u64, size: u64, status: SectorStatus) -> io::Result<()> {
-        if size == 0 {
-            return Ok(());
-        }
-        // Mirror load()'s overflow contract: reject a range that would wrap u64
-        // rather than storing a saturated entry, which load() would then reject
-        // on the next resume (making the mapfile unreadable).
-        let Some(end) = pos.checked_add(size) else {
-            return Err(invalid("range"));
-        };
-        self.splice(pos, end, status);
-        self.changed()
+        self.record_unpersisted(pos, size, status)?;
+        self.persist_when_due()
     }
 
     /// Re-mark every run whose status is in `from` as `to`, in one O(entries) pass: the same
@@ -599,7 +590,8 @@ impl Mapfile {
         }
         self.damage_epoch += 1;
         self.stats = Self::compute_stats(&self.entries, self.total_size);
-        self.changed()
+        self.dirty = true;
+        self.persist_when_due()
     }
 
     /// [`Mapfile::record`] without its timed persist: the change stays in memory until
@@ -613,6 +605,9 @@ impl Mapfile {
         if size == 0 {
             return Ok(());
         }
+        // Mirror load()'s overflow contract: reject a range that would wrap u64
+        // rather than storing a saturated entry, which load() would then reject
+        // on the next resume (making the mapfile unreadable).
         let Some(end) = pos.checked_add(size) else {
             return Err(invalid("range"));
         };
@@ -626,10 +621,9 @@ impl Mapfile {
         self.last_flushed.elapsed() >= every
     }
 
-    // Marks in-memory state dirty and persists it once `FLUSH_INTERVAL` has elapsed.
-    fn changed(&mut self) -> io::Result<()> {
-        self.dirty = true;
-        if self.last_flushed.elapsed() >= FLUSH_INTERVAL {
+    // Persists a dirty map once `FLUSH_INTERVAL` has passed since the last save.
+    fn persist_when_due(&mut self) -> io::Result<()> {
+        if self.dirty && self.last_flushed.elapsed() >= FLUSH_INTERVAL {
             self.persist()?;
         }
         Ok(())
