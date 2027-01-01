@@ -1954,3 +1954,68 @@ fn skip_errors_reaches_the_mux() {
         }
     }
 }
+
+// A disc folder reached through a link is the source's all the same.
+#[cfg(unix)]
+#[test]
+fn a_run_over_a_folder_sources_linked_files_is_refused() {
+    let fx = bd_image(&[Some(K1)], 1);
+    for linked in ["BDMV", "BDMV/STREAM", "BDMV/STREAM/00000.m2ts"] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("disc");
+        let clip = fx.write_folder(&folder);
+        let before = std::fs::read(&clip).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::rename(folder.join(linked), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder.join(linked)).unwrap();
+        let p = plan(
+            &format!("dir://{}", folder.display()),
+            &format!("m2ts://{}", clip.display()),
+        );
+        let keyed = with(factory(&[(Answer::Keydb, &[K1])], &Calls::default()));
+        let r = run_with(&p, keyed, &crate::NoopSink);
+        assert!(
+            matches!(r, Err(libfreemkv::Error::StreamUrlInvalid { .. })),
+            "{linked}: {r:?}"
+        );
+        assert!(std::fs::read(&clip).unwrap() == before, "{linked}");
+    }
+}
+
+// An image cut since its sweep cannot be patched: the next run reads the lost part again.
+#[test]
+fn a_scoped_multipass_run_over_a_cut_image_reads_it_again() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let keys = whole_disc_keys(&fx);
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("o.iso");
+    let staged = [fx.clip(0)];
+    let (at, _) = fx.clip(0);
+    let mut drive = Drive::new(&fx.img.image);
+    let p = Plan {
+        multipass: true,
+        ..plan("disc://", &format!("iso://{}", dst.display()))
+    };
+    let mut pass = |damage| {
+        drive.set(damage);
+        let run = RunWith {
+            keys: Some(keys.clone()),
+            held: Some(Held::Disc {
+                disc: &fx.disc,
+                reader: &mut drive,
+            }),
+            scope: Some(&staged),
+            ..RunWith::default()
+        };
+        let r = run_with(&p, run, &crate::NoopSink).expect("a pass");
+        let Report::Image { copy, .. } = r else {
+            panic!("an image report")
+        };
+        copy
+    };
+    assert!(pass(Damage::Range(at + 3, at + 4)).bytes_pending > 0);
+    let image = std::fs::OpenOptions::new().write(true).open(&dst).unwrap();
+    image.set_len(u64::from(at) * 2048).unwrap();
+    let second = pass(Damage::None);
+    assert_eq!(second.bytes_pending, 0, "{second:?}");
+}

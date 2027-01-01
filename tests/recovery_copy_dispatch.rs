@@ -2717,3 +2717,29 @@ fn a_cut_image_with_an_unread_tail_keeps_what_it_holds() {
         assert_lba_stamped(&img, 100..200);
     }
 }
+
+// A finished map with a cut image: what the image still holds may have been recovered from a
+// damaged disc, so only the lost part is read again.
+#[test]
+fn a_finished_map_with_a_cut_image_keeps_what_the_image_holds() {
+    for multipass in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = tmp.path().join("cut.iso");
+        let disc = make_test_disc(200, "CUTDONE");
+        finished_image(&disc, &iso, 200, 200);
+        std::fs::write(&iso, vec![0x5Au8; 100 * 2048]).unwrap();
+        let mut reader = RecordingReader { lbas: Vec::new() };
+        let opts = CopyOptions {
+            decrypt: false,
+            multipass,
+            ..Default::default()
+        };
+        let res = freemkv_engine::copy(&disc, &mut reader, &iso, &opts).expect("copy");
+        assert_eq!(res.bytes_good, 200 * SEC);
+        assert!(reader.lbas.iter().all(|&l| l >= 100), "{multipass}");
+        let img = std::fs::read(&iso).unwrap();
+        assert_eq!(img.len() as u64, 200 * SEC);
+        assert!(img[..100 * 2048].iter().all(|&b| b == 0x5A), "{multipass}");
+        assert_lba_stamped(&img, 100..200);
+    }
+}
