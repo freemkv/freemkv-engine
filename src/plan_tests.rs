@@ -2454,9 +2454,8 @@ fn a_null_map_is_never_kept_in_a_folder_others_can_change() {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let err = fresh_null_map(&link.join("x.mapfile")).unwrap_err();
     assert!(
-        matches!(&err, libfreemkv::Error::IoError { source }
-            if source.kind() == std::io::ErrorKind::PermissionDenied),
-        "{err:?}"
+        std::io::Error::from(err).kind() == std::io::ErrorKind::PermissionDenied,
+        "a link is refused"
     );
     assert!(real.join("x.mapfile").exists());
 
