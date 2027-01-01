@@ -351,25 +351,30 @@ impl Mapfile {
                 return Err(io::ErrorKind::StorageFull.into());
             }
         }
-        let mut mf = Self {
+        let mut mf = Self::blank(path, version);
+        // No entry for an empty image: load() refuses a zero-size entry.
+        let whole = (total_size > 0).then_some(MapEntry {
+            pos: 0,
+            size: total_size,
+            status: SectorStatus::NonTried,
+        });
+        mf.cover(whole.into_iter().collect());
+        // Eager initial persist so a resume can pick this up even if
+        // `record()` is never called.
+        mf.write_to_disk()?;
+        mf.last_flushed = Instant::now();
+        Ok(mf)
+    }
+
+    // A map of nothing, with no identity, scope or mode: what `create` and `load` fill in. Not
+    // dirty, so a load that fails half-way writes nothing when it is dropped.
+    fn blank(path: &Path, version: &str) -> Self {
+        Self {
             path: path.to_path_buf(),
-            // No entry for an empty image: load() refuses a zero-size entry.
-            entries: (total_size > 0)
-                .then_some(MapEntry {
-                    pos: 0,
-                    size: total_size,
-                    status: SectorStatus::NonTried,
-                })
-                .into_iter()
-                .collect(),
-            total_size,
+            entries: Vec::new(),
+            total_size: 0,
             version: version.to_string(),
-            stats: MapStats {
-                bytes_total: total_size,
-                bytes_pending: total_size,
-                bytes_nontried: total_size,
-                ..Default::default()
-            },
+            stats: MapStats::default(),
             dirty: false,
             last_flushed: Instant::now(),
             disc_hash: None,
@@ -378,19 +383,21 @@ impl Mapfile {
             scope: None,
             raw: None,
             blanked: 0,
-            disowned: Arc::new(AtomicBool::new(false)),
+            disowned: Arc::default(),
             unsynced: false,
             listed_as: OnceLock::new(),
             saved: Arc::default(),
             damage_epoch: 0,
             #[cfg(test)]
             persists: 0,
-        };
-        // Eager initial persist so a resume can pick this up even if
-        // `record()` is never called.
-        mf.write_to_disk()?;
-        mf.last_flushed = Instant::now();
-        Ok(mf)
+        }
+    }
+
+    // The map's runs, its size (the end of the last one) and its stats.
+    fn cover(&mut self, entries: Vec<MapEntry>) {
+        self.total_size = entries.last().map_or(0, |e| e.pos.saturating_add(e.size));
+        self.stats = Self::compute_stats(&entries, self.total_size);
+        self.entries = entries;
     }
 
     /// Load an existing mapfile from disk.
@@ -399,13 +406,8 @@ impl Mapfile {
         let mut entries = Vec::new();
         let mut saw_current_line = false;
         let cap = max_entries();
-        let mut version = String::from("unknown");
-        let mut disc_hash: Option<String> = None;
-        let mut vidfp: Option<[u8; 32]> = None;
+        let mut map = Self::blank(path, "unknown");
         let mut legacy = LegacyIdentity::default();
-        let mut scope: Option<Vec<(u64, u64)>> = None;
-        let mut raw: Option<bool> = None;
-        let mut blanked = 0u64;
         for line in bytes.split(|&b| b == b'\n') {
             if line.len() > MAX_ODD_LINE_BYTES && std::str::from_utf8(line).is_err() {
                 return Err(invalid("too_large"));
@@ -423,16 +425,16 @@ impl Mapfile {
                     .iter()
                     .find_map(|h| rest.strip_prefix(h));
                 if let Some(v) = by {
-                    version = v.to_string();
+                    map.version = v.to_string();
                 }
                 // The identity headers are not best-effort: dropping a malformed one
                 // downgrades to "no identity", letting disc A's ranges apply to disc B.
                 if let Some(h) = rest.strip_prefix("freemkv-disc:") {
-                    disc_hash = Some(parse_disc_hash(h.trim()).ok_or_else(|| invalid("disc"))?);
+                    map.disc_hash = Some(parse_disc_hash(h.trim()).ok_or_else(|| invalid("disc"))?);
                 }
                 if let Some(h) = rest.strip_prefix("freemkv-vidfp:") {
                     let fp = libfreemkv::hex::parse_hex_fixed::<32>(h.trim());
-                    vidfp = Some(fp.ok_or_else(|| invalid("vidfp"))?);
+                    map.vidfp = Some(fp.ok_or_else(|| invalid("vidfp"))?);
                 }
                 if let Some(h) = rest.strip_prefix("freemkv-legacy-keyfp:") {
                     let fp = libfreemkv::hex::parse_hex_fixed::<8>(h.trim());
@@ -440,7 +442,7 @@ impl Mapfile {
                 }
                 parse_legacy_key_lines(rest, &mut legacy)?;
                 if let Some(r) = rest.strip_prefix("freemkv-raw:") {
-                    raw = Some(match r.trim() {
+                    map.raw = Some(match r.trim() {
                         "1" => true,
                         "0" => false,
                         _ => return Err(invalid("raw")),
@@ -448,7 +450,7 @@ impl Mapfile {
                 }
                 // A damaged count still says there were some: the image is not refused over it.
                 if let Some(n) = rest.strip_prefix("freemkv-blanked:") {
-                    blanked = n.trim().parse().unwrap_or(1);
+                    map.blanked = n.trim().parse().unwrap_or(1);
                 }
                 // Like the identity headers, a malformed scope is refused: dropping it
                 // would present a partial image as a whole-disc one.
@@ -460,7 +462,7 @@ impl Mapfile {
                     let Some(ranges) = parse_scope(sc.trim()) else {
                         return Err(invalid("scope"));
                     };
-                    scope = Some(ranges);
+                    map.scope = Some(ranges);
                 }
                 continue;
             }
@@ -536,38 +538,14 @@ impl Mapfile {
             cursor = e.pos.saturating_add(e.size);
             // Coalesced so a loaded map meets the maximal-run invariant `record()` relies on.
             push_coalesced(&mut filled, e);
-            if filled.len() + scope.as_ref().map_or(0, Vec::len) > cap {
+            if filled.len() + map.scope.as_ref().map_or(0, Vec::len) > cap {
                 return Err(invalid("too_large"));
             }
         }
-        let entries = filled;
-        let total_size = entries
-            .last()
-            .map(|e| e.pos.saturating_add(e.size))
-            .unwrap_or(0);
-        let stats = Self::compute_stats(&entries, total_size);
-        let map = Self {
-            path: path.to_path_buf(),
-            entries,
-            total_size,
-            version,
-            stats,
-            dirty: false,
-            last_flushed: Instant::now(),
-            disc_hash,
-            vidfp: vidfp.or(legacy.vidfp),
-            legacy_keyfps: legacy.keyfps,
-            scope,
-            raw,
-            blanked,
-            disowned: Arc::new(AtomicBool::new(false)),
-            unsynced: false,
-            listed_as: OnceLock::new(),
-            saved: Arc::default(),
-            damage_epoch: 0,
-            #[cfg(test)]
-            persists: 0,
-        };
+        map.cover(filled);
+        map.vidfp = map.vidfp.or(legacy.vidfp);
+        map.legacy_keyfps = legacy.keyfps;
+        map.last_flushed = Instant::now();
         map.note_saved();
         Ok(map)
     }
@@ -913,46 +891,28 @@ impl Mapfile {
         let lo = self.entries.partition_point(|e| run_end(e) < pos);
         let hi = self.entries.partition_point(|e| e.pos <= end);
         let window = &self.entries[lo..hi];
-        let mut pieces: Vec<MapEntry> = Vec::with_capacity(window.len().min(4) + 1);
-        let mut placed = false;
-        let new_run = MapEntry {
-            pos,
-            size: end - pos,
-            status,
-        };
-        for e in window {
-            let e_end = run_end(e);
-            if e_end <= pos {
-                pieces.push(e.clone());
-                continue;
-            }
-            if e.pos < pos {
-                pieces.push(MapEntry {
-                    pos: e.pos,
-                    size: pos - e.pos,
-                    status: e.status,
-                });
-            }
-            if e_end > end && !placed {
-                pieces.push(new_run.clone());
-                placed = true;
-            }
-            if e.pos >= end {
-                pieces.push(e.clone());
-            } else if e_end > end {
-                pieces.push(MapEntry {
-                    pos: end,
-                    size: e_end - end,
-                    status: e.status,
-                });
-            }
+        // The runs are sorted and disjoint: only the first can start before the new one, and
+        // only the last can end after it.
+        let mut merged: Vec<MapEntry> = Vec::with_capacity(3);
+        if let Some(e) = window.first().filter(|e| e.pos < pos) {
+            merged.push(MapEntry {
+                pos: e.pos,
+                size: pos - e.pos,
+                status: e.status,
+            });
         }
-        if !placed {
-            pieces.push(new_run);
-        }
-        let mut merged: Vec<MapEntry> = Vec::with_capacity(pieces.len());
-        for e in pieces {
-            push_coalesced(&mut merged, e);
+        let size = end - pos;
+        push_coalesced(&mut merged, MapEntry { pos, size, status });
+        if let Some(e) = window.last().filter(|e| run_end(e) > end) {
+            let from = e.pos.max(end);
+            push_coalesced(
+                &mut merged,
+                MapEntry {
+                    pos: from,
+                    size: run_end(e) - from,
+                    status: e.status,
+                },
+            );
         }
         // The window takes in touching neighbours, so compare only its damage runs.
         let is_damage = |e: &&MapEntry| damage_sector_statuses().contains(&e.status);
@@ -1079,25 +1039,22 @@ impl Mapfile {
             }
             Ok(())
         };
-        if let Err(e) = write_tmp(&tmp) {
-            // Do not leave the half-written tmp behind. Best-effort: if the
-            // failure was itself "cannot touch this directory", the remove will
-            // fail too, and the write error is the one worth reporting.
+        let landed = write_tmp(&tmp).and_then(|()| {
+            // Re-check: the tmp write may have hung past a disown. A disown landing after this
+            // check is still safe: the resumed owner's writes take the commit lock, so they land
+            // after this rename, never before it.
+            if self.disowned.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            fire_write_hook(&self.path, HookAt::PreRename);
+            std::fs::rename(&tmp, &self.path).map(|()| true)
+        });
+        if !matches!(landed, Ok(true)) {
+            // Do not leave the tmp behind. Best-effort: if the failure was itself "cannot touch
+            // this directory", the remove will fail too, and the first error is the one to report.
             let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        // Re-check: the tmp write may have hung past a disown. A disown landing after this
-        // check is still safe: the resumed owner's writes take the commit lock, so they land
-        // after this rename, never before it.
-        if self.disowned.load(Ordering::Acquire) {
-            let _ = std::fs::remove_file(&tmp);
-            return Ok(());
-        }
-        #[cfg(test)]
-        fire_write_hook(&self.path, HookAt::PreRename);
-        if let Err(e) = std::fs::rename(&tmp, &self.path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+            return landed.map(|_| ());
         }
         self.note_saved();
         // fsync the parent directory so the rename itself is durable — syncing the
