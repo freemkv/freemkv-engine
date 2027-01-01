@@ -231,29 +231,15 @@ pub(crate) fn copy_titled(
         let image = image_state(path, disc_size)?;
         let iso_len = image.len;
         let iso_is_intact = image.is_intact();
-        // Damage recorded and the image cut short: keep what it still holds, read the rest
-        // again. The map is saved first, so a crash here never calls the lost part read.
+        // Damage recorded and the image cut short: the resumed sweep keeps what it still holds
+        // and reads the rest again.
         if covers_disc
             && bad_bytes > 0
             && stats.bytes_nontried == 0
             && image.is_short()
             && iso_len >= 2048
         {
-            let kept = iso_len / 2048 * 2048;
-            tracing::warn!(
-                kept,
-                disc_size,
-                "copy dispatch: → sweep resume (the image was cut; reading its lost part again)"
-            );
-            map.record(kept, disc_size - kept, mapfile::SectorStatus::NonTried)
-                .map_err(Error::from)?;
-            map.flush().map_err(Error::from)?;
-            drop(map);
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .and_then(|f| f.set_len(disc_size))
-                .map_err(Error::from)?;
+            tracing::info!("copy dispatch: → sweep resume (the image was cut)");
             return sweep_internal(disc, reader, path, opts, true, halt, main_title);
         }
         // Fully attempted, but the image is gone or short (with no damage recorded, a longer
@@ -1097,7 +1083,7 @@ fn sweep_linked(
     let mut resume = opts.resume && mapfile_path.try_exists().map_err(Error::from)?;
     if resume {
         match mapfile::Mapfile::load(&mapfile_path) {
-            Ok(existing) => {
+            Ok(mut existing) => {
                 // Identity first, crucially BEFORE `stamp_identity` below: that stamps
                 // the current job's identity onto the mapfile, so checking after never fires.
                 if let Err(e) = mapfile::check_mapfile_identity(&existing, disc, opts.keys.as_ref())
@@ -1123,21 +1109,37 @@ fn sweep_linked(
                     );
                     resume = false;
                 } else {
-                    // Inconsistent-resume guard: mapfile claims progress but the ISO is
-                    // missing/short (deleted, truncated, or a stat error misread as 0).
-                    // Producer only re-reads NonTried, so downgrade to a fresh sweep.
-                    let image = image_state(path, existing.total_size())?;
-                    let iso_len = image.len;
-                    let claims_progress = existing.stats().bytes_pending != existing.total_size();
+                    // The map claims progress the image no longer holds. The producer only re-reads
+                    // NonTried, so the lost part becomes NonTried; with no sector left, start over.
+                    let total = existing.total_size();
+                    let image = image_state(path, total)?;
+                    let claims_progress = existing.stats().bytes_nontried != total;
                     if image.is_short() && claims_progress {
-                        tracing::info!(
-                            "sweep: mapfile claims prior progress (pending {} of {}) but the ISO is {} of {} bytes; forcing fresh sweep",
-                            existing.stats().bytes_pending,
-                            existing.total_size(),
-                            iso_len,
-                            existing.total_size(),
-                        );
-                        resume = false;
+                        let kept = image.len / 2048 * 2048;
+                        if kept == 0 {
+                            tracing::info!(
+                                "sweep: mapfile claims prior progress but the ISO is {} of {total} bytes; forcing fresh sweep",
+                                image.len,
+                            );
+                            resume = false;
+                        } else {
+                            tracing::warn!(
+                                kept,
+                                total,
+                                "sweep: the image was cut; reading its lost part again"
+                            );
+                            // Saved before the image grows back, so a crash or a failed resize
+                            // never leaves the lost part called read.
+                            existing
+                                .record(kept, total - kept, mapfile::SectorStatus::NonTried)
+                                .map_err(Error::from)?;
+                            existing.flush().map_err(Error::from)?;
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .open(path)
+                                .and_then(|f| f.set_len(total))
+                                .map_err(Error::from)?;
+                        }
                     }
                 }
             }
