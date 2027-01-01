@@ -114,6 +114,7 @@ jobs:
       # stable makes new-lint debt a BLOCKING gate the pinned version would hide.
       # The MSRV pin is installed second so it stays the default (fmt uses it
       # implicitly); clippy is invoked explicitly with `+stable`.
+      - uses: ./freemkv-engine/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -145,6 +146,7 @@ jobs:
           self: freemkv-engine
           checkout: libfreemkv freemkv-keysources freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-unlock
+      - uses: ./freemkv-engine/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
@@ -206,6 +208,7 @@ jobs:
           self: freemkv-engine
           checkout: libfreemkv freemkv-keysources freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-unlock
+      - uses: ./freemkv-engine/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
@@ -300,6 +303,7 @@ jobs:
           self: freemkv-engine
           checkout: libfreemkv freemkv-keysources freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-unlock
+      - uses: ./freemkv-engine/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
