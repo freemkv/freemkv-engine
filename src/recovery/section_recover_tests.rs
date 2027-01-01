@@ -2042,3 +2042,21 @@ fn a_warm_up_sector_no_key_opens_does_not_end_the_chain() {
         assert_eq!(above, (HandlerOutcome::Remaining, false), "{}", err());
     }
 }
+
+#[test]
+fn a_warm_up_read_still_ends_the_chain_on_other_faults() {
+    let params = ReadParams::fast();
+    let prime =
+        |set, err: fn() -> Error| run_refused(&mut CachePrime { params }, set, &[], 15, err);
+    let ended = prime((16, 1), || Error::SourceTerminated);
+    assert_eq!(ended, (HandlerOutcome::Fatal, true));
+    let bus = prime((16, 1), || Error::ScsiError {
+        opcode: libfreemkv::scsi::SCSI_READ_10,
+        status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+        sense: None,
+    });
+    assert_eq!(bus.0, HandlerOutcome::TransportFault);
+    // A sector that is itself being recovered is a real read.
+    let bad = prime((15, 2), || Error::DecryptFailed);
+    assert_eq!(bad, (HandlerOutcome::Fatal, true));
+}
