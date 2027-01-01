@@ -558,6 +558,7 @@ pub(crate) fn with_mux_watcher_for<T>(
             // The engine's ONE speed/ETA derivation for the mux stage. Owned by
             // this single watcher thread, so a plain `mut` — no lock needed.
             let mut speed = crate::speed::SpeedEstimator::new();
+            speed.set_between_files(true);
             let mut last_tick = None;
             loop {
                 // Read `done` BEFORE draining (Acquire pairs with SignalDone's Release): once

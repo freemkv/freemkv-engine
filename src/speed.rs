@@ -29,6 +29,10 @@ const ETA_WARMUP_SECS: f64 = 10.0;
 // measurement artefact (clock jitter, mapfile replay) to drop rather than display.
 const MAX_PLAUSIBLE_MBS: f64 = 1024.0;
 
+// The same cap for a pass between files: above any one NVMe drive (PCIe 5.0 x4 carries under
+// 16 GB/s), and still below the artefact of two samples microseconds apart.
+const MAX_FILE_MBS: f64 = 16.0 * 1024.0;
+
 /// Compute the appropriate sliding-window size for the displayed speed given
 /// how long the pass has been running. See [`STATIC_PHASE_SECS`] for the curve.
 ///
@@ -67,6 +71,8 @@ pub struct SpeedEstimator {
     /// bursty patch passes, so a fast-capture burst shows up fast instead of
     /// being diluted over a minute. The steady sweep leaves this false.
     responsive: bool,
+    /// Highest rate reported, in MiB/s.
+    max_mbs: f64,
 }
 
 impl SpeedEstimator {
@@ -75,6 +81,7 @@ impl SpeedEstimator {
             samples: VecDeque::with_capacity(16),
             pass_start: None,
             responsive: false,
+            max_mbs: MAX_PLAUSIBLE_MBS,
         }
     }
 
@@ -82,6 +89,15 @@ impl SpeedEstimator {
     /// passes where the steady growing window would dilute a recovery burst.
     pub fn set_responsive(&mut self, responsive: bool) {
         self.responsive = responsive;
+    }
+
+    // A pass whose bytes move between files (mux, copy, extract), not off an optical drive.
+    pub(crate) fn set_between_files(&mut self, files: bool) {
+        self.max_mbs = if files {
+            MAX_FILE_MBS
+        } else {
+            MAX_PLAUSIBLE_MBS
+        };
     }
 
     /// Feed a fresh sample; returns the windowed **display** speed in MiB/s (2^20 bytes).
@@ -136,7 +152,7 @@ impl SpeedEstimator {
         }
         let bytes = newest_b.saturating_sub(oldest_b);
         let mbs = bytes as f64 / BYTES_PER_MIB / dt;
-        mbs.min(MAX_PLAUSIBLE_MBS)
+        mbs.min(self.max_mbs)
     }
 
     /// Long-average rate for **ETA**, in MiB/s: bytes ripped this pass divided by
@@ -161,7 +177,7 @@ impl SpeedEstimator {
             return display_speed;
         }
         let mbs = bytes as f64 / BYTES_PER_MIB / elapsed;
-        mbs.min(MAX_PLAUSIBLE_MBS)
+        mbs.min(self.max_mbs)
     }
 
     /// Convenience for front-ends that just want one agreed answer: feed a

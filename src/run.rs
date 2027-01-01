@@ -147,6 +147,12 @@ impl ProgressBridge<'_> {
                 libfreemkv::progress::PassKind::Scrape { .. }
                     | libfreemkv::progress::PassKind::Trim { .. }
             ));
+            speed.set_between_files(!matches!(
+                p.kind,
+                libfreemkv::progress::PassKind::Sweep
+                    | libfreemkv::progress::PassKind::Scrape { .. }
+                    | libfreemkv::progress::PassKind::Trim { .. }
+            ));
             speed.sample_at(now, p.work_done, p.work_total)
         };
         let progress = Progress {
