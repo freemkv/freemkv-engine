@@ -164,7 +164,7 @@ fn apply(
     {
         // The undo stays if the rollback itself fails; the next run settles it.
         if let Err(back) = rollback(path, &records).and_then(|()| remove_undo(&undo)) {
-            tracing::error!(target: "freemkv::udf", error = %back, "decrypted-name rollback failed; undo kept for the next run");
+            tracing::error!(target: "freemkv::udf", error = %back, "decrypted-name rollback failed; the image may be partly renamed until the next run settles the kept undo");
         }
         return Err(e);
     }
@@ -211,9 +211,10 @@ fn write_and_verify(
 /// How far [`settle_names_undo`] got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Settled {
-    /// No undo left to act on.
+    /// Nothing is owed to the image (a dropped undo that could not be deleted may remain).
     Done,
-    /// The original bytes are back; a mirror sector's status reset is still owed (undo kept).
+    /// The original bytes are back, but the undo is kept: resetting a mirror sector's status, or
+    /// deleting the undo, failed.
     StatusOwed,
     /// The undo is kept with these sectors not rolled back.
     Unrestored(Vec<u32>),
@@ -262,6 +263,7 @@ pub(crate) fn settle_names_undo(path: &Path) -> Settled {
         }
         Ok(m) => Some(m.len()),
     };
+    let mut rolled_back = false;
     if len != Some(image_len) {
         tracing::warn!(target: "freemkv::udf", "dropping a decrypted-name undo whose image changed");
     } else if state == PENDING {
@@ -289,6 +291,7 @@ pub(crate) fn settle_names_undo(path: &Path) -> Settled {
                     failed("reset status", &e);
                     return Settled::StatusOwed;
                 }
+                rolled_back = true;
             }
         }
     }
@@ -296,7 +299,7 @@ pub(crate) fn settle_names_undo(path: &Path) -> Settled {
         Ok(()) => Settled::Done,
         Err(e) => {
             failed("remove", &e);
-            if state == PENDING {
+            if rolled_back {
                 Settled::StatusOwed
             } else {
                 Settled::Done
