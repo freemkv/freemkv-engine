@@ -1913,3 +1913,19 @@ fn a_repeated_legacy_key_is_kept_once_in_order() {
         &[key_fingerprint(&[0x0a; 16]), key_fingerprint(&[0x0b; 16])]
     );
 }
+
+#[test]
+fn parse_number_reads_c_integers() {
+    for (text, want) in [
+        ("0x10", 16),
+        ("0X10", 16),
+        ("10", 10),
+        ("010", 8),
+        ("0", 0),
+        ("F", 15),
+    ] {
+        assert_eq!(parse_number(text).unwrap(), want, "{text}");
+    }
+    let e = parse_number("0xzz").unwrap_err();
+    assert_eq!(invalid_kind(&e), Some("hex"));
+}

@@ -404,7 +404,7 @@ impl Mapfile {
                 saw_current_line = true;
                 // Discriminate by ddrescue's line shape, not a `0x`-prefix heuristic
                 // (that dropped a data line whose size lacked `0x`). A current line's
-                // 2nd field is a single status char; a data line's is the hex size.
+                // 2nd field is a single status char; a data line's is the size.
                 let fields: Vec<&str> = t.split_whitespace().collect();
                 if is_current_line(&fields) {
                     continue;
@@ -422,8 +422,8 @@ impl Mapfile {
             if fields.len() > 3 {
                 return Err(invalid("long_line"));
             }
-            let pos = parse_hex(fields[0])?;
-            let size = parse_hex(fields[1])?;
+            let pos = parse_number(fields[0])?;
+            let size = parse_number(fields[1])?;
             // Reject pos+size overflow up front: downstream overlap/coalesce/next_with
             // code adds pos+size freely, and a crafted line would otherwise panic
             // (debug) or wrap to a tiny range (release), corrupting stats/resume.
@@ -1313,6 +1313,19 @@ fn push_coalesced(out: &mut Vec<MapEntry>, e: MapEntry) {
         return;
     }
     out.push(e);
+}
+
+// A data line's number as C reads it: `0x` hex, a leading `0` octal, else decimal. One that
+// is none of these (`F`) is taken as hex, so a hand-written hex file still loads.
+fn parse_number(s: &str) -> io::Result<u64> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).map_err(|_| invalid("hex"));
+    }
+    let c = match s.strip_prefix('0') {
+        Some(octal) if !octal.is_empty() => u64::from_str_radix(octal, 8),
+        _ => s.parse(),
+    };
+    c.or_else(|_| parse_hex(s))
 }
 
 fn parse_hex(s: &str) -> io::Result<u64> {
