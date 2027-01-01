@@ -155,6 +155,11 @@ fn hits(rel: &str, src: &str) -> Vec<(usize, &'static str)> {
             "legacy_lines_become_fingerprints_on_first_write",
         ]
         .contains(&n),
+        "src/recovery/mapfile_tests.rs" => [
+            "many_legacy_key_lines_load_in_linear_time",
+            "a_repeated_legacy_key_is_kept_once_in_order",
+        ]
+        .contains(&n),
         "tests/recovery_copy_dispatch.rs" => n.starts_with("the_mapfile_header_"),
         _ => false,
     });
