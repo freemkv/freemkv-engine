@@ -480,10 +480,13 @@ fn norm(s: &str) -> String {
     spaced.replace(" 3 d ", " 3d ").trim().to_string()
 }
 
+// The apostrophes a title may carry.
+const APOSTROPHES: [char; 4] = ['\'', '\u{2018}', '\u{2019}', '\u{02BC}'];
+
 // Whether `a` and `b` are one title. A label has no apostrophe: "Schindler's" is SCHINDLERS
 // there, or SCHINDLER_S.
 fn same_title(a: &str, b: &str) -> bool {
-    let joined = |s: &str| norm(&s.replace(['\'', '\u{2018}', '\u{2019}', '\u{02BC}'], ""));
+    let joined = |s: &str| norm(&s.replace(APOSTROPHES, ""));
     norm(a) == norm(b) || joined(a) == joined(b)
 }
 
@@ -1037,7 +1040,7 @@ fn is_known_junk(tok: &str) -> bool {
     if is_roman_numeral(&low) {
         return false;
     }
-    if EDITION_WORDS.contains(&low.as_str())
+    if EDITION_WORDS.contains(&low.replace(APOSTROPHES, "").as_str())
         || REGION_WORDS.contains(&low.as_str())
         || FORMAT_WORDS.contains(&low.as_str())
     {
@@ -1092,9 +1095,12 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
     let hyphen_3d = label
         .split(|c: char| c == '_' || c.is_whitespace())
         .any(|word| bare(word).eq_ignore_ascii_case("3-d"));
-    let is_junk = |tok: &str| match sure && caps_label {
-        true => is_known_junk(tok),
-        false => is_trailing_junk(tok),
+    let is_junk = |tok: &str| {
+        let word = bare(tok);
+        // "(US)" tells two shows of one name apart, and "Us?" ends a title: only a guess.
+        let guess = word != tok && REGION_WORDS.contains(&word.to_lowercase().as_str());
+        (is_known_junk(word) && !(sure && guess))
+            || (!(sure && caps_label) && is_trailing_junk(tok))
     };
     let mut variants: Vec<String> = Vec::new();
     let mut end = toks.len();
@@ -1148,14 +1154,19 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
             && kept > 2
             && bare(toks[kept - 2]) == "3"
             && bare(last).eq_ignore_ascii_case("d");
+        // "DIRECTOR_S_CUT": a volume label has no apostrophe, so the "S" is a token of its own.
+        let is_possessive = kept > 2
+            && bare(last).eq_ignore_ascii_case("s")
+            && EDITION_WORDS
+                .contains(&format!("{}s", bare(toks[kept - 2]).to_lowercase()).as_str());
         if kept == 1
             || titles_own
-            || !(is_3d || is_junk(last))
+            || !(is_3d || is_possessive || is_junk(last))
             || variants.len() >= MAX_QUERY_VARIANTS
         {
             break;
         }
-        end = kept - if is_3d { 2 } else { 1 };
+        end = kept - if is_3d || is_possessive { 2 } else { 1 };
     }
     variants
 }
