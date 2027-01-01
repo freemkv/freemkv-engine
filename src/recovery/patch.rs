@@ -1284,6 +1284,18 @@ pub fn bytes_bad_in_title_from_mapfile(
     // front-end asking "how much of the main title is still bad" must count
     // the unread remainder too, or an interrupted rip reports as clean.
     let bad_ranges = map.ranges_with(&mapfile::bad_sector_statuses());
+    // No extents to place the damage in (a failed clip mapping): all of it may be the title's.
+    if title.extents.is_empty() {
+        let bad = match map.scope() {
+            Some(scope) => mapfile::intersect(&bad_ranges, scope),
+            None => bad_ranges,
+        };
+        let bad: u64 = bad.iter().map(|r| r.1).sum();
+        return match title.size_bytes {
+            0 => bad,
+            size => bad.min(size),
+        };
+    }
     bytes_bad_in_title(title, &bad_ranges)
 }
 
