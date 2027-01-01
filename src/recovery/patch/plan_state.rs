@@ -93,26 +93,7 @@ impl SubRanges {
         if len == 0 {
             return;
         }
-        let rend = pos + len;
-        let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.ranges.len() + 1);
-        for &(rp, rl) in &self.ranges {
-            let re = rp + rl;
-            // Disjoint: keep whole.
-            if rend <= rp || pos >= re {
-                out.push((rp, rl));
-                continue;
-            }
-            // Left remainder [rp, pos).
-            if pos > rp {
-                out.push((rp, pos - rp));
-            }
-            // Right remainder [rend, re).
-            if rend < re {
-                out.push((rend, re - rend));
-            }
-            // Otherwise the overlap consumed this whole sub-range.
-        }
-        self.ranges = out;
+        self.ranges = mapfile::subtract(&self.ranges, &[(pos, len)]);
     }
 }
 
