@@ -318,3 +318,28 @@ fn every_kept_key_service_failure_rebuilds_as_itself() {
         assert_eq!(back.key_service_failure().map(|k| k.code()), Some(e.code()));
     }
 }
+
+// A BD/UHD key file read whole decides: a copy the sweep left unread does not hand the
+// verdict to the sidecar.
+#[test]
+fn an_unread_copy_of_a_read_bd_key_file_does_not_count_as_unread() {
+    use libfreemkv::SectorSource;
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("disc");
+    fx.write_folder(&folder);
+    std::fs::create_dir_all(folder.join("AACS/DUPLICATE")).unwrap();
+    let copy = folder.join("AACS/DUPLICATE/Unit_Key_RO.inf");
+    std::fs::copy(folder.join("AACS/Unit_Key_RO.inf"), copy).unwrap();
+    let mut r = libfreemkv::DirImage::open(&folder).unwrap();
+    let total = r.capacity_sectors() as u64 * 2048;
+    let fs = libfreemkv::read_filesystem(&mut r).unwrap();
+    let (lba, _) = fs
+        .file_extents(&mut r, "/AACS/DUPLICATE/Unit_Key_RO.inf")
+        .unwrap()[0];
+    let mut map = Mapfile::create(&dir.path().join("m.mapfile"), total, "t").unwrap();
+    map.record(0, total, crate::SectorStatus::Finished).unwrap();
+    map.record(lba as u64 * 2048, 2048, crate::SectorStatus::NonTrimmed)
+        .unwrap();
+    assert!(!key_file_unread(Some(&map), Some(&fs), &mut r).unwrap());
+}
