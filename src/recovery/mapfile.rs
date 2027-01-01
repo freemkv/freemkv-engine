@@ -21,7 +21,7 @@
 //! Status chars: `?` non-tried · `*` non-trimmed · `/` non-scraped · `-` unreadable · `+` finished.
 //!
 //! Persisted to disk in time-batched intervals: see [`Mapfile`] for the flush policy. Sweep and
-//! patch set their own, longer one (`IMAGE_PERSIST_INTERVAL` in `recovery/mod.rs`).
+//! patch set their own, longer one (`IMAGE_PERSIST_INTERVAL` in `recovery/pipeline.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
