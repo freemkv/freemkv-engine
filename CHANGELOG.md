@@ -21,6 +21,13 @@ project follows semantic versioning.
 - Titles without Latin letters no longer share one `untitled` library path: the TMDB id, or for films the file's name, tells them apart. Such episode names are left out instead of shown as `untitled`.
 - Windows device names (`Con`, `Nul`, `Com1`) get an underscore in library names.
 - Episode suggestions are faster on discs with hundreds of long playlists.
+- A staged MKV rip over a partly copied whole-disc image is reported complete once everything it needs is read. The part of the disc it does not need no longer counts as pending or as damage.
+- A fresh rip that lost the drive before it had replaced an earlier image starts fresh again on the retry, instead of resuming the old image and reporting it as the new rip.
+- Playback loss above the allowed seconds stops a multi-title rip even when another selected title's loss cannot be timed.
+- A rip refused because its damage record could not be read or saved is rated Serious, not Clean.
+- A missing decryption key found in a retry pass fails the rip with its own error (E7022, E7032) under `OnPatchFailure::Finish` too, and the sectors stay retryable instead of being written off as damage.
+- A Stop pressed just before a retry pass starts reading ends the rip as stopped, with the counts of the finished passes, not as a failed pass.
+- `resume_sweep: Some(false)` is honoured with `max_passes: 0`: the disc is read again.
 
 ## [1.8.15] — 2026-12-30
 
