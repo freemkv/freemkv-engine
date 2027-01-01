@@ -371,8 +371,9 @@ let outcome = mux_image_titles(&opened, &plan, &|idx| dest_url(idx), &sink);
 // RipOutcome::Ok { titles_written } (0 written is NOT a rip) | NoKey | Failed { .. } | Halted
 ```
 
-`OpenImageOptions::resolve(sources)` resolves keys here instead of taking a set;
-`KeyInput::Seeded` tops up a set that left forensic keys pending. An app that
+With `known(set)` and no `scope`, the image is opened for the titles the set was
+resolved over. `OpenImageOptions::resolve(sources)` resolves keys here instead of
+taking a set; `KeyInput::Seeded` tops up a set that left forensic keys pending. An app that
 shows an image before it rips it keeps an `ImageScan::scan(&src, None)`: its
 `open(opts)` scans the image again only when the file may have changed or the
 kept scan met a read error (a folder is always scanned again, as is a file on a

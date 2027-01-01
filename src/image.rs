@@ -59,7 +59,8 @@ pub enum KeyInput {
     Resolve(KeySourceFactory),
     /// A set the caller already holds (the drive's up-front set, FMTS forensic keys
     /// included): used as-is, with no key-service call. Anything it does not cover refuses
-    /// (E7022, or E7026 for Pending forensic keys).
+    /// (E7022), and so does a scope that reads the forensic clip while its keys are Pending
+    /// (E7026).
     Known(KeyRing),
     /// Use the set, and ask the sources only for what it does not cover (e.g. the forensic
     /// anchor it left Pending), with its in-memory VID. A set that covers the scope but holds no
@@ -85,10 +86,10 @@ pub struct OpenImageOptions {
     /// (J14); a raw reader is opened and checked for capacity and disc hash. A `dir://`
     /// folder is always scanned, so a disc given with one is refused (E7013, caller bug).
     pub disc: Option<libfreemkv::Disc>,
-    /// What the rip decrypts; `None` = `Titles([0])` (the MainMovie pick with every audio
-    /// kept, which is always title 0; nothing on a disc with no titles). A caller that picks
-    /// another title (e.g. by audio language) names it here, or a later mux of it asks the
-    /// key sources again.
+    /// What the rip decrypts. `None`: with [`KeyInput::Known`], all the set was resolved over;
+    /// else `Titles([0])` (the MainMovie pick with every audio kept, which is always title 0;
+    /// nothing on a disc with no titles). A caller that picks another title (e.g. by audio
+    /// language) names it here, or a later mux of it asks the key sources again.
     pub scope: Option<KeyScope>,
     /// An in-memory VID from a drive scan (KU §4.2), checked against the sidecar `vidfp`.
     pub vid: Option<[u8; 16]>,
@@ -452,7 +453,10 @@ fn key(
         vid_in_hand,
         halt,
     } = probed;
-    let scope = scope.unwrap_or_else(|| KeyScope::Titles(crate::keys::main_scope(&disc)));
+    let scope = scope.unwrap_or_else(|| match &keys {
+        KeyInput::Known(set) => held_scope(&disc, set),
+        _ => KeyScope::Titles(crate::keys::main_scope(&disc)),
+    });
     let scope_log = format!("{scope:?}");
     let halt = halt.as_ref();
     let (set, sources, trace) = match keys {
@@ -915,14 +919,29 @@ fn identity_ok(map: &Mapfile, identity: &DiscIdentity) -> crate::Result<()> {
     })
 }
 
+// What a `Known` set opens for when the caller names no scope: all it was resolved over, as no
+// request can add to it. One without AACS keys "covers" everything, and one may cover no title:
+// both get the default, which `known` then judges.
+fn held_scope(disc: &libfreemkv::Disc, set: &KeyRing) -> KeyScope {
+    if set.is_aacs() {
+        if set.covers(&KeyScope::WholeDisc) {
+            return KeyScope::WholeDisc;
+        }
+        let titles: Vec<usize> = (0..disc.titles.len())
+            .filter(|&t| set.covers(&KeyScope::Titles(vec![t])))
+            .collect();
+        if !titles.is_empty() {
+            return KeyScope::Titles(titles);
+        }
+    }
+    KeyScope::Titles(crate::keys::main_scope(disc))
+}
+
 // KU §3.2 `Known`: the set as-is; what it does not cover refuses, with no request.
 fn known(disc: &libfreemkv::Disc, set: KeyRing, scope: &KeyScope) -> crate::Result<KeyRing> {
     if !set.is_for(&disc.media_id()) {
         tracing::error!(target: "freemkv::keys", "a Known key set for another disc (caller bug)");
         return Err(Error::DecryptFailed);
-    }
-    if set.forensic_pending() {
-        return Err(Error::FmtsKeyMissing);
     }
     if !scope_keyed(&set, disc, scope) {
         return Err(Error::NoDiscKey {
@@ -930,6 +949,10 @@ fn known(disc: &libfreemkv::Disc, set: KeyRing, scope: &KeyScope) -> crate::Resu
                 libfreemkv::hex::strip_hex_prefix(h).to_string()
             }),
         });
+    }
+    // As preflight and the readers judge it: only content in the forensic clip needs those keys.
+    if set.forensic_pending() {
+        libfreemkv::keys::check_decryptable(disc, false, Some(&set), scope)?;
     }
     Ok(set)
 }
