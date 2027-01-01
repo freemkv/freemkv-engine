@@ -10,9 +10,17 @@ fn title_segment(meta: &MediaMetadata) -> Option<String> {
         .or_else(|| (meta.tmdb_id > 0).then(|| format!("{SAFE_FALLBACK} tmdb-{}", meta.tmdb_id)))
 }
 
+// A whole name without periods or spaces at its end, which Windows and SMB clients cannot use.
+// Never empty: a sanitized name starts with another character.
+fn without_end_period(mut name: String) -> String {
+    let len = name.trim_end_matches(['.', ' ']).len();
+    name.truncate(len);
+    name
+}
+
 fn with_year(title: String, year: u16) -> String {
     match year {
-        0 => title,
+        0 => without_end_period(title),
         year => format!("{title} ({year})"),
     }
 }
@@ -29,7 +37,8 @@ fn split_extension(leaf: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// `Title (Year)`, sanitized; the year only when known. Movie and show folders use it.
+/// `Title (Year)`, sanitized; the year only when known, and never a period at the end.
+/// Movie and show folders use it.
 /// A title with no ASCII letter or digit is `untitled tmdb-<id>`, or plain `untitled` without an
 /// id ([`relative_path`] then names a film by its leaf).
 pub fn title_with_year(meta: &MediaMetadata) -> String {
@@ -49,7 +58,7 @@ pub fn relative_path(meta: &MediaMetadata, leaf: &str) -> PathBuf {
     let (stem, ext) = split_extension(leaf);
     let safe_leaf = match ext {
         Some(ext) => format!("{}.{ext}", sanitize_display(stem)),
-        None => sanitize_display(leaf),
+        None => without_end_period(sanitize_display(leaf)),
     };
     if meta.title.trim().is_empty() {
         return PathBuf::from(safe_leaf);
