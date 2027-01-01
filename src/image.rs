@@ -131,8 +131,8 @@ pub struct OpenedImage {
     pub reader: Box<dyn libfreemkv::SectorSource>,
     /// The rip's up-front key set: memory only, never written (KU §2.1).
     pub keys: KeyRing,
-    /// The sources, kept only for [`crate::mux_image_titles`]' one scope top-up before its
-    /// first output byte; `None` for [`KeyInput::Known`].
+    /// The sources, kept only for the one key top-up before the first output byte, of
+    /// [`crate::mux_image_titles`] or of a remux; `None` for [`KeyInput::Known`].
     pub sources: Option<KeySourceFactory>,
     /// The disc came from the caller, given or in an unchanged image's [`crate::ImageScan`];
     /// the image was not scanned.

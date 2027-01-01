@@ -637,8 +637,8 @@ fn build_keyspec(credentials: Option<libfreemkv::DriveCredentials>) -> libfreemk
     }
 }
 
-// `raw_copy` scans past an unreadable AACS key file (E7031 recorded, keys refused);
-// only a copy that never decrypts may set it.
+// `raw_copy` is handed on but changes nothing in the scan: an unreadable AACS key file never
+// fails it (E7031 is recorded and keys are refused later).
 fn scan_options(raw_copy: bool) -> libfreemkv::ScanOptions {
     libfreemkv::ScanOptions {
         raw_copy,
@@ -649,8 +649,9 @@ fn scan_options(raw_copy: bool) -> libfreemkv::ScanOptions {
 /// Open a live optical drive, scan the disc, then lock its tray, with NO key call (KU §3.2):
 /// the scan's in-memory VID and titles, for [`crate::keys::resolve_for_rip`] (one resolve
 /// per rip), a raw copy (no key at all), or an image mux that needs the disc's VID (E7034).
-/// `raw_copy`: pass `true` only for a raw (never-decrypting) disc→ISO copy, matching the
-/// CLI's `--raw`.
+/// `raw_copy`: pass `true` for a raw (never-decrypting) disc→ISO copy. It has no effect on the
+/// scan: an unreadable AACS key file never fails it, only records E7031 in `Disc::aacs_error`,
+/// and a decrypting rip is refused at its key step.
 pub fn open_scan(
     target: libfreemkv::DeviceTarget,
     credentials: Option<libfreemkv::DriveCredentials>,

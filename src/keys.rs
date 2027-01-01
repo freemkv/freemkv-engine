@@ -194,8 +194,9 @@ fn is_not_found(e: &libfreemkv::Error) -> bool {
 /// The keys for a loose Blu-ray clip (`m2ts://`), looked up the only way a loose file allows:
 /// walk up to its disc folder ([`libfreemkv::disc_root_of`]), scan it, and resolve once over
 /// the titles that play the clip (every title when none names it, so an unrelated keyless
-/// title can then refuse it). `Ok(None)`: no readable disc
-/// structure or no AACS, so the clip reads keyless and an encrypted one refuses (E7022).
+/// title can then refuse it). `Ok(None)`: no readable disc structure, no AACS, or an AACS disc
+/// whose key file cannot be read (an OS read error is logged as a warning). The clip then
+/// reads keyless, and an encrypted one refuses (E7022).
 pub fn resolve_loose_clip(
     clip: &std::path::Path,
     sources: &libfreemkv::KeySourceFactory,

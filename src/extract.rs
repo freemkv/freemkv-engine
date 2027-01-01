@@ -22,8 +22,9 @@ pub fn extract_tree(
 }
 
 /// Extract `disc`'s decrypted UDF file tree to `dest`, reading every AACS file through
-/// `keys` (a `WholeDisc` set). An AACS disc with no set is refused (E7022); a readable unit
-/// no held key opens stops the run (E7032).
+/// `keys` (a `WholeDisc` set). An AACS disc with no set is refused (E7022). A readable unit
+/// no held key opens does not stop the run: it is written as zeros and counted in
+/// `bytes_unreadable`, and `complete` is false.
 ///
 /// Without `force` a non-empty `dest` is refused. `sink` gets the whole tree's bytes as
 /// [`Sink::progress`] (pass `"extract"`); its [`Sink::should_cancel`] can stop mid-file,

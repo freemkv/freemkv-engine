@@ -26,10 +26,9 @@ pub struct DriveCapture {
     /// READ_BUFFER 0xB0 @0x500000 — high vendor "state" window, captured BEFORE
     /// the knock (Renesas signature only).
     pub rb_b0_500000: Option<Vec<u8>>,
-    /// WRITE_BUFFER 0x41 @0xA5AAAA — the payload-less vendor "knock". Issued
-    /// UNCONDITIONALLY here as the before/after diagnostic — NOT gated on the open
-    /// read failing — so its effect on both windows can be observed. `Some(empty)`
-    /// on GOOD status.
+    /// WRITE_BUFFER 0x41 @0xA5AAAA — the payload-less vendor "knock" (Renesas signature only:
+    /// no other drive is sent it). Sent whether or not the window reads before it failed, so
+    /// its effect on both windows can be observed. `Some(empty)` on GOOD status.
     pub wb_41: Option<Vec<u8>>,
     /// READ_BUFFER 0xB0 @0x04 re-read AFTER the knock. Diff against `rb_b0_04`.
     pub rb_b0_04_postknock: Option<Vec<u8>>,

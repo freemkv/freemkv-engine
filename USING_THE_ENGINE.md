@@ -406,7 +406,8 @@ let mut reader = session.take_reader();   // Option<Box<dyn SectorSource>>
 `disc.titles` is your tree source. Each `DiscTitle` carries the video/audio/
 subtitle streams and metadata (codec, resolution, duration, size) — the Info
 panel fields. All `Disc` fields are public. Pass `raw_copy = true` to
-`open_scan_from` only for a raw (never-decrypting) disc→ISO copy.
+`open_scan_from` for a raw (never-decrypting) disc→ISO copy; it has no effect on the
+scan, which never fails on an unreadable AACS key file.
 
 A drive that no firmware unlocker opens needs a host certificate to read an AACS disc.
 The scan asks the key sources for one, in the configured order, and asks the next source

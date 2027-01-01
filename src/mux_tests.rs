@@ -522,7 +522,7 @@ fn build_keyspec_forwards_the_caller_credentials() {
     );
 }
 
-// The GUI raw disc→ISO copy must scan like the CLI `--raw`: on past an unreadable key file.
+// The caller's `raw_copy` is handed on as given, though the scan no longer depends on it.
 #[test]
 fn raw_copy_reaches_the_scan_options() {
     assert!(
@@ -531,7 +531,7 @@ fn raw_copy_reaches_the_scan_options() {
     );
     assert!(
         !scan_options(false).raw_copy,
-        "a decrypting rip keeps the fatal E7031"
+        "a decrypting rip is not marked raw"
     );
 
     // `session.scan` needs a live drive, so pin the source instead: the value
