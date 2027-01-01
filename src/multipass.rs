@@ -480,6 +480,18 @@ fn interrupted_severity(damaged_bytes: u64, pending_bytes: u64) -> crate::Damage
     measured
 }
 
+// The severity of a run that stopped early: its unreadable, retryable and undecryptable bytes.
+fn stopped_severity(
+    halt: &crate::EngineHalt<'_>,
+    unreadable_bytes: u64,
+    pending_bytes: u64,
+) -> crate::DamageSeverity {
+    let damaged = unreadable_bytes
+        .saturating_add(halt.retryable())
+        .saturating_add(halt.blanked_bytes());
+    interrupted_severity(damaged, pending_bytes)
+}
+
 // The loss figure for a run that stopped before the gate measured it: genuinely 0.0 only when
 // nothing is unreadable or pending, else NaN (unmeasured), as single-pass reports it.
 fn interrupted_lost_ms(unreadable_bytes: u64, pending_bytes: u64) -> f64 {
@@ -934,11 +946,11 @@ fn milestone(sink: &dyn Sink, e: RecoveryEvent<'_>) {
 // promoted, and a resume tries it again.
 fn wedged_result(
     sink: &dyn Sink,
+    halt: &crate::EngineHalt<'_>,
     passes: u32,
     good_bytes: u64,
     unreadable_bytes: u64,
     pending_bytes: u64,
-    retryable_bytes: u64,
 ) -> MultipassResult {
     sink.log(
         Level::Warn,
@@ -950,9 +962,12 @@ fn wedged_result(
         unreadable_bytes,
         pending_bytes,
         good_bytes,
-        main_lost_ms: interrupted_lost_ms(unreadable_bytes, pending_bytes),
-        lost_bytes: unreadable_bytes + retryable_bytes,
-        severity: interrupted_severity(unreadable_bytes + retryable_bytes, pending_bytes),
+        main_lost_ms: interrupted_lost_ms(
+            unreadable_bytes.saturating_add(halt.blanked_bytes()),
+            pending_bytes,
+        ),
+        lost_bytes: unreadable_bytes + halt.retryable(),
+        severity: stopped_severity(halt, unreadable_bytes, pending_bytes),
         passes,
         aborted_for_loss: false,
         halted: false,
@@ -1340,11 +1355,11 @@ pub(crate) fn recover(
                     halt.mark_wedged();
                     return Ok(wedged_result(
                         sink,
+                        halt,
                         passes,
                         last_good,
                         last_unreadable,
                         last_pending,
-                        halt.retryable(),
                     ));
                 }
                 Err(e)
@@ -1396,11 +1411,11 @@ pub(crate) fn recover(
             if exit == PassExit::Wedged && opts.after_wedge == AfterWedge::Stop {
                 return Ok(wedged_result(
                     sink,
+                    halt,
                     passes,
                     last_good,
                     last_unreadable,
                     last_pending,
-                    halt.retryable(),
                 ));
             }
             sink.log(
@@ -1435,9 +1450,12 @@ pub(crate) fn recover(
             unreadable_bytes: last_unreadable,
             pending_bytes: last_pending,
             good_bytes: last_good,
-            main_lost_ms: interrupted_lost_ms(last_unreadable, last_pending),
+            main_lost_ms: interrupted_lost_ms(
+                last_unreadable.saturating_add(halt.blanked_bytes()),
+                last_pending,
+            ),
             lost_bytes: last_unreadable + halt.retryable(),
-            severity: interrupted_severity(last_unreadable + halt.retryable(), last_pending),
+            severity: stopped_severity(halt, last_unreadable, last_pending),
             passes,
             aborted_for_loss: false,
             halted: true,
@@ -1576,7 +1594,7 @@ pub(crate) fn recover(
     // A loss reported in bytes only is scored by its sectors; an aborting NaN (an untrustworthy
     // record, or a loss that cannot be timed) is Serious, even with no sector counted.
     // Undecryptable units are damage to score, though no pass can recover them.
-    let bad_sectors = bad_sectors.saturating_add(halt.blanked().saturating_mul(3));
+    let bad_sectors = bad_sectors.saturating_add(halt.blanked_bytes() / SECTOR_BYTES);
     let severity = match (verdict.lost_ms.is_nan(), verdict.aborts) {
         (true, true) => crate::DamageSeverity::Serious,
         (true, false) => classify_damage(bad_sectors, 0.0),
@@ -1696,7 +1714,7 @@ fn single_pass(
         n => n,
     };
     // Undecryptable units are damage to score, though no pass can recover them.
-    let bad_sectors = bad_sectors.saturating_add(halt.blanked().saturating_mul(3));
+    let bad_sectors = bad_sectors.saturating_add(halt.blanked_bytes() / SECTOR_BYTES);
     Ok(MultipassResult {
         unreadable_bytes: cr.bytes_unreadable,
         pending_bytes: cr.bytes_pending,
@@ -1715,7 +1733,7 @@ fn single_pass(
         // NaN would wrongly escalate to Serious via `classify_damage`'s
         // fail-safe (right for the abort gate; single-pass has none).
         severity: if cr.halted {
-            interrupted_severity(cr.bytes_unreadable + halt.retryable(), cr.bytes_pending)
+            stopped_severity(halt, cr.bytes_unreadable, cr.bytes_pending)
         } else {
             classify_damage(bad_sectors, 0.0)
         },

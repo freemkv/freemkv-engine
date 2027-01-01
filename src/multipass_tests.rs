@@ -4619,7 +4619,10 @@ fn a_stopped_run_scores_its_retryable_damage() {
 #[test]
 fn a_wedged_run_scores_its_retryable_damage() {
     let damage = 600 * 2048;
-    let r = wedged_result(&crate::sink::NoopSink, 1, 0, 0, damage, damage);
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None);
+    halt.note_retryable(damage);
+    let r = wedged_result(&crate::sink::NoopSink, &halt, 1, 0, 0, damage);
     assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
 }
 

@@ -13,6 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+// The size libfreemkv counts undecryptable data in: an AACS unit. A smaller piece (a CSS or HD DVD
+// pack of one sector) is rounded up to it.
+const BLANKED_UNIT_BYTES: u64 = 6144;
+
 /// The op token, an optional narrower flag, and the Sink probe where the entry has one.
 ///
 /// §4.2: "`EngineHalt { op, extra }`, with `is_cancelled() = op || extra`". The op token
@@ -197,6 +201,11 @@ impl<'a> EngineHalt<'a> {
 
     pub(crate) fn blanked(&self) -> u64 {
         self.blanked.load(Ordering::Acquire)
+    }
+
+    // `blanked` in bytes: damage to score, though no pass can recover it.
+    pub(crate) fn blanked_bytes(&self) -> u64 {
+        self.blanked().saturating_mul(BLANKED_UNIT_BYTES)
     }
 
     /// The caller's op token (a private, never-cancelled one for a legacy entry).
