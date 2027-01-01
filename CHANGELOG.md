@@ -42,6 +42,23 @@ project follows semantic versioning.
 - Mapfile sizes and positions without `0x` are read as decimal, or octal with a leading `0`, instead of hex.
 - A mapfile with too many entries is refused, one with very many old key lines loads quickly, and an oversized `.names-undo` file is not read into memory.
 - When the decrypted folder rename is skipped or rolled back because of a file error, the log says why, and an unreadable mapfile is reported as names kept. The log no longer says "refusing to resume" when a rip of another disc starts fresh.
+- **Copying an image onto itself, remuxing onto the image being read, or writing into the disc folder being read is refused**, links included. It destroyed the source.
+- **A title run or remux from a partly staged image is refused (E6022) when the title was not fully read.** It muxed zeros.
+- **`extract_tree` and `extract_tree_with` refuse an AACS disc without keys (E7022).** They wrote encrypted files and reported success.
+- **A remux or title run asked for an audio language the title lacks keeps every audio track and says so.** It wrote a file without audio, over the old one when replacing.
+- A complete image that was cut short afterwards keeps what it still holds; only the lost part is read again.
+- A staged remux no longer fails as stalled while the network share finishes writing the copy.
+- A Stop or a timeout on a hung share returns within seconds. It could wait for the share forever. If the share stays hung, the temporary files can outlive the run.
+- A second remux of the same file waits for a staged one that is still working.
+- A one-pass image run or `recover_to_iso` cut short by a drive fault says so, and asks for a power cycle. It looked like disc damage. A patch pass ended that way is no longer logged as completed.
+- An image run with `RunWith::scope` and no `passes` reads only that scope.
+- `RunWith::keys` is used when the run opens the source itself. The key sources were asked anyway. `RunWith::events` also gets the passes of image and folder runs.
+- A raw mux of an opened image needs no key, and a held title with `batch_sectors` 0 muxes. Both failed.
+- `preflight` blocks a single-pass image or folder job whose keys cover only some titles.
+- `Report::Image`'s copy is not complete when the recovery is not.
+- A title number past the end is a title range error, and a stream choice on a container source says why it is refused.
+- Title runs report opening their source (`Phase "open"`, `SourceOpened`).
+- A failed title's file that cannot be removed is named in the log.
 
 ## [1.8.15] — 2026-12-30
 
