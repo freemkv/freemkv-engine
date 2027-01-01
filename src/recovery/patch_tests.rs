@@ -1786,3 +1786,20 @@ fn a_dead_descriptor_does_not_fail_the_check() {
     r.expect("the same disc");
     assert_eq!(bad, vec![(20 * 2048, 2048)]);
 }
+
+#[test]
+fn only_volume_descriptors_name_a_disc() {
+    assert!(names_volume(16, &pvd(b'A')));
+    let mut udf = vec![0u8; 2048];
+    udf[0] = 1;
+    udf[12..16].copy_from_slice(&32u32.to_le_bytes());
+    udf[4] = 1 + 32;
+    assert!(names_volume(32, &udf));
+    assert!(!names_volume(33, &udf), "another location");
+    udf[4] = 0;
+    assert!(!names_volume(32, &udf), "a wrong checksum");
+    udf[0] = 9;
+    udf[4] = 9 + 32;
+    assert!(!names_volume(32, &udf), "an integrity descriptor");
+    assert!(!names_volume(16, &[0u8; 2048]));
+}

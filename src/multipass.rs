@@ -765,8 +765,9 @@ pub enum OnPatchFailure {
     Fail,
     /// The passes end and the recovery finishes with what was read (promotion, loss gate);
     /// the failure is reported as [`RecoveryEvent::PatchFailed`]. A dead bus or a missing disc
-    /// ends the run wedged instead under [`AfterWedge::Stop`]. A missing key (E7022, E7032) or
-    /// a disc change (UNIT ATTENTION) still fails the run: it is not disc damage.
+    /// ends the run wedged instead under [`AfterWedge::Stop`]. A missing key (E7022, E7032), a
+    /// disc change (UNIT ATTENTION) or another disc (`disc-mismatch`) still fails the run: none
+    /// is disc damage.
     Finish,
 }
 
@@ -1198,6 +1199,12 @@ pub(crate) fn recover(
                 Err(e)
                     if opts.on_patch_failure == OnPatchFailure::Finish
                         && !crate::recovery::is_key_stop(&e)
+                        && !matches!(
+                            e,
+                            libfreemkv::Error::MapfileInvalid {
+                                kind: "disc-mismatch"
+                            }
+                        )
                         && !e.scsi_sense().is_some_and(|s| s.is_unit_attention()) =>
                 {
                     milestone(sink, RecoveryEvent::PatchFailed { pass, error: &e });

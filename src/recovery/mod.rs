@@ -865,11 +865,9 @@ pub fn sweep_scoped(
 /// and recorded does not refuse it. A missing mapfile is fine; an unreadable one is an error.
 pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
     match mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)) {
-        Ok(map) if map.is_partial() => {
-            Err(Error::ImageScoped {
-                path: path.display().to_string(),
-            })
-        }
+        Ok(map) if map.is_partial() => Err(Error::ImageScoped {
+            path: path.display().to_string(),
+        }),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::from(e)),
@@ -1159,6 +1157,10 @@ fn sweep_linked(
                     let total = existing.total_size();
                     let image = image_state(path, total)?;
                     let claims_progress = existing.stats().bytes_nontried != total;
+                    // Before anything is written, and before a cut image is grown back.
+                    if claims_progress {
+                        patch::refuse_another_disc(path, &existing, reader, halt, true)?;
+                    }
                     if image.is_short() && claims_progress {
                         let kept = image.len / 2048 * 2048;
                         if kept == 0 {

@@ -15,9 +15,9 @@ use libfreemkv::io::pipeline::{Flow, Sink};
 use super::ImageFile;
 use super::mapfile::{self, MapStats, Mapfile, SectorStatus};
 use super::section_recover::{
-    Bisect, CachePrime, Direction, HandlerCtx, HandlerOutcome, HandlerScoreboard, Jump, Linear,
-    Oscillate, ReadParams, RecoverySink, SECTOR, SPEED_MAX_KBS, SectionHandler, SpeedPref,
-    SpeedSweep, TimeoutPref, run_handlers,
+    AfterChange, Bisect, CachePrime, Direction, HandlerCtx, HandlerOutcome, HandlerScoreboard,
+    Jump, Linear, Oscillate, ReadParams, RecoverySink, SECTOR, SPEED_MAX_KBS, SectionHandler,
+    SpeedPref, SpeedSweep, TimeoutPref, disc_after_change, run_handlers,
 };
 
 // Wall-clock budget one handler gets before the chain tries the next idea
@@ -392,20 +392,141 @@ pub(super) fn compute_initial_state(
 pub(super) const WITNESS_LBA: u32 = 16;
 const WITNESS_SECTORS: u64 = 32;
 
-// Those sectors as the image holds them. `None`: not all were read, or they are blank.
-fn disc_witness(path: &std::path::Path, map: &Mapfile) -> Option<Vec<u8>> {
-    use std::io::{Read as _, Seek as _};
-    let want = (WITNESS_LBA as u64 * SECTOR, WITNESS_SECTORS * SECTOR);
-    let read = map.ranges_with(&[SectorStatus::Finished]);
-    let held: u64 = mapfile::intersect(&[want], &read).iter().map(|r| r.1).sum();
-    if held != want.1 {
-        return None;
+/// The image's sectors from [`WITNESS_LBA`] on, as far as the map calls them read.
+pub(super) struct DiscWitness {
+    image: Vec<u8>,
+    // (first sector, sectors) of each held run, counted from WITNESS_LBA.
+    held: Vec<(usize, usize)>,
+}
+
+impl DiscWitness {
+    // `None`: no whole sector was read, the image cannot be read, or those sectors are blank.
+    pub(super) fn of_image(path: &std::path::Path, map: &Mapfile) -> Option<Self> {
+        use std::io::{Read as _, Seek as _};
+        let base = WITNESS_LBA as u64 * SECTOR;
+        let want = (base, WITNESS_SECTORS * SECTOR);
+        let mut image = vec![0u8; want.1 as usize];
+        let mut held = Vec::new();
+        let mut f = std::fs::File::open(path).ok()?;
+        let read = map.ranges_with(&[SectorStatus::Finished]);
+        for (pos, len) in mapfile::intersect(&[want], &read) {
+            let first = (pos - base).div_ceil(SECTOR) as usize;
+            let end = ((pos + len - base) / SECTOR) as usize;
+            if first >= end {
+                continue;
+            }
+            f.seek(SeekFrom::Start(base + first as u64 * SECTOR)).ok()?;
+            let run = first * SECTOR as usize..end * SECTOR as usize;
+            f.read_exact(&mut image[run]).ok()?;
+            held.push((first, end - first));
+        }
+        // Sectors not held stay zero, so this asks about the held ones only.
+        image
+            .iter()
+            .any(|&b| b != 0)
+            .then_some(Self { image, held })
     }
-    let mut buf = vec![0u8; want.1 as usize];
-    let mut f = std::fs::File::open(path).ok()?;
-    f.seek(SeekFrom::Start(want.0)).ok()?;
-    f.read_exact(&mut buf).ok()?;
-    buf.iter().any(|&b| b != 0).then_some(buf)
+
+    // Reads each held run into its place; a dead sector between two runs is not read.
+    fn read_runs<R: SectorSource + ?Sized>(
+        &self,
+        reader: &mut R,
+        recovery: bool,
+    ) -> Result<Vec<u8>> {
+        let mut got = vec![0u8; self.image.len()];
+        for &(first, n) in &self.held {
+            let run = first * SECTOR as usize..(first + n) * SECTOR as usize;
+            let lba = WITNESS_LBA + first as u32;
+            recovery_read(reader, lba, n as u16, &mut got[run], recovery, false)?;
+        }
+        Ok(got)
+    }
+
+    // Whether the disc holds exactly the image's held sectors.
+    pub(super) fn is_on_disc<R: SectorSource + ?Sized>(
+        &self,
+        reader: &mut R,
+        recovery: bool,
+    ) -> Result<bool> {
+        Ok(self.read_runs(reader, recovery)? == self.image)
+    }
+
+    // (LBA, sector) over the image's copy of the witness area.
+    fn sectors(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        (WITNESS_LBA..).zip(self.image.chunks(SECTOR as usize))
+    }
+
+    // Whether a descriptor that names the volume is held in the image and differs on the disc.
+    // Read one by one: a sector that does not read proves nothing and hides no other.
+    fn is_another_disc<R: SectorSource + ?Sized>(&self, reader: &mut R) -> Result<bool> {
+        let mut got = [0u8; SECTOR as usize];
+        for (lba, held) in self.sectors().filter(|&(lba, s)| names_volume(lba, s)) {
+            match recovery_read(reader, lba, 1, &mut got, false, false) {
+                Ok(_) if *held != got && names_volume(lba, &got) => return Ok(true),
+                Err(e)
+                    if e.is_scsi_transport_failure()
+                        || matches!(e, Error::Halted)
+                        || e.scsi_sense().is_some_and(|s| s.is_unit_attention()) =>
+                {
+                    return Err(e);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+}
+
+// An ISO 9660 volume descriptor ("CD001", ECMA-119 8.1), or a UDF Primary Volume Descriptor
+// (ECMA-167 3/10.1: tag 1 with its own checksum and location, 3/7.2). Written once per volume,
+// unlike the integrity descriptor.
+fn names_volume(lba: u32, s: &[u8]) -> bool {
+    let sum = s[..16]
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != 4)
+        .fold(0u8, |a, (_, &b)| a.wrapping_add(b));
+    s[1..6] == *b"CD001" || (s[..2] == [1, 0] && s[4] == sum && s[12..16] == lba.to_le_bytes())
+}
+
+// Refuses to add to an image the sectors of a disc proven another than the image's (E6011).
+// Descriptors that do not read prove nothing; a 06/28 met here is told only once, so it is
+// settled here as it is inside a pass. A sweep ends on any UNIT ATTENTION, as its reads do.
+pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
+    path: &std::path::Path,
+    map: &Mapfile,
+    reader: &mut R,
+    halt: &EngineHalt<'_>,
+    in_sweep: bool,
+) -> Result<()> {
+    if halt.is_cancelled() {
+        return Ok(());
+    }
+    let Some(witness) = DiscWitness::of_image(path, map) else {
+        return Ok(());
+    };
+    let found = witness.is_another_disc(reader);
+    if halt.is_cancelled() {
+        return Ok(());
+    }
+    let e = match found {
+        Ok(false) => return Ok(()),
+        Ok(true) => {
+            tracing::warn!(target: "freemkv::scan", "refusing: the disc's volume descriptors are not the image's");
+            return Err(Error::MapfileInvalid {
+                kind: "disc-mismatch",
+            });
+        }
+        Err(e) if in_sweep && e.scsi_sense().is_some_and(|s| s.is_unit_attention()) => {
+            return Err(super::classify_pass_abort(e, WITNESS_LBA));
+        }
+        Err(e) if super::read_error::medium_changed(&e) => e,
+        Err(_) => return Ok(()),
+    };
+    match disc_after_change(reader, Some(&witness), &mut || halt.is_cancelled()) {
+        AfterChange::OtherDisc => Err(super::classify_pass_abort(e, WITNESS_LBA)),
+        AfterChange::SameDisc | AfterChange::DeadBus => Ok(()),
+    }
 }
 
 // One recovery read of `[lba, lba+count)` into `buf[..count*2048]`. `recovery` selects the SCSI
@@ -697,8 +818,8 @@ struct PatchCtx<'a, 'o> {
     wedge_streak: u32,
     /// The read speed the drive was last set to, carried across ranges; `None` until set.
     drive_speed: Option<u16>,
-    /// The image's volume descriptors (see [`disc_witness`]).
-    witness: Option<Vec<u8>>,
+    /// The image's volume descriptors (see [`DiscWitness`]).
+    witness: Option<DiscWitness>,
 }
 
 // Build the handler chain for one breadth-first tier (0 fast scouts, 1 slow-deep, 2 marginal
@@ -1100,7 +1221,7 @@ impl PatchCtx<'_, '_> {
                 wedge_streak: self.wedge_streak,
                 // The drive is at max (above); read_span tracks changes.
                 cur_speed: SPEED_MAX_KBS,
-                witness: self.witness.as_deref(),
+                witness: self.witness.as_ref(),
             };
             // Per-handler time budget. FLAT is EXPLORE-first: a short slice each, so all 16 get a
             // turn. TIER keeps the full 60 s window. `FREEMKV_PATCH_FLAT_BUDGET` tunes the flat
@@ -1493,10 +1614,13 @@ fn patch_linked(
         opts.keys.as_ref(),
     )?;
     let reader = &mut reader;
+    if !bad_ranges.is_empty() {
+        refuse_another_disc(path, &map, reader, halt, false)?;
+    }
     // Logged from the live map before it moves into the sink (no entry copy).
     log_patch_start_snapshot(map.entries(), &initial_stats, bytes_good_before);
 
-    let witness = disc_witness(path, &map);
+    let witness = DiscWitness::of_image(path, &map);
     // Spawn the consumer: `WritebackFile`/`Mapfile` move into the sink; the shared
     // snapshot lets producer callbacks read consumer effects. Disown taken
     // BEFORE the move so abandoned teardown can still stop a stale mapfile write.

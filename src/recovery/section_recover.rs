@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use super::patch::{SubRanges, recovery_read};
+use super::patch::{DiscWitness, SubRanges, recovery_read};
 use libfreemkv::error::Error;
 use libfreemkv::scsi::SenseFamily;
 use libfreemkv::sector::SectorSource;
@@ -214,8 +214,9 @@ pub(super) struct HandlerCtx<'a> {
     /// The error behind a [`HandlerOutcome::Fatal`] (a key stop, or the sink
     /// refusing a span); the caller surfaces it instead of recording damage.
     pub fatal: Option<Error>,
-    /// The image's volume descriptors, to tell another disc from a reset drive on 06/28.
-    pub witness: Option<&'a [u8]>,
+    /// The image's volume descriptors, as far as they were read, to tell another disc from a
+    /// reset drive on 06/28.
+    pub witness: Option<&'a DiscWitness>,
 }
 
 impl HandlerCtx<'_> {
@@ -250,6 +251,12 @@ impl HandlerCtx<'_> {
             t();
         }
     }
+
+    // Carries a Stop into the latch (the tick does) and answers it.
+    fn stop_asked(&mut self) -> bool {
+        self.progress();
+        self.halted()
+    }
 }
 
 /// Outcome of one physical read attempt, before the caller decides what to do
@@ -266,12 +273,11 @@ enum ReadHit {
     Fatal,
 }
 
-// Waits for a drive that has no disc ready; a Stop, which the tick carries, cuts it short.
-fn pause_absent(ctx: &mut HandlerCtx) {
+// Waits for a drive that is not ready or has no disc; `stop` cuts it short.
+fn pause_not_ready(stop: &mut dyn FnMut() -> bool) {
     let mut left = ABSENT_PAUSE_MS;
     while left > 0 {
-        ctx.progress();
-        if ctx.halted() {
+        if stop() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -285,7 +291,7 @@ const WITNESS_TRIES: u32 = 3;
 const WITNESS_WAITS: u32 = 20;
 
 // What a drive that reported 06/28 holds: a reset drive reports it for the same disc too.
-enum AfterChange {
+pub(super) enum AfterChange {
     SameDisc,
     OtherDisc,
     DeadBus,
@@ -293,22 +299,28 @@ enum AfterChange {
 
 // Compares the disc's volume descriptors with the image's. With none to compare it is taken
 // for the same disc; a disc that does not answer is taken for another one. A Stop is left to
-// the handler's own check.
-fn disc_after_change(ctx: &mut HandlerCtx) -> AfterChange {
-    let Some(want) = ctx.witness else {
+// the caller's own check.
+pub(super) fn disc_after_change<R: SectorSource + ?Sized>(
+    reader: &mut R,
+    witness: Option<&DiscWitness>,
+    stop: &mut dyn FnMut() -> bool,
+) -> AfterChange {
+    let Some(witness) = witness else {
         return AfterChange::SameDisc;
     };
-    let mut got = vec![0u8; want.len()];
-    let count = (want.len() as u64 / SECTOR) as u16;
-    let lba = super::patch::WITNESS_LBA;
     let (mut failed, mut waited) = (0, 0);
     loop {
-        if ctx.halted() {
+        if stop() {
             return AfterChange::SameDisc;
         }
-        let e = match recovery_read(ctx.reader, lba, count, &mut got, failed > 0, false) {
-            Ok(_) if got == want => return AfterChange::SameDisc,
-            Ok(_) => return AfterChange::OtherDisc,
+        let same = witness.is_on_disc(reader, failed > 0);
+        // A Stop during the read decides nothing: the failure may be the Stop's own.
+        if stop() {
+            return AfterChange::SameDisc;
+        }
+        let e = match same {
+            Ok(true) => return AfterChange::SameDisc,
+            Ok(false) => return AfterChange::OtherDisc,
             Err(e) => e,
         };
         if e.is_scsi_transport_failure() {
@@ -325,7 +337,7 @@ fn disc_after_change(ctx: &mut HandlerCtx) -> AfterChange {
         if failed >= WITNESS_TRIES || waited >= WITNESS_WAITS {
             return AfterChange::OtherDisc;
         }
-        pause_absent(ctx);
+        pause_not_ready(stop);
     }
 }
 
@@ -390,7 +402,22 @@ fn read_span_as(
     let read_started = (ctx.now)();
     let read = recovery_read(ctx.reader, lba, count, buf, recovery, params.fua);
     let change = match &read {
-        Err(e) if super::read_error::medium_changed(e) => disc_after_change(ctx),
+        Err(e) if super::read_error::medium_changed(e) => {
+            let HandlerCtx {
+                reader,
+                witness,
+                tick,
+                halt,
+                ..
+            } = &mut *ctx;
+            let mut stop = || {
+                if let Some(t) = tick.as_mut() {
+                    t();
+                }
+                halt.is_some_and(|h| h.load(Ordering::Relaxed))
+            };
+            disc_after_change(&mut **reader, *witness, &mut stop)
+        }
         _ => AfterChange::SameDisc,
     };
     let hit = match read {
@@ -482,7 +509,7 @@ fn read_span_as(
                     ReadHit::Transport
                 } else {
                     if absent {
-                        pause_absent(ctx);
+                        pause_not_ready(&mut || ctx.stop_asked());
                     }
                     ReadHit::Bad
                 }
