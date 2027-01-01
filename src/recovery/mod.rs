@@ -231,16 +231,48 @@ pub(crate) fn copy_titled(
         let image = image_state(path, disc_size)?;
         let iso_len = image.len;
         let iso_is_intact = image.is_intact();
-        if covers_disc && bad_bytes == 0 && stats.bytes_nontried == 0 && !iso_is_intact {
-            // Complete mapfile, but the image is gone or short. A resume can't repair
-            // this — no NonTried ranges means the producer builds no work — so force
-            // a fresh full sweep, as the covers_disc=false case below does.
+        // Damage recorded and the image cut short: keep what it still holds, read the rest
+        // again. The map is saved first, so a crash here never calls the lost part read.
+        if covers_disc
+            && bad_bytes > 0
+            && stats.bytes_nontried == 0
+            && image.is_short()
+            && iso_len >= 2048
+        {
+            let kept = iso_len / 2048 * 2048;
+            tracing::warn!(
+                kept,
+                disc_size,
+                "copy dispatch: → sweep resume (the image was cut; reading its lost part again)"
+            );
+            map.record(kept, disc_size - kept, mapfile::SectorStatus::NonTried)
+                .map_err(Error::from)?;
+            map.flush().map_err(Error::from)?;
+            drop(map);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|f| f.set_len(disc_size))
+                .map_err(Error::from)?;
+            return sweep_internal(disc, reader, path, opts, true, halt, main_title);
+        }
+        // Fully attempted, but the image is gone or short (with no damage recorded, a longer
+        // one is not intact either). Nothing below would read those sectors again: there is no
+        // NonTried range, a patch refuses the image and a terminal result has none. Start over.
+        let unusable = if bad_bytes == 0 {
+            !iso_is_intact
+        } else {
+            image.is_short()
+        };
+        if covers_disc && stats.bytes_nontried == 0 && unusable {
             tracing::info!(
-                "copy dispatch: → sweep (mapfile complete but ISO is {} — {} of {} bytes)",
+                "copy dispatch: → sweep (disc fully attempted but ISO is {} — {} of {} bytes)",
                 if iso_len == 0 {
                     "missing/empty"
-                } else {
+                } else if image.is_short() {
                     "truncated"
+                } else {
+                    "too long"
                 },
                 iso_len,
                 disc_size,
