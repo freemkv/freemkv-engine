@@ -456,8 +456,12 @@ fn a_staged_single_pass_with_no_mapfile_replaces_the_image() {
         &freemkv_engine::NoopSink,
     )
     .expect("a scoped single pass");
-    let len = std::fs::metadata(&iso).unwrap().len();
-    assert_eq!(len, CAPACITY as u64 * SECTOR as u64);
+    let image = std::fs::read(&iso).unwrap();
+    assert_eq!(image.len(), CAPACITY as usize * SECTOR);
+    for (lba, sector) in image.chunks(SECTOR).enumerate() {
+        let want = if in_scope(lba as u32) { 0x5A } else { 0 };
+        assert!(sector.iter().all(|&b| b == want), "sector {lba}");
+    }
 }
 
 #[test]

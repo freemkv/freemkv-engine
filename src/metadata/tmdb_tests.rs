@@ -504,13 +504,12 @@ fn norm_collapses_separator_runs_to_single_space() {
 
 #[test]
 fn search_empty_api_key_or_query_yields_empty() {
-    assert!(search("Some Movie", "", 5).is_empty());
     // An unusable address turns any request into a recorded problem, with no network.
     TEST_API_BASE.with(|b| *b.borrow_mut() = Some("api_key".to_string()));
-    let client = Client::new("key", &crate::NoopSink);
-    for blank in ["", "   "] {
-        assert!(client.search(blank, 5).is_empty());
-        assert_eq!(client.problem(), None, "{blank:?} was sent");
+    for (key, query) in [("", "Some Movie"), ("key", ""), ("key", "   ")] {
+        let client = Client::new(key, &crate::NoopSink);
+        assert!(client.search(query, 5).is_empty());
+        assert_eq!(client.problem(), None, "{key:?} {query:?} was sent");
     }
     TEST_API_BASE.with(|b| *b.borrow_mut() = None);
 }
@@ -1473,4 +1472,32 @@ fn a_sequel_is_looked_up_under_its_own_number() {
     });
     assert_eq!(seen.into_inner(), ["Dune Part2", "Dune Part 2"]);
     assert!(found.unwrap().is_none());
+}
+
+#[test]
+fn packaging_codes_are_still_peeled() {
+    for code in ["BD3", "UPT1", "G51", "D2", "3D", "4K", "BDROM1"] {
+        let label = format!("HEAT_{code}");
+        assert!(is_confident_match(&label, "Heat", 1995), "{label}");
+    }
+}
+
+#[test]
+fn a_season_part_or_disc_number_still_reaches_the_bare_title() {
+    for (label, title) in [
+        ("BREAKING_BAD_S5_PART2", "Breaking Bad"),
+        ("SAMURAI_CHAMPLOO_VOL1", "Samurai Champloo"),
+        ("DUNE_PART1", "Dune"),
+        ("HEAT_DISC1OF2", "Heat"),
+    ] {
+        assert!(is_confident_match(label, title, 2000), "{label}: {title}");
+    }
+}
+
+// Each of the marked and the bare title is the right one for some label with four codes.
+#[test]
+fn a_season_named_title_survives_four_packaging_codes() {
+    let film = "OPEN_SEASON_2_US_BD_UE_SE";
+    assert!(is_confident_match(film, "Open Season 2", 2008));
+    assert!(is_confident_match("Foo_Season_2_US_BD_UE_SE", "Foo", 2008));
 }

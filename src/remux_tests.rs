@@ -2161,28 +2161,43 @@ fn a_remux_for_an_absent_language_keeps_the_audio() {
     assert_eq!(named, 1, "{warned:?}");
 }
 
-// A raw mux reads the ciphertext: no key source is asked, and none is needed.
+// A raw mux asks no key source: a clear clip is muxed, and ciphertext fails for having no
+// frames, never for a missing key.
 #[test]
 fn a_raw_image_mux_asks_for_no_key() {
     use crate::test_fixtures::{Answer, Calls, K1, bd_image, factory};
-    let fx = bd_image(&[Some(K1)], 1);
-    let dir = tempfile::tempdir().unwrap();
-    let source = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let calls = Calls::default();
-    let opts = OpenImageOptions {
-        scope: Some(KeyScope::None),
-        ..OpenImageOptions::resolve(factory(&[(Answer::Keydb, &[])], &calls))
+    let no_frames = RipOutcome::Failed {
+        title_index: 0,
+        code: Some(libfreemkv::error::E_MKV_INVALID),
+        kind: io::ErrorKind::InvalidData,
+        data: String::new(),
     };
-    let opened = crate::open_image_with(&source, opts).unwrap();
-    let plan = MuxPlan {
-        mux: mux_options(true),
-        ..MuxPlan::new(vec![0])
-    };
-    let out = dir.path().join("t.m2ts");
-    let dest = |_: usize| format!("m2ts://{}", out.display());
-    let r = mux_image_titles(&opened, &plan, &dest, &crate::NoopSink);
-    assert_eq!(calls.len(), 0, "{:?}", calls.all());
-    assert_ne!(r, RipOutcome::NoKey);
+    let written = RipOutcome::Ok { titles_written: 1 };
+    for (clip, want) in [(None, written), (Some(K1), no_frames)] {
+        let fx = bd_image(&[clip], 1);
+        let dir = tempfile::tempdir().unwrap();
+        let source = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
+        let calls = Calls::default();
+        let opts = OpenImageOptions {
+            scope: Some(KeyScope::None),
+            ..OpenImageOptions::resolve(factory(&[(Answer::Keydb, &[])], &calls))
+        };
+        let opened = crate::open_image_with(&source, opts).unwrap();
+        let plan = MuxPlan {
+            mux: mux_options(true),
+            ..MuxPlan::new(vec![0])
+        };
+        let out = dir.path().join("t.mkv");
+        let dest = |_: usize| format!("mkv://{}", out.display());
+        let r = mux_image_titles(&opened, &plan, &dest, &crate::NoopSink);
+        assert_eq!(calls.len(), 0, "{:?}", calls.all());
+        assert_eq!(r, want);
+        if clip.is_some() {
+            assert!(!out.exists(), "a failed title keeps no file");
+        } else {
+            assert!(std::fs::metadata(&out).unwrap().len() > 0);
+        }
+    }
 }
 
 // A failed title whose file stays under its final name is named, so it is not taken as whole.
@@ -2390,4 +2405,64 @@ fn a_staging_path_in_another_letter_case_is_refused() {
     let target = dir.path().join("Movie.mkv");
     std::fs::write(&target, b"old").unwrap();
     assert_stage_alias_refused(&target, &dir.path().join("movie.mkv"), Some(b"old"));
+}
+
+// A Stop that lands once the last title's mux has opened its output: the real mux returns
+// incomplete, which is a halted rip with no file kept, never a written title.
+#[test]
+fn a_stop_during_the_last_title_is_halted_not_written() {
+    // Raises the Stop as the output opens, then holds the mux until the watcher passed it on.
+    struct StopOnOpen(Arc<AtomicBool>, Halt);
+    impl libfreemkv::Events for StopOnOpen {
+        fn event(&self, e: &libfreemkv::Event<'_>) {
+            if matches!(e, libfreemkv::Event::OutputOpened { .. }) {
+                self.0.store(true, Ordering::SeqCst);
+                let t0 = Instant::now();
+                while !self.1.is_cancelled() && t0.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+    }
+    struct Stoppable(Arc<AtomicBool>);
+    impl Sink for Stoppable {
+        fn should_cancel(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (opened, iso, _) = opened_image(dir.path());
+    let stop = Arc::new(AtomicBool::new(false));
+    let sink = Stoppable(stop.clone());
+    let token = Halt::new();
+    let halt = EngineHalt::new(&token, None).with_sink(&sink);
+    let out = dir.path().join("t0.mkv");
+    let dest = |_: usize| format!("mkv://{}", out.display());
+    let plan = MuxPlan::new(vec![0]);
+    let r = mux_titles(&plan, &dest, &sink, &halt, |idx, selection, dest, watch| {
+        let mux_halt = Halt::new();
+        let extra = Arc::new(StopOnOpen(stop.clone(), mux_halt.clone()));
+        let title = libfreemkv::ScannedTitle::of(&opened.disc, idx).unwrap();
+        let source = libfreemkv::Source::from_image(&iso, title);
+        let opts = libfreemkv::MuxOptions {
+            selection,
+            ..mux_options(false)
+        };
+        crate::mux::with_mux_watcher_for(
+            watch,
+            dest,
+            Some(mux_halt),
+            false,
+            Some(extra),
+            |ctx| -> io::Result<libfreemkv::MuxOutcome> {
+                let muxed =
+                    libfreemkv::mux_with_keys(source, Some(&opened.keys), dest, &opts, ctx)?;
+                assert!(muxed.output_opened && !muxed.completed, "{muxed:?}");
+                Ok(muxed)
+            },
+        )
+    });
+    assert!(stop.load(Ordering::SeqCst), "the output was opened");
+    assert_eq!(r, RipOutcome::Halted);
+    assert!(!out.exists(), "no truncated file is kept");
 }

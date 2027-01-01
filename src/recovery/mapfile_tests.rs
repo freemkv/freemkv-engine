@@ -1997,3 +1997,13 @@ fn the_largest_map_that_loads_can_be_saved_and_loaded() {
         "{longest} bytes a line"
     );
 }
+
+// `SYNCED_DIRS` shows that a save calls `sync_dir`; this shows that `sync_dir` flushes, by the
+// warning libfreemkv logs for a folder it cannot open (on Windows the flush does nothing).
+#[cfg(not(windows))]
+#[test]
+fn sync_dir_flushes_the_folder_itself() {
+    let gone = tmpfile("sync_dir_gone");
+    let log = crate::recovery::sweep_contract_tests::logged(|| sync_dir(&gone));
+    assert!(log.contains("failed to fsync directory"), "{log}");
+}

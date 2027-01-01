@@ -1045,12 +1045,17 @@ impl Mapfile {
         // tmp file's bytes alone isn't enough, since the new dirent lives only in the
         // page cache until synced. Best-effort: unsupported dirs aren't a failure.
         if let Some(parent) = parent_dir(&self.path) {
-            libfreemkv::io::fsync::dir(parent);
-            #[cfg(test)]
-            SYNCED_DIRS.with(|d| d.borrow_mut().push(parent.to_path_buf()));
+            sync_dir(parent);
         }
         Ok(())
     }
+}
+
+// Flushes `dir`'s entries, best effort: a failure is logged, never returned.
+fn sync_dir(dir: &Path) {
+    #[cfg(test)]
+    SYNCED_DIRS.with(|d| d.borrow_mut().push(dir.to_path_buf()));
+    libfreemkv::io::fsync::dir(dir);
 }
 
 impl Drop for Mapfile {
