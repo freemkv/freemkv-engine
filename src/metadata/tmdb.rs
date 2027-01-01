@@ -1099,10 +1099,12 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
     let hyphen_3d = label
         .split(|c: char| c == '_' || c.is_whitespace())
         .any(|word| bare(word).eq_ignore_ascii_case("3-d"));
-    let is_junk = |tok: &str| {
-        let word = bare(tok);
+    let is_junk = |at: usize| {
+        let (tok, word) = (toks[at], bare(toks[at]));
+        let before = toks[..at].concat();
+        let inside = before.matches(['(', '[']).count() > before.matches([')', ']']).count();
         // "(US)" tells two shows of one name apart, and "Us?" ends a title: only a guess.
-        let guess = word != tok && REGION_WORDS.contains(&word.to_lowercase().as_str());
+        let guess = (inside || word != tok) && REGION_WORDS.contains(&word.to_lowercase().as_str());
         (is_known_junk(word) && !(sure && guess))
             || (!(sure && caps_label) && is_trailing_junk(tok))
     };
@@ -1165,7 +1167,7 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
                 .contains(&format!("{}s", bare(toks[kept - 2]).to_lowercase()).as_str());
         if kept == 1
             || titles_own
-            || !(is_3d || is_possessive || is_junk(last))
+            || !(is_3d || is_possessive || is_junk(kept - 1))
             || variants.len() >= MAX_QUERY_VARIANTS
         {
             break;

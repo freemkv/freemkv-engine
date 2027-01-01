@@ -1877,6 +1877,11 @@ fn a_bracketed_region_is_asked_not_confident() {
         ("Shameless (UK)", "Shameless", 2011),
         ("SHAMELESS_(US)", "Shameless", 2011),
         ("The Office (US Version)", "The Office", 2005),
+        (
+            "House of Cards (Special UK Edition)",
+            "House of Cards",
+            2013,
+        ),
     ] {
         assert!(
             query_variants(label).contains(&title.to_string()),

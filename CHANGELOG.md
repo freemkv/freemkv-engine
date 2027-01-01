@@ -195,6 +195,13 @@ project follows semantic versioning.
 - After a Stop on an output that hangs, the good and undecryptable figures always come from the same save.
 - Log: the warning about a drive that starts failing fast names its count as the pass's total errors, and sweep messages no longer name a function that does not exist.
 - A UHD disc whose forensic segment table only reads on a later pass is decrypted with the keys found from the image; the blocks that need them were blanked.
+- A disc label with its edition or format in brackets ("Avatar (Extended Edition)", "Avatar (UHD)"), or with "Director's Cut", is found under the film's own title. One with a bracketed region ("Shameless (UK)") is searched without it too, but the match is left for review.
+- Damage smaller than one sector is no longer rated Clean or reported as 0 ms lost, and a partly damaged sector counts as a bad one.
+- A resumed copy on a drive that answers nothing no longer shortens an image that is longer than the disc.
+- An image longer than the disc is not shortened while an interrupted folder rename still has to be undone, so the next run can undo it.
+- A retry pass no longer gives the drive up as stuck when it does answer but the sector read to warm it up cannot be decrypted.
+- `OpenedImage::trace` lists the key sources asked when an image opens with the drive's keys because no forensic keys were found.
+- A new rip to a linked image that an earlier, stuck rip still holds open logs a warning.
 
 ## [1.8.15] — 2026-12-30
 
