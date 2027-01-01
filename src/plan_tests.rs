@@ -34,7 +34,7 @@ fn the_destination_decides_the_chain() {
 
 use crate::test_fixtures::{Answer, Calls, Damage, Drive, K1, K2, bd_image, factory};
 
-fn with(f: libfreemkv::KeySourceFactory) -> RunWith<'static> {
+fn with<'a>(f: libfreemkv::KeySourceFactory) -> RunWith<'a> {
     RunWith {
         sources: Some(f),
         ..RunWith::default()
