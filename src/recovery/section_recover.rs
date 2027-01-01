@@ -135,14 +135,19 @@ impl ReadParams {
             SpeedPref::Max => "max",
             SpeedPref::Min => "min",
         };
+        format!("{speed}:{}", self.read_tag())
+    }
+
+    // The cache / timeout part of `tag`.
+    fn read_tag(&self) -> String {
         let timeout = match self.timeout {
             TimeoutPref::Fast => "fast",
             TimeoutPref::Deep => "deep",
         };
         if self.fua {
-            format!("{speed}:fua:{timeout}")
+            format!("fua:{timeout}")
         } else {
-            format!("{speed}:{timeout}")
+            timeout.to_string()
         }
     }
 }
@@ -947,7 +952,7 @@ pub(super) struct SpeedSweep {
 
 impl SectionHandler for SpeedSweep {
     fn name(&self) -> String {
-        format!("speedsweep:{}", self.params.tag())
+        format!("speedsweep:maxmin:{}", self.params.read_tag())
     }
 
     fn recover(
