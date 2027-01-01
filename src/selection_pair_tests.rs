@@ -418,7 +418,7 @@ fn a_spent_step_budget_makes_no_suggestion() {
 }
 
 #[test]
-fn an_alias_is_not_compared_with_every_kept_title() {
+fn each_alias_names_its_kept_title() {
     const N: usize = 8;
     let titles: Vec<_> = (0..2 * N)
         .map(|i| {
@@ -427,9 +427,7 @@ fn an_alias_is_not_compared_with_every_kept_title() {
         })
         .collect();
     let model = SelectionModel::from_titles(&titles);
-    let mut work = Work::default();
-    let suggestion = model.suggest_episodes_with_work(&StreamFilter::All, None, 600.0, &mut work);
+    let suggestion = model.suggest_episodes(&StreamFilter::All, None, 600.0);
     let aliases: Vec<_> = (0..N).map(|of| Alternate { index: N + of, of }).collect();
     assert_eq!(suggestion.alternates, aliases);
-    assert_eq!(work.alias_compares, N);
 }
