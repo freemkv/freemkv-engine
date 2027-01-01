@@ -213,7 +213,7 @@ project follows semantic versioning.
 - A staged rip's damage rating counts what the titles miss outside the staged part also when the staged part has bad sectors. Such a rip could be rated Cosmetic with most of a title missing. A sector two titles share is counted once.
 - A Stop on a slow or hung share can no longer leave a mapfile that calls sectors read whose data never reached the disk; they are read again on resume.
 - An image opened with keys already held, and no scope, opens for the titles those keys were resolved for. It was refused (E7022) for any title but the first.
-- An image opened with held keys is refused for missing forensic keys (E7026) only when the chosen titles need them, as `preflight` already judged it. A raw mux is never refused for them.
+- An image opened with held keys is refused for missing forensic keys (E7026) only when the chosen titles need them, as `preflight` already judged it. An open for a raw mux (`KeyScope::None`) is never refused for them.
 - A library folder for a title with no known year no longer ends in a period ("Monsters, Inc."), which Windows cannot use. A folder already named that way is not renamed.
 
 ## [1.8.15] — 2026-12-30
