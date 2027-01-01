@@ -60,3 +60,29 @@ fn image_state_measures_the_file_on_disk() {
     assert!(image_state(&f, 2048).unwrap().is_intact());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_block_device_must_take_its_sync_and_the_null_device_need_not() {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileTypeExt as _;
+    assert!(!output_must_sync(std::fs::metadata("/dev/null")));
+    let file = tempfile::NamedTempFile::new().unwrap();
+    assert!(output_must_sync(std::fs::metadata(file.path())));
+    let device = std::fs::read_dir("/dev")
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.file_type().is_block_device()));
+    // Written to the handle, not `eprintln!`: the test harness would swallow it.
+    let mut log = std::io::stderr();
+    let Some(device) = device else {
+        let _ = writeln!(
+            log,
+            "block device sync test: NOT RUN, no block device in /dev"
+        );
+        return;
+    };
+    let _ = writeln!(log, "block device sync test: ran on {}", device.display());
+    assert!(output_must_sync(std::fs::metadata(&device)), "{device:?}");
+}

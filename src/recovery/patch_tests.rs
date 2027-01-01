@@ -1329,12 +1329,12 @@ fn sense_error(lba: u32, sense_key: u8, asc: u8) -> Error {
 }
 
 #[test]
-fn a_patch_cuts_an_image_longer_than_the_disc() {
+fn a_patch_keeps_the_excess_of_an_image_it_cannot_compare() {
     let disc = guard_disc(8);
     let (_dir, iso) = scratch_patch(&disc, &[0u8; 12 * 2048], |_| {});
     let opts = PatchOptions::for_patch_pass(true, None, None);
     patch(&disc, &mut NoReader, &iso, &opts).expect("nothing to read");
-    assert_eq!(std::fs::metadata(&iso).unwrap().len(), 8 * 2048);
+    assert_eq!(std::fs::metadata(&iso).unwrap().len(), 12 * 2048);
 }
 
 #[test]
@@ -1611,6 +1611,86 @@ fn assert_another_disc_refused(before: Before) {
 #[test]
 fn a_patch_with_another_disc_in_the_drive_is_refused() {
     assert_another_disc_refused(Box::new(|_, _| None));
+}
+
+// Disc A's image with ten sectors of something else past the disc's end.
+fn long_image_of_disc_a() -> Vec<u8> {
+    let mut image = image_of_disc_a();
+    image.resize(210 * 2048, 0x77);
+    image
+}
+
+#[test]
+fn another_disc_leaves_a_long_image_uncut() {
+    let image = long_image_of_disc_a();
+    let (r, after, _) = patch_labelled(&image, b'B', Box::new(|_, _| None));
+    assert!(
+        matches!(
+            r,
+            Err(Error::MapfileInvalid {
+                kind: "disc-mismatch"
+            })
+        ),
+        "{r:?}"
+    );
+    assert!(after == image, "the image was changed");
+}
+
+#[test]
+fn a_patch_with_nothing_to_do_checks_the_disc_before_it_cuts() {
+    let image = long_image_of_disc_a();
+    let run = |label: u8| {
+        let disc = guard_disc(200);
+        let (_dir, iso) = scratch_patch(&disc, &image, |_| {});
+        let mut reader = Labelled {
+            label,
+            sectors: 200,
+            before: Box::new(|_, _| None),
+        };
+        let opts = PatchOptions::for_patch_pass(false, None, None);
+        let r = patch(&disc, &mut reader, &iso, &opts);
+        (r, std::fs::read(&iso).unwrap())
+    };
+    let (r, after) = run(b'B');
+    assert!(
+        matches!(
+            r,
+            Err(Error::MapfileInvalid {
+                kind: "disc-mismatch"
+            })
+        ),
+        "{r:?}"
+    );
+    assert!(after == image, "the image was changed");
+    let (r, after) = run(b'A');
+    r.expect("the same disc");
+    assert_eq!(after.len(), 200 * 2048);
+}
+
+#[test]
+fn a_long_image_that_cannot_be_checked_keeps_its_excess() {
+    let image = long_image_of_disc_a();
+    let before: Before = Box::new(|lba, _| (lba == 16).then(|| sense_error(16, 0x03, 0x11)));
+    let (r, after, bad) = patch_labelled(&image, b'A', before);
+    r.expect("the pass goes on");
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(after.len(), 210 * 2048);
+}
+
+// With its first descriptor never read, the image holds nothing that names its disc.
+#[test]
+fn a_patch_keeps_the_excess_when_no_descriptor_was_read() {
+    let disc = guard_disc(200);
+    let image = long_image_of_disc_a();
+    let (_dir, iso) = scratch_patch(&disc, &image, |map| bad_at(map, &[16, 100]));
+    let mut reader = Labelled {
+        label: b'B',
+        sectors: 200,
+        before: Box::new(|_, _| None),
+    };
+    let opts = PatchOptions::for_patch_pass(false, None, None);
+    patch(&disc, &mut reader, &iso, &opts).expect("nothing to compare");
+    assert_eq!(std::fs::metadata(&iso).unwrap().len(), 210 * 2048);
 }
 
 // One dead sector among the descriptors does not hide the one that names the disc.

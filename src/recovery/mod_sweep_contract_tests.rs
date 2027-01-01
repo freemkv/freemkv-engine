@@ -1406,11 +1406,25 @@ fn copy_over_disc_a(
     multipass: bool,
     bad: Option<mapfile::SectorStatus>,
 ) -> (Result<CopyResult>, bool) {
+    let (res, after, image) = copy_over_image(0, label, multipass, bad, Box::new(|_, _| None));
+    (res, after == image)
+}
+
+// `copy_over_disc_a` with `tail` sectors past the disc's end and `before` on the reader.
+// Returns the result, the file afterwards and the image as written.
+fn copy_over_image(
+    tail: usize,
+    label: u8,
+    multipass: bool,
+    bad: Option<mapfile::SectorStatus>,
+    before: Before,
+) -> (Result<CopyResult>, Vec<u8>, Vec<u8>) {
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("done.iso");
     let d = disc(8192);
     let mut image = vec![0u8; 8192 * 2048];
     image[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'A'));
+    image.extend(std::iter::repeat_n(0x77u8, tail * 2048));
     std::fs::write(&iso, &image).unwrap();
     let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), d.capacity_bytes, "t").unwrap();
     m.record(0, d.capacity_bytes, mapfile::SectorStatus::Finished)
@@ -1423,14 +1437,60 @@ fn copy_over_disc_a(
     let mut r = Labelled {
         label,
         sectors: 8192,
-        before: Box::new(|_, _| None),
+        before,
     };
     let o = CopyOptions {
         multipass,
         ..Default::default()
     };
     let res = copy(&d, &mut r, &iso, &o);
-    (res, std::fs::read(&iso).unwrap() == image)
+    (res, std::fs::read(&iso).unwrap(), image)
+}
+
+// The finished and the terminal dispatches: (multipass, sector 100's damage).
+const LONG_CASES: [(bool, Option<mapfile::SectorStatus>); 4] = [
+    (false, None),
+    (true, None),
+    (true, Some(mapfile::SectorStatus::Unreadable)),
+    (false, Some(mapfile::SectorStatus::NonTrimmed)),
+];
+
+#[test]
+fn a_finished_image_longer_than_the_disc_is_cut_not_read_again() {
+    for (multipass, bad) in LONG_CASES {
+        let (res, after, image) = copy_over_image(10, b'A', multipass, bad, Box::new(|_, _| None));
+        assert!(
+            res.as_ref().is_ok_and(|r| r.complete == bad.is_none()),
+            "{multipass} {bad:?}: {res:?}"
+        );
+        assert!(after == image[..8192 * 2048], "{multipass} {bad:?}");
+    }
+}
+
+#[test]
+fn another_disc_leaves_a_long_finished_image_as_it_is() {
+    for (multipass, bad) in LONG_CASES {
+        let (res, after, image) = copy_over_image(10, b'B', multipass, bad, Box::new(|_, _| None));
+        assert_disc_mismatch(&res, after == image);
+    }
+}
+
+#[test]
+fn a_long_finished_image_that_cannot_be_checked_keeps_its_excess() {
+    let unreadable: Before = Box::new(|lba, count| {
+        (lba == 16 && count == 1).then_some(Error::DiscRead {
+            sector: 16,
+            status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+            sense: Some(libfreemkv::scsi::ScsiSense {
+                sense_key: 0x03,
+                asc: 0x11,
+                ascq: 0x00,
+            }),
+        })
+    });
+    let (res, after, image) = copy_over_image(10, b'A', false, None, unreadable);
+    assert!(res.as_ref().is_ok_and(|r| r.complete), "{res:?}");
+    assert!(after == image, "the excess was not kept");
 }
 
 fn assert_disc_mismatch(res: &Result<CopyResult>, unchanged: bool) {

@@ -348,3 +348,81 @@ fn a_resumed_owner_waits_under_another_spelling() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("Created by resumed-pass"), "{text}");
 }
+
+// An abandoned consumer may publish its save between two reads of the saved figures: a
+// Stop's counts must all come from one.
+#[test]
+fn a_stopped_pass_reports_the_counts_of_one_save() {
+    use crate::recovery::sweep_contract_tests::{Labelled, disc};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // On the pass's first log line, lets the held save land and waits for it.
+    struct Release {
+        go: Mutex<Option<mpsc::Sender<()>>>,
+        map: PathBuf,
+        old: Vec<u8>,
+    }
+    impl crate::sink::Sink for Release {
+        fn log(&self, _level: crate::sink::Level, _msg: &str) {
+            let Some(go) = self.go.lock().unwrap().take() else {
+                return;
+            };
+            let _ = go.send(());
+            let waited = Instant::now();
+            while std::fs::read(&self.map).is_ok_and(|now| now == self.old)
+                && waited.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The counts are published just after the rename.
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let iso = td.path().join("stopped.iso");
+    let d = disc(200);
+    let path = d.mapfile_for(&iso);
+    std::fs::write(&iso, vec![0u8; 200 * 2048]).unwrap();
+    let mut map = Mapfile::create(&path, d.capacity_bytes, "t").unwrap();
+    map.record(0, d.capacity_bytes, SectorStatus::Finished)
+        .unwrap();
+    map.record(100 * 2048, 2048, SectorStatus::NonTrimmed)
+        .unwrap();
+    map.add_blanked(40);
+    map.flush().unwrap();
+    drop(map);
+    let old = std::fs::read(&path).unwrap();
+
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    WRITE_HOOKS.lock().unwrap().push((
+        path.clone(),
+        HookAt::PreRename,
+        Box::new(move || {
+            let _ = go_rx.recv_timeout(Duration::from_secs(60));
+        }),
+    ));
+    let sink = Release {
+        go: Mutex::new(Some(go_tx)),
+        map: path,
+        old,
+    };
+    let op = libfreemkv::Halt::new();
+    let stop = op.clone();
+    let mut reader = Labelled {
+        label: b'A',
+        sectors: 200,
+        before: Box::new(move |_, _| {
+            stop.cancel();
+            None
+        }),
+    };
+    let halt = crate::EngineHalt::new(&op, None).with_watched_sink(&sink);
+    let opts = crate::PatchOptions::for_patch_pass(false, None, None);
+    let out = crate::recovery::patch_titled(&d, &mut reader, &iso, &opts, &halt, None, None)
+        .expect("a Stop is not an error");
+    assert!(out.halted);
+    assert_eq!(halt.blanked(), 40);
+    assert_eq!(out.bytes_good, 199 * 2048);
+}
