@@ -1068,8 +1068,9 @@ fn sweep_linked(
     // covers_disc reconciliation: a resume against a mismatched mapfile size is
     // unsafe (copy()'s dispatch forces a fresh sweep here too) — under-cover abandons
     // the tail, over-cover reads past capacity. Same downgrade for direct sweep() calls.
-    let mut resume = opts.resume;
-    if resume && mapfile_path.try_exists().map_err(Error::from)? {
+    // With no map there is nothing to resume: an image there is replaced, not written over.
+    let mut resume = opts.resume && mapfile_path.try_exists().map_err(Error::from)?;
+    if resume {
         match mapfile::Mapfile::load(&mapfile_path) {
             Ok(existing) => {
                 // Identity first, crucially BEFORE `stamp_identity` below: that stamps
