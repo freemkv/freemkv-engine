@@ -25,10 +25,9 @@ fn stand_in(dir: &Path, name: &str, takes: &str, hangs: &str) {
     stand_in_that_asks(dir, name, takes, hangs, "none");
 }
 
-// [`stand_in`], as systemd 257 and later for an `asks` other than "none": it lists and takes
-// `--no-ask-password`, and without it waits for a password for a `--what=` in `asks`. An
-// older tool refuses the option. A `--help` is not logged as a call. Each call's
-// `--no-ask-password` (1 or 0) goes to `quiet`.
+// [`stand_in`], as systemd 257 and later for an `asks` other than "none": it takes
+// `--no-ask-password` (1 or 0 per call goes to `quiet`), and without it waits for a password
+// for a `--what=` in `asks`. An older tool refuses it. A `--help` is not logged as a call.
 fn stand_in_that_asks(dir: &Path, name: &str, takes: &str, hangs: &str, asks: &str) {
     let at = dir.display();
     let script = format!(

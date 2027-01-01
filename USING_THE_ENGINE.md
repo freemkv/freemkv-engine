@@ -309,8 +309,11 @@ let scope = mkv_staging_scope(&disc, &mut *reader, &title_indices, keep_iso)?;
 let job = job.with_selection(Selection::Titles(title_indices.clone()));
 let mp = multipass_rip_staged(&disc, &mut *reader, iso_path, &job, &opts,
                               scope.as_deref(), &sink)?;
-if scope.is_some() {
-    // Not a whole-disc image: delete it after a successful mux, even with keep_iso.
+// A scoped mapfile means the image is not a whole disc: delete it after a successful
+// mux, even with keep_iso. A staging over a partly copied whole-disc image leaves the
+// map unscoped: keep that image, an `iso://` run resumes it.
+if Mapfile::load(&mapfile_path_for(iso_path))?.scope().is_some() {
+    // delete the image and its mapfile
 }
 ```
 
