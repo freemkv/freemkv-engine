@@ -372,8 +372,8 @@ impl AudioPreference {
         self.0.is_empty()
     }
 
-    // Count requested languages, not tracks: duplicate tracks add no coverage. Of titles that cover
-    // as many, the one with more exact tags wins. `languages` are resolved once per title.
+    // Count requested languages, not tracks: duplicate tracks add no coverage. More exact tags rank
+    // first, then more covered. `languages` are resolved once per title.
     pub(crate) fn score_languages(&self, languages: &[Option<Language>]) -> usize {
         let count = |matches: &dyn Fn(Language, Language) -> bool| {
             self.0
@@ -381,7 +381,7 @@ impl AudioPreference {
                 .filter(|&&wanted| languages.iter().flatten().any(|&l| matches(l, wanted)))
                 .count()
         };
-        count(&same_language) * (self.0.len() + 1) + count(&|a, b| a == b)
+        count(&|a, b| a == b) * (self.0.len() + 1) + count(&same_language)
     }
 }
 
