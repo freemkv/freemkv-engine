@@ -69,6 +69,15 @@ project follows semantic versioning.
 - Syncing and verifying report their speed and time left; they looked stalled.
 - Muxing, copying and extracting between fast disks show speeds above 1 GiB/s.
 - A key refusal before the first title also sends `Event::TitleFailed`.
+- **An ISO whose rip was stopped part-way is refused (E6022) as the source of an ISO copy or a folder.** The sectors never read were written out as zeros and reported as a success. Recorded damage does not refuse it.
+- A staged MKV rip over a partly copied whole-disc image retries only the sectors it needs, no longer fails with E6021 for a stream file it does not need, and leaves damage elsewhere on the disc out of its pending and unreadable counts. That damage stays retryable; it was written off as unreadable.
+- A staged rip is no longer complete, or rated Clean, over damage in a ripped title that lies outside what was staged.
+- Under `OnPatchFailure::Finish` and `AfterWedge::Stop`, a drive that is gone or empty when a retry pass starts ends the run as wedged and resumable. Its damage was written off as unreadable.
+- When the disc may have been changed during a retry pass and cannot be checked, the pass ends (E4000) instead of writing what may be another disc's data. A drive that is not ready yet is waited for.
+- `bytes_bad_in_title_from_mapfile` reports the recorded damage, up to the title's size, for a title with unknown extents. It said 0.
+- A recovery resuming a mapfile that does not name its raw/decrypted mode reports the progress it starts from, not zeros.
+- A mapfile with too many gaps or scope ranges is refused, and the largest one accepted can be saved and loaded again.
+- Retry passes no longer read a sector again that the sector before it already brought back.
 
 ## [1.8.15] — 2026-12-30
 
