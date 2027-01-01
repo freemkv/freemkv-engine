@@ -4694,6 +4694,41 @@ fn a_scoped_runs_severity_counts_each_bad_sector_once() {
     }
 }
 
+// A staged pass of a disc image is scored by all the damage the image records.
+#[test]
+fn a_scoped_disc_image_is_scored_by_damage_outside_its_scope() {
+    let (_dir, iso) = scratch_iso("scoped-image-score");
+    let disc = test_disc(4096, vec![test_title(0, 20)]);
+    std::fs::write(&iso, vec![0u8; disc.capacity_bytes as usize]).unwrap();
+    let mut map = Mapfile::create(&disc.mapfile_for(&iso), disc.capacity_bytes, "t").unwrap();
+    map.set_raw(true);
+    map.record(0, disc.capacity_bytes, SectorStatus::Finished)
+        .unwrap();
+    map.record(1000 * 2048, 600 * 2048, SectorStatus::NonTrimmed)
+        .unwrap();
+    map.flush().unwrap();
+    drop(map);
+    let opts = MultipassOpts {
+        max_passes: 1,
+        is_iso_output: true,
+        ..Default::default()
+    };
+    let mut reader = ZeroReader { capacity: 4096 };
+    let sink = crate::sink::NoopSink;
+    let scope = Some(&[(0u32, 20u32)][..]);
+    let r = multipass_rip_staged(
+        &disc,
+        &mut reader,
+        &iso,
+        &raw_job(&iso),
+        &opts,
+        scope,
+        &sink,
+    )
+    .expect("a rip");
+    assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
+}
+
 // A patch pass whose output hung: the mapfile on that output is not read again, so the loss
 // is unmeasured, the run aborts and the damage stays retryable.
 #[test]
