@@ -1123,6 +1123,8 @@ pub(crate) fn recover(
     let titles = measured_titles(disc, job, &empty_title);
     let main_title = progress_main_title(disc, job);
     if !plan.multipass {
+        // Every pass loads its own copy.
+        drop(prior);
         return single_pass(
             disc,
             host.reader(),
@@ -1146,6 +1148,8 @@ pub(crate) fn recover(
         (Some(m), true) => resumed_progress(m, disc, iso_path, job, scope.as_deref()),
         _ => MapStats::default(),
     };
+    // Every pass loads its own copy.
+    drop(prior);
     let mut passes = 0u32;
     let (mut last_good, mut last_unreadable, mut last_pending, mut halted);
     {
