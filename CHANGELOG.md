@@ -158,6 +158,18 @@ project follows semantic versioning.
 - A clip opened from a disc folder whose key file cannot be read says so in the log.
 - A drive capture logs a warning when a vendor READ BUFFER query fails instead of being refused.
 - A remux queued behind a staged one that is itself waiting for its staging file no longer times out after 30 s (E9073).
+- A disc image holding data that could not be decrypted is no longer reported complete: the run warns with the number of 6144-byte units, also when the copy is run again. The image is kept.
+- Running a copy again with another disc in the drive is refused (E6011) instead of reporting the finished image as that disc's copy, also for DVDs and unencrypted Blu-rays.
+- A Stop pressed while a pass is starting ends as a Stop, not as an error.
+- If the disc may have been swapped and the drive connection drops before it can be checked, the retry pass ends instead of reading the other disc into the image.
+- A swapped disc is also noticed when the image's disc descriptors cannot be read, and a descriptor that is the same on every disc no longer counts as proof.
+- An image cut to less than 96 KiB is read again from the start.
+- Using an image that was cut shorter than its mapfile says as a whole disc is refused (E6015) instead of giving a short disc.
+- A rip whose output drive hangs while the disc drive drops out is no longer swept again into the hung output.
+- On a full volume, an image that an abandoned writer still holds is kept with its mapfile.
+- Adding titles to a staged image stops on a drive reset like any other sweep that reads.
+- A USB bridge fault no longer uses up a slow drive's "not ready" retries.
+- A damaged mapfile with a very long line no longer takes gigabytes of memory to refuse.
 
 ## [1.8.15] — 2026-12-30
 
