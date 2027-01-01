@@ -1477,7 +1477,8 @@ fn a_sequel_is_looked_up_under_its_own_number() {
 #[test]
 fn packaging_codes_are_still_peeled() {
     for code in [
-        "BD3", "UPT1", "G51", "D2", "3D", "4K", "BDROM1", "DVD5", "DVD9",
+        "BD3", "UPT1", "G51", "D2", "3D", "4K", "BDROM1", "DVD5", "DVD9", "DVDROM1", "CDROM1",
+        "DISCO1", "DISQUE1",
     ] {
         let label = format!("HEAT_{code}");
         assert!(is_confident_match(&label, "Heat", 1995), "{label}");
@@ -1489,6 +1490,8 @@ fn a_season_part_or_disc_number_still_reaches_the_bare_title() {
     for (label, title) in [
         ("BREAKING_BAD_S5_PART2", "Breaking Bad"),
         ("SAMURAI_CHAMPLOO_VOL1", "Samurai Champloo"),
+        ("SAMURAI_CHAMPLOO_VOL2_SEASON_1", "Samurai Champloo"),
+        ("SAMURAI_CHAMPLOO_VOL2_S1", "Samurai Champloo"),
         ("DUNE_PART1", "Dune"),
         ("HEAT_DISC1OF2", "Heat"),
     ] {

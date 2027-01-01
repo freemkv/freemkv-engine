@@ -869,7 +869,8 @@ fn is_roman_numeral(s: &str) -> bool {
 // words; "dvd" is here because it reads as a roman numeral there. Any other word of two letters
 // or more is the title's, so an unknown one is reviewed.
 const CODE_PREFIXES: &[&str] = &[
-    "ac", "cd", "dd", "disc", "disk", "dts", "dvd", "hdr", "mpeg", "upt",
+    "ac", "cd", "cdrom", "dd", "disc", "disco", "disk", "disque", "dts", "dvd", "dvdrom", "hdr",
+    "mpeg", "upt",
 ];
 
 // Words that number the parts of one title: part 1 is often filed under the title alone.
@@ -974,12 +975,15 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
         let last = toks[kept - 1];
         let head = toks[..kept - 1].join(" ");
         // A sequel's number run on: ask with the space TMDB's titles have, and peel no further.
-        // After a season marker it numbers the show's discs, and is peeled as before.
-        if season_from_label(&head).is_none()
-            && let Some((word, number)) = joined_number(last)
-        {
+        // Beside a season marker it numbers the show's discs, and is peeled as before.
+        let numbered = joined_number(last).filter(|(word, _)| {
+            let part = PART_WORDS.contains(&word.to_lowercase().as_str());
+            season_from_label(&head).is_none()
+                && !(part && season_from_label(&toks[kept..].join(" ")).is_some())
+        });
+        if let Some((word, number)) = numbered {
             let spaced = clean_label(&format!("{head} {word} {number}"), true);
-            if !variants.contains(&spaced) {
+            if !spaced.is_empty() && !variants.contains(&spaced) {
                 variants.push(spaced);
             }
             let first_part = number.trim_start_matches('0') == "1"
