@@ -949,8 +949,7 @@ fn cut_image(path: &std::path::Path, map: &mapfile::Mapfile) -> Result<Option<(u
     }
     let finished = map.ranges_with(&[mapfile::SectorStatus::Finished]);
     let end = finished.last().map_or(0, |&(p, n)| p.saturating_add(n));
-    let held = image.len.div_ceil(2048).saturating_mul(2048);
-    Ok((end > held).then_some((image.len, end)))
+    Ok((end > image.len).then_some((image.len, end)))
 }
 
 /// Refuse the image at `path` as a whole-disc image (`iso://` copy, `dir://` extract) when its
