@@ -1149,7 +1149,11 @@ fn land_verified(
         }
         return Err(e);
     }
-    cleanup.disarm(landing);
+    // A publish by hard link can leave the landing behind. Only then, still the target's own
+    // file, is it ours to remove: a renamed landing's name is free for another host.
+    if !aliases(landing, &job.target) {
+        cleanup.disarm(landing);
+    }
     // The rename committed: a Stop or a failure during the folder sync cuts only the sync
     // short (§2.6, §4.4), and the caller is still told the target was replaced.
     match sync_parent(rio, &job.target, halt) {
