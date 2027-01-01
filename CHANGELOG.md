@@ -149,6 +149,15 @@ project follows semantic versioning.
 - Stop now works while an image is checked against its disc, and oversized key files in an image are no longer read.
 - Disc text can no longer break or reorder log lines with line separators, direction marks or escapes.
 - A null read test makes its temp folder private again before it uses it.
+- A 3-D sequel whose title goes on after "3-D" ("Spy Kids 3-D: Game Over") is held for review, no longer filed as the first film, and `JAWS_3D` matches "Jaws 3-D".
+- Titles with an apostrophe match labels written without it (`SCHINDLERS_LIST`, `OCEANS_ELEVEN`). They were always held for review.
+- `BD25`, `BD50` and `BD66` in a label are the disc's capacity, no longer disc number 25, 50 or 66.
+- A null read test runs when its temp folder is on a mount that cannot set permissions.
+- A remux or title run whose mapfile is removed or stops being readable after the image was opened is checked against the copy read at the open, so never-read sectors are still refused (E6022); if there is none, it warns.
+- A Stop while keys are looked up before the first title is logged as a stop, not as a key refusal.
+- A clip opened from a disc folder whose key file cannot be read says so in the log.
+- A drive capture logs a warning when a vendor READ BUFFER query fails instead of being refused.
+- A remux queued behind a staged one that is itself waiting for its staging file no longer times out after 30 s (E9073).
 
 ## [1.8.15] — 2026-12-30
 
