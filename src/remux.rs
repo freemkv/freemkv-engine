@@ -426,6 +426,21 @@ fn muxed_runtime(probe: &libfreemkv::MkvProbe) -> Option<f64> {
     probe.last_cue_secs.or(probe.duration_secs)
 }
 
+// The runtime a verify found, also when that runtime is why it failed.
+fn verified_runtime(verified: &io::Result<libfreemkv::MkvProbe>) -> Option<f64> {
+    use libfreemkv::Error::RemuxVerifyFailed;
+    match verified {
+        Ok(probe) => muxed_runtime(probe),
+        Err(e) => match e.get_ref()?.downcast_ref::<libfreemkv::Error>()? {
+            RemuxVerifyFailed {
+                kind: RemuxVerifyKind::RuntimeMismatch { have_secs, .. },
+                ..
+            } => Some(*have_secs),
+            _ => None,
+        },
+    }
+}
+
 fn verify_failed(path: &Path, kind: RemuxVerifyKind) -> io::Error {
     let path = path.display().to_string();
     libfreemkv::Error::RemuxVerifyFailed { kind, path }.into()
@@ -1113,7 +1128,7 @@ fn land_verified(
             sink.event(&Event::Verify {
                 path,
                 ok: verified.is_ok(),
-                runtime_secs: verified.as_ref().ok().and_then(muxed_runtime),
+                runtime_secs: verified_runtime(&verified),
                 expected_secs: title.duration_secs,
             });
         }
