@@ -1144,8 +1144,14 @@ fn sweep_linked(
         // An interrupted rename is settled before this pass reads around it.
         names::settle_before_pass(path)
     };
-    let mut map = mapfile::Mapfile::open_or_create(&mapfile_path, total_bytes, MAPFILE_CREATOR)
-        .map_err(Error::from)?;
+    // A fresh sweep never loads: an abandoned writer may have put its old map back since the
+    // removal, and `create` replaces it under the commit lock.
+    let mut map = if resume {
+        mapfile::Mapfile::open_or_create(&mapfile_path, total_bytes, MAPFILE_CREATOR)
+    } else {
+        mapfile::Mapfile::create(&mapfile_path, total_bytes, MAPFILE_CREATOR)
+    }
+    .map_err(Error::from)?;
 
     // The disc's identity for a later resume (KU §4.1): its hash and VID fingerprint only,
     // never a key byte or a raw VID (J6).
