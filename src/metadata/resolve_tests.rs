@@ -455,6 +455,8 @@ fn windows_device_names_get_an_underscore() {
     ] {
         assert_eq!(sanitize_display(name), want, "{name}");
     }
+    let long = format!("con.{}", "x".repeat(300));
+    assert_eq!(sanitize_display(&long).len(), 200);
     let film = meta("Nul", 0, Some(MediaKind::Movie));
     assert_eq!(rel(&film, "x.mkv"), "Nul_/Nul_.mkv");
 }

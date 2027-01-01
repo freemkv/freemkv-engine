@@ -384,3 +384,18 @@ fn a_mistyped_language_does_not_hide_the_requested_cut() {
         );
     }
 }
+
+// Wanted Mandarin and Cantonese: a plain Chinese cut covers both only through the general code.
+#[test]
+fn an_exact_tag_outranks_a_general_one_covering_more_languages() {
+    const CHINESE: Layout = &[
+        (&["A", "B-en", "C"], &["cmn"]),
+        (&["A", "B-de", "C"], &["zho"]),
+    ];
+    for shape in [Shape::Dvd, Shape::Bd] {
+        assert_eq!(
+            picks(shape, CHINESE, None, &langs(&["cmn", "yue"])),
+            vec![0]
+        );
+    }
+}

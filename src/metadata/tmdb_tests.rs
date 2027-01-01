@@ -1337,6 +1337,9 @@ fn an_all_caps_label_is_not_confidently_shortened() {
     .unwrap();
     assert_eq!(guess.title, "Star Trek");
     assert!(is_confident_match("HEAT_UE", "Heat", 1995));
+    for label in ["THE_THING_WS", "THE_THING_FS", "THE_THING_PAL"] {
+        assert!(is_confident_match(label, "The Thing", 1982), "{label}");
+    }
     assert!(is_confident_match("Some Film XYZ", "Some Film", 2001));
 }
 
