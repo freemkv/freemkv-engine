@@ -553,16 +553,17 @@ impl DiscWitness {
     }
 }
 
-// An ISO 9660 volume descriptor ("CD001", ECMA-119 8.1), or a UDF Primary Volume Descriptor
-// (ECMA-167 3/10.1: tag 1 with its own checksum and location, 3/7.2). Written once per volume,
-// unlike the integrity descriptor.
+// An ISO 9660 primary or supplementary volume descriptor (ECMA-119 8.1.1: types 1 and 2; a boot
+// record or the set terminator names no volume), or a UDF Primary Volume Descriptor (ECMA-167
+// 3/10.1: tag 1 with its own checksum and location, 3/7.2).
 fn names_volume(lba: u32, s: &[u8]) -> bool {
     let sum = s[..16]
         .iter()
         .enumerate()
         .filter(|&(i, _)| i != 4)
         .fold(0u8, |a, (_, &b)| a.wrapping_add(b));
-    s[1..6] == *b"CD001" || (s[..2] == [1, 0] && s[4] == sum && s[12..16] == lba.to_le_bytes())
+    (matches!(s[0], 1 | 2) && s[1..6] == *b"CD001")
+        || (s[..2] == [1, 0] && s[4] == sum && s[12..16] == lba.to_le_bytes())
 }
 
 // Refuses to add to an image the sectors of a disc proven another than the image's (E6011).
