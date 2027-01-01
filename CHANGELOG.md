@@ -194,6 +194,7 @@ project follows semantic versioning.
 - A single-pass or staged rip whose mapfile cannot be read back says so, instead of only reporting that it is not complete.
 - After a Stop on an output that hangs, the good and undecryptable figures always come from the same save.
 - Log: the warning about a drive that starts failing fast names its count as the pass's total errors, and sweep messages no longer name a function that does not exist.
+- A UHD disc whose forensic segment table only reads on a later pass is decrypted with the keys found from the image; the blocks that need them were blanked.
 
 ## [1.8.15] — 2026-12-30
 
