@@ -206,6 +206,9 @@ fn counter_reset_restarts_cleanly() {
     let speed = s.observe(t0 + Duration::from_secs(2), 0);
     assert_eq!(speed, 0.0, "reset re-anchors → no rate yet");
     assert_eq!(s.samples.len(), 1, "reset cleared the window");
+    // The next sample is measured from the reset, not against the old pass's count.
+    let next = s.observe(t0 + Duration::from_secs(3), 50 * 1_048_576);
+    assert!((next - 50.0).abs() < 0.01, "50 MiB in 1 s, got {next}");
 }
 
 #[test]

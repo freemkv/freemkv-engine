@@ -27,7 +27,8 @@ fn stand_in(dir: &Path, name: &str, takes: &str, hangs: &str) {
 
 // [`stand_in`], as systemd 257 and later for an `asks` other than "none": it lists and takes
 // `--no-ask-password`, and without it waits for a password for a `--what=` in `asks`. An
-// older tool refuses the option. A `--help` is not logged as a call.
+// older tool refuses the option. A `--help` is not logged as a call. Each call's
+// `--no-ask-password` (1 or 0) goes to `quiet`.
 fn stand_in_that_asks(dir: &Path, name: &str, takes: &str, hangs: &str, asks: &str) {
     let at = dir.display();
     let script = format!(
@@ -40,6 +41,7 @@ if [ "$1" = --help ]; then
 fi
 echo "{name} $1" >> '{at}/calls'
 case " $* " in *' --no-ask-password '*) quiet=1 ;; *) quiet=0 ;; esac
+echo "$quiet" >> '{at}/quiet'
 [ "$quiet" = 1 ] && [ '{asks}' = none ] && exit 1
 wait_for_ever() {{ echo $$ >> '{at}/hung'; exec sleep 30; }}
 case "$1" in
@@ -231,6 +233,8 @@ fn a_slow_help_does_not_cost_the_full_lock() {
     std::fs::write(dir.path().join("slow-help"), b"").unwrap();
     let calls = run_case(NAME, dir.path());
     assert_eq!(calls, ["systemd-inhibit --what=sleep:idle"]);
+    let quiet = std::fs::read_to_string(dir.path().join("quiet")).unwrap();
+    assert_eq!(quiet, "1\n", "asked in the way that cannot prompt");
 }
 
 // An older tool, whose first start takes a while on a slow disk, does not know the option that

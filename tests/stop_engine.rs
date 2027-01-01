@@ -494,6 +494,33 @@ fn patch_stop_mid_read() {
     mapfile_is_sane(&iso, 256, 192..=256);
 }
 
+// The same Stop through `copy_with`, which dispatches a swept, damaged image to patch.
+#[test]
+fn copy_stop_mid_read_on_the_patch_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("d.iso");
+    swept_with_damage(&iso);
+    let mut reader = Script::new(256, 0..0);
+    let (op, after, late) = (Halt::new(), reader.after.clone(), reader.late.clone());
+    let hook_op = op.clone();
+    reader.hook = Box::new(move |_, _| {
+        if !hook_op.is_cancelled() {
+            hook_op.cancel();
+            after.store(true, Ordering::SeqCst);
+        }
+    });
+    let _awake = freemkv_engine::KeepAwake::acquire();
+    let opts = CopyOptions {
+        multipass: true,
+        ..Default::default()
+    };
+    let out = freemkv_engine::copy_with(&op, &disc(256), &mut reader, &iso, &opts);
+    assert!(out.is_stopped(), "{out:?}");
+    assert_eq!(late.load(Ordering::SeqCst), 0, "a READ after the Stop");
+    assert!(out.value().unwrap().halted);
+    mapfile_is_sane(&iso, 256, 192..=256);
+}
+
 // ET6 `multipass_stop_between_passes`: a Stop that lands as the sweep ends runs no patch pass.
 // Sectors 64..72 fail (a recovered-error sense: no 30 s zone-entry pause), so the pass has
 // damage to retry and only the Stop keeps it from running.
