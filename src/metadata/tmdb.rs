@@ -407,7 +407,7 @@ fn lookup_using(
         };
         if let Some(best) = pick_best(&variant, results, prefer_tv, &years) {
             // An exact title ends the search, confident or not: shorter ones only guess worse.
-            if year_matches(best.year, &years) && norm(&best.title) == norm(&variant) {
+            if year_matches(best.year, &years) && same_title(&best.title, &variant) {
                 return Ok(Some(best));
             }
             if fallback
@@ -428,6 +428,7 @@ fn lookup_using(
 /// Normalize a title for comparison: lowercase, every run of non-alphanumerics
 /// collapses to one space, trimmed. So "Top Gun: Maverick" and the disc label
 /// "Top Gun Maverick" both become "top gun maverick".
+/// "3-D" and "3D" are one word.
 fn norm(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut sep = true; // leading: suppress a leading space
@@ -442,7 +443,16 @@ fn norm(s: &str) -> String {
             sep = true;
         }
     }
-    out.trim_end().to_string()
+    // "3-D" in a title is "3D" in a label.
+    let spaced = format!(" {} ", out.trim_end());
+    spaced.replace(" 3 d ", " 3d ").trim().to_string()
+}
+
+// Whether `a` and `b` are one title. A label has no apostrophe: "Schindler's" is SCHINDLERS
+// there, or SCHINDLER_S.
+fn same_title(a: &str, b: &str) -> bool {
+    let joined = |s: &str| norm(&s.replace(['\'', '\u{2018}', '\u{2019}', '\u{02BC}'], ""));
+    norm(a) == norm(b) || joined(a) == joined(b)
 }
 
 /// Is the resolved `title`/`year` a CONFIDENT match for the disc `label`?
@@ -456,7 +466,7 @@ pub fn is_confident_match(label: &str, title: &str, year: u16) -> bool {
     year_matches(year, &years)
         && peeled_variants(label, true)
             .iter()
-            .any(|v| norm(v) == norm(title))
+            .any(|v| same_title(v, title))
 }
 
 fn year_matches(year: u16, explicit_years: &[u16]) -> bool {
@@ -472,11 +482,17 @@ pub fn exact_match<'a>(
     kind: MediaKind,
     year: u16,
 ) -> Option<&'a TmdbResult> {
-    let mut hits = results.iter().filter(|r| {
-        r.media_type == kind && norm(&r.title) == norm(name) && (year == 0 || r.year == year)
-    });
-    let hit = hits.next()?;
-    hits.next().is_none().then_some(hit)
+    let named = |same: fn(&str, &str) -> bool| {
+        let mut hits = results.iter().filter(|r| {
+            r.media_type == kind && same(&r.title, name) && (year == 0 || r.year == year)
+        });
+        let hit = hits.next()?;
+        Some(hits.next().is_none().then_some(hit))
+    };
+    // The name as typed first: one that differs by an apostrophe counts only when none has it.
+    named(|a, b| norm(a) == norm(b))
+        .or_else(|| named(same_title))
+        .flatten()
 }
 
 /// Return up to `limit` candidate matches for `query`, best first (exact dated
@@ -501,12 +517,11 @@ fn rank_search_results(
     results: &[serde_json::Value],
     limit: usize,
 ) -> Vec<TmdbResult> {
-    let want = norm(query);
     let mut parsed: Vec<(TmdbResult, f64, bool)> = results
         .iter()
         .filter_map(parse_result)
         .map(|(r, pop)| {
-            let exact = r.year > 0 && norm(&r.title) == want;
+            let exact = r.year > 0 && same_title(&r.title, query);
             (r, pop, exact)
         })
         .collect();
@@ -526,11 +541,11 @@ fn pick_best(
     prefer_tv: bool,
     years: &[u16],
 ) -> Option<TmdbResult> {
-    let want = norm(query);
+    let named = !norm(query).is_empty();
     // Rank exact title with the requested year first, then the original
     // (exact, dated, tv_preferred, popularity) order for best-effort guesses.
     let key = |cand: &TmdbResult, pop: f64| {
-        let exact = cand.year > 0 && !want.is_empty() && norm(&cand.title) == want;
+        let exact = cand.year > 0 && named && same_title(&cand.title, query);
         (
             u8::from(exact) + u8::from(exact && year_matches(cand.year, years)),
             cand.year > 0,
