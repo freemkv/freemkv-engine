@@ -272,6 +272,10 @@ fn shaped(
         return Ok(json);
     }
     tracing::warn!("tmdb: the response is JSON, but not a TMDB answer");
+    client.sink.log(
+        crate::Level::Warn,
+        "TMDB: the response is not a TMDB answer",
+    );
     client.problem.set(Some(Problem::Unreadable));
     Err(Failure::Next)
 }
