@@ -101,6 +101,23 @@ project follows semantic versioning.
 - Retry passes over many small damaged areas report progress about four times a second, not twice per area.
 - A resumed rip waits for a stuck earlier write to the same mapfile also when the path is spelled another way.
 - A failed rename of the decrypted folder no longer leaves a `.names-undo` file beside the image.
+- An MKV rip whose titles read clean no longer marks damage elsewhere on the disc as permanently unreadable when no retry pass tried it: a later run can still recover it.
+- A stopped, interrupted or single-pass rip reports the damage it recorded in `lost_bytes`; it reported 0 while that damage could still be retried.
+- The severity of a staged rip counts what every selected title is missing, not only the worst one.
+- A rip whose output folder stops responding during a retry pass ends and can be stopped; it could hang for good.
+- A drive that disappears as a retry pass starts is reported as a drive fault, not as disc damage, and an image that cannot be written no longer triggers a drive recovery.
+- A Stop pressed while the drive is being recovered ends the rip as stopped, not as failed.
+- A Stop during a staged MKV rip returns at once when the output folder hangs.
+- The first pass of a rip no longer starts at the old progress when the image was deleted or cut short.
+- A Stop during a remux's sync or check is seen at once on a slow or hung network share.
+- A remux that lost data or left out a stream says so before it replaces the existing file.
+- A failed title whose file cannot be checked is named in the log, so it is not taken for a whole one.
+- A remux that could not be published says when an empty or unchecked file may be left at the target.
+- A remux check that fails on the runtime reports the runtime it found.
+- A default audio language that no track has, or that is not a language, is reported in the log.
+- A second `null://` read test of a disc in the same process reads the disc again, also after its temp folder was removed.
+- The debug output of a plan no longer shows the key service's URL, which can hold a password.
+- An empty title list no longer blocks an image, folder or read-test job in preflight.
 
 ## [1.8.15] — 2026-12-30
 
