@@ -208,6 +208,9 @@ project follows semantic versioning.
 - When the finished image cannot be examined for the decrypted-name step, this is logged and reported instead of passing silently.
 - Progress keeps showing current damage figures while the output is slower than the drive.
 - The language tag `ksh-oecher` (Aachen dialect) is accepted.
+- The warning that an image in the other raw/decrypted mode is being overwritten is given only when it is. It also came when the rip was refused or stopped and the image was kept.
+- Writing into the `ADV_OBJ` folder of the HD DVD folder being read is refused, like its other disc folders. It could replace the disc's playlist.
+- A staged rip's damage rating counts what the titles miss outside the staged part also when the staged part has bad sectors. Such a rip could be rated Cosmetic with most of a title missing. A sector two titles share is counted once.
 
 ## [1.8.15] — 2026-12-30
 
