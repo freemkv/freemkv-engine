@@ -4323,15 +4323,19 @@ fn an_image_that_cannot_be_opened_for_a_retry_pass_is_not_a_wedge() {
 // A run with no verdict counts the damage on record: all of it, and never the unread rest.
 #[test]
 fn a_run_without_a_verdict_counts_its_recorded_damage() {
-    for (max_passes, stopped) in [(3, true), (0, true), (0, false)] {
+    for (max_passes, stopped, read) in [
+        (3, true, 2000),
+        (0, true, 2000),
+        (0, false, 4096),
+        (0, true, 4096),
+    ] {
         let (_dir, iso) = scratch_iso("damage-no-verdict");
         let disc = test_disc(4096, vec![test_title(0, 4096)]);
         let total = disc.capacity_bytes;
         std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
         let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
         map.set_raw(true);
-        let read = if stopped { 2000 * 2048 } else { total };
-        map.record(0, read, SectorStatus::Finished).unwrap();
+        map.record(0, read * 2048, SectorStatus::Finished).unwrap();
         map.record(1000 * 2048, 8 * 2048, SectorStatus::NonTrimmed)
             .unwrap();
         map.flush().unwrap();
@@ -4814,4 +4818,185 @@ fn a_stop_while_a_single_pass_is_set_up_is_a_stop() {
         &halt,
     );
     assert!(matches!(r, Err(libfreemkv::Error::Halted)), "{r:?}");
+}
+
+// A source that ends for good at the sector it holds.
+struct EndsAt(u32);
+impl libfreemkv::SectorSource for EndsAt {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> libfreemkv::Result<usize> {
+        if lba <= self.0 && self.0 < lba + u32::from(count) {
+            return Err(libfreemkv::Error::SourceTerminated);
+        }
+        let n = usize::from(count) * 2048;
+        buf[..n].fill(0);
+        Ok(n)
+    }
+    fn capacity_sectors(&self) -> u32 {
+        4096
+    }
+}
+
+// The units a retry pass blanked and saved count, though the pass then failed.
+#[test]
+fn a_failed_retry_pass_still_reports_the_units_it_blanked() {
+    let (_dir, iso) = scratch_iso("failed-pass-blanked");
+    let disc = test_disc(4096, vec![test_title(0, 4096)]);
+    let total = disc.capacity_bytes;
+    std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+    let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
+    map.set_raw(true);
+    map.record(0, total, SectorStatus::Finished).unwrap();
+    map.record(1000 * 2048, 64 * 2048, SectorStatus::NonTrimmed)
+        .unwrap();
+    map.record(3000 * 2048, 2048, SectorStatus::NonTrimmed)
+        .unwrap();
+    map.flush().unwrap();
+    drop(map);
+    let opts = MultipassOpts {
+        max_passes: 2,
+        is_iso_output: true,
+        on_patch_failure: OnPatchFailure::Finish,
+        ..Default::default()
+    };
+    let sink = HookSink::new("never-logged-trigger", false, Box::new(|| {}));
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None).with_sink(&sink);
+    crate::recovery::FIRST_BLANKED.set(400);
+    let r = recover(
+        &disc,
+        &mut ReaderHost(&mut EndsAt(3000)),
+        &iso,
+        &raw_job(&iso),
+        &opts,
+        None,
+        &sink,
+        &halt,
+    );
+    crate::recovery::FIRST_BLANKED.set(0);
+    let r = r.expect("Finish reports a result");
+    assert_eq!(r.passes, 1, "{r:?}");
+    assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
+    assert!(sink.logged(Level::Warn, "could not be decrypted"));
+}
+
+// A stopped run rates the data it could not decrypt, though no range is damaged.
+#[test]
+fn a_stopped_run_scores_its_undecryptable_units() {
+    for (max_passes, read) in [(3, 4096), (3, 2000), (0, 2000)] {
+        let (_dir, iso) = scratch_iso("stopped-blanked");
+        let disc = test_disc(4096, vec![test_title(0, 4096)]);
+        let total = disc.capacity_bytes;
+        std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+        let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
+        map.set_raw(true);
+        map.record(0, read * 2048, SectorStatus::Finished).unwrap();
+        map.add_blanked(1000);
+        map.flush().unwrap();
+        drop(map);
+        let opts = MultipassOpts {
+            max_passes,
+            is_iso_output: true,
+            ..Default::default()
+        };
+        let op = libfreemkv::Halt::new();
+        op.cancel();
+        let halt = crate::EngineHalt::new(&op, None);
+        let r = recover(
+            &disc,
+            &mut ReaderHost(&mut ZeroReader { capacity: 4096 }),
+            &iso,
+            &raw_job(&iso),
+            &opts,
+            None,
+            &crate::sink::NoopSink,
+            &halt,
+        )
+        .expect("a partial result");
+        assert!(r.halted, "{r:?}");
+        assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
+        assert!(r.main_lost_ms.is_nan(), "{r:?}");
+        assert_eq!(r.lost_bytes, 0, "{r:?}");
+    }
+}
+
+#[test]
+fn a_wedged_run_scores_its_undecryptable_units() {
+    let (_dir, iso) = scratch_iso("wedged-blanked");
+    let disc = test_disc(8192, vec![test_title(0, 8192)]);
+    let total = disc.capacity_bytes;
+    std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+    let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
+    map.set_raw(true);
+    map.record(0, total, SectorStatus::Finished).unwrap();
+    map.record(4000 * 2048, 2048, SectorStatus::NonTrimmed)
+        .unwrap();
+    map.add_blanked(1000);
+    map.flush().unwrap();
+    drop(map);
+    let mut reader = WedgeOnPatchReader {
+        capacity: 8192,
+        bad_lba: 4000,
+        sweep_done: true,
+    };
+    let opts = MultipassOpts {
+        max_passes: 1,
+        is_iso_output: true,
+        ..Default::default()
+    };
+    let r = multipass_rip(
+        &disc,
+        &mut reader,
+        &iso,
+        &raw_job(&iso),
+        &opts,
+        &crate::sink::NoopSink,
+    )
+    .expect("a wedged result");
+    assert!(r.wedged, "{r:?}");
+    assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
+}
+
+// Where undecryptable units lie is not recorded, so no run may answer "0 ms lost" beside them.
+#[test]
+fn undecryptable_units_are_never_reported_as_no_loss() {
+    for max_passes in [0, 2] {
+        let (_dir, iso) = scratch_iso("blanked-no-loss");
+        let disc = test_disc(4096, vec![test_title(0, 4096)]);
+        let total = disc.capacity_bytes;
+        std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+        let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
+        map.set_raw(true);
+        map.record(0, total, SectorStatus::Finished).unwrap();
+        map.add_blanked(200);
+        map.flush().unwrap();
+        drop(map);
+        let opts = MultipassOpts {
+            max_passes,
+            is_iso_output: true,
+            ..Default::default()
+        };
+        let op = libfreemkv::Halt::new();
+        let halt = crate::EngineHalt::new(&op, None);
+        let r = recover(
+            &disc,
+            &mut ReaderHost(&mut ZeroReader { capacity: 4096 }),
+            &iso,
+            &raw_job(&iso),
+            &opts,
+            None,
+            &crate::sink::NoopSink,
+            &halt,
+        )
+        .expect("a finished image");
+        assert!(r.main_lost_ms.is_nan(), "max_passes {max_passes}: {r:?}");
+        assert_eq!(r.lost_bytes, 0, "{r:?}");
+        assert!(!r.aborted_for_loss && !r.complete, "{r:?}");
+        assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
+    }
 }

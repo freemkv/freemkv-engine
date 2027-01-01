@@ -184,7 +184,10 @@ impl<F: ImageFile> SweepSink<F> {
             recycle: super::BufReturn::default(),
             fresh_image: false,
             sent_epoch: None,
+            #[cfg(not(test))]
             blanked_next: 0,
+            #[cfg(test)]
+            blanked_next: super::FIRST_BLANKED.get(),
             stop: Halt::new(),
             stop_seen: None,
             stop_drain: STOP_DRAIN,
