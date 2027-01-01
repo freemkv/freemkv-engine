@@ -1810,6 +1810,14 @@ fn sweep_linked(
         reader.set_speed(0xFFFF);
     }
 
+    // A Stop during a read on a dead bus ends the pass as a Stop, as in the patch loop.
+    if halt.is_cancelled()
+        && let Some(e) = producer_err.take_if(|e| e.is_scsi_transport_failure())
+    {
+        tracing::warn!(target: "freemkv::disc", error = %e, "sweep: stopped as the drive transport failed");
+        halt_requested = true;
+    }
+
     if tick_owed
         && !halt_requested
         && producer_err.is_none()

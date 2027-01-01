@@ -427,7 +427,7 @@ const MODERATE_SECTORS: u64 = 51;
 const MODERATE_LOST_MS: f64 = 1_000.0;
 
 // Whether a recovery pass decrypts in place, given the job's `raw` flag. Named so the
-// `!job.raw` policy shared by four call sites reads as a decision, not a stray `!`.
+// `!job.raw` policy reads as a decision, not a stray `!`.
 pub(crate) fn pass_should_decrypt(raw: bool) -> bool {
     !raw
 }
@@ -444,11 +444,6 @@ fn bad_sector_count(unreadable_bytes: u64, retryable_bytes: u64) -> u64 {
 fn end_of_recovery_bad_sectors(stats: &MapStats) -> u64 {
     bad_sector_count(stats.bytes_unreadable, stats.bytes_retryable)
 }
-
-// The retryable-bytes argument for an exit that did NOT finish the sweep.
-// A `CopyResult` can't split retryable damage from never-attempted disc, so
-// zero is the honest answer — the unreadable count alone is what is KNOWN.
-const UNMEASURED_ON_AN_INTERRUPTED_PASS: u64 = 0;
 
 /// How a finished patch pass ends the loop, if it does.
 ///
@@ -476,13 +471,10 @@ pub fn pass_exit(halted: bool, wedged_exit: bool) -> PassExit {
     }
 }
 
-// Severity for a run that stopped early: scored from unreadable bytes ALONE (never `NonTried`),
-// with a non-zero pending count denying the Clean badge rather than inventing a tier for it.
-fn interrupted_severity(unreadable_bytes: u64, pending_bytes: u64) -> crate::DamageSeverity {
-    let measured = classify_damage(
-        bad_sector_count(unreadable_bytes, UNMEASURED_ON_AN_INTERRUPTED_PASS),
-        0.0,
-    );
+// Severity for a run that stopped early: scored from the recorded damage (unreadable and
+// retryable, never `NonTried`), with a non-zero pending count denying the Clean badge.
+fn interrupted_severity(damaged_bytes: u64, pending_bytes: u64) -> crate::DamageSeverity {
+    let measured = classify_damage(bad_sector_count(damaged_bytes, 0), 0.0);
     if measured == crate::DamageSeverity::Clean && pending_bytes > 0 {
         return crate::DamageSeverity::Cosmetic;
     }
@@ -960,7 +952,7 @@ fn wedged_result(
         good_bytes,
         main_lost_ms: interrupted_lost_ms(unreadable_bytes, pending_bytes),
         lost_bytes: unreadable_bytes + retryable_bytes,
-        severity: interrupted_severity(unreadable_bytes, pending_bytes),
+        severity: interrupted_severity(unreadable_bytes + retryable_bytes, pending_bytes),
         passes,
         aborted_for_loss: false,
         halted: false,
@@ -1173,7 +1165,7 @@ pub(crate) fn recover(
         let before = map_file();
         let mut attempt = 0u32;
         let mut last_err = None;
-        // A Stop while the host was recovering the drive ends the run as a Stop.
+        // A Stop during a fault of the drive, or while the host recovers it, ends the run as a Stop.
         let failed = |e: libfreemkv::Error| match halt.is_cancelled() {
             true => libfreemkv::Error::Halted,
             false => e,
@@ -1211,8 +1203,8 @@ pub(crate) fn recover(
             let io_failed = reads.io_failed;
             match swept {
                 Ok(sr) => break sr,
-                Err(e) if is_drive_fault(&e, io_failed) && !halt.is_cancelled() => {
-                    if !host.recover_transport(attempt, &e) {
+                Err(e) if is_drive_fault(&e, io_failed) => {
+                    if halt.is_cancelled() || !host.recover_transport(attempt, &e) {
                         return Err(failed(e));
                     }
                     last_err = Some(e);
@@ -1434,7 +1426,7 @@ pub(crate) fn recover(
             good_bytes: last_good,
             main_lost_ms: interrupted_lost_ms(last_unreadable, last_pending),
             lost_bytes: last_unreadable + halt.retryable(),
-            severity: interrupted_severity(last_unreadable, last_pending),
+            severity: interrupted_severity(last_unreadable + halt.retryable(), last_pending),
             passes,
             aborted_for_loss: false,
             halted: true,
@@ -1707,7 +1699,7 @@ fn single_pass(
         // NaN would wrongly escalate to Serious via `classify_damage`'s
         // fail-safe (right for the abort gate; single-pass has none).
         severity: if cr.halted {
-            interrupted_severity(cr.bytes_unreadable, cr.bytes_pending)
+            interrupted_severity(cr.bytes_unreadable + halt.retryable(), cr.bytes_pending)
         } else {
             classify_damage(bad_sectors, 0.0)
         },
