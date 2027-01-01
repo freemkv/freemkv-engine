@@ -69,8 +69,8 @@ pub enum Event<'a> {
         dest: &'a str,
         result: Result<&'a libfreemkv::MuxOutcome, &'a std::io::Error>,
     },
-    /// [`crate::run_titles`] skipped title `idx`: an incidental stub in a multi-title rip
-    /// (`empty` when it held no streams, else it could not be decrypted).
+    /// [`crate::run_titles`] or [`crate::run_episodes`] skipped title `idx`: an incidental stub in a
+    /// multi-title rip (`empty` when it held no streams, else it could not be decrypted).
     TitleSkipped { idx: usize, empty: bool },
     /// Title `idx` failed, with the error it failed with. [`crate::run_titles`] stops there;
     /// [`crate::run_episodes`] goes on with the rest, except after a Stop or a missing disc key.

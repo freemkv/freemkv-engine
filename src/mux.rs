@@ -229,7 +229,8 @@ where
 
 /// The loop for a disc's episodes beside its main title (a TV disc's fan-out): an episode
 /// that fails is reported ([`crate::Event::TitleFailed`]) and dropped, and the rest still
-/// run. A Stop and a disc with no key still end the loop.
+/// run. An empty or uncrackable stub other than title 0 is [`crate::Event::TitleSkipped`]
+/// when several titles were asked for. A Stop and a disc with no key still end the loop.
 pub fn run_episodes<F>(indices: &[usize], sink: &dyn Sink, mux_one: F) -> RipOutcome
 where
     F: FnMut(usize) -> Result<(), TitleError>,
