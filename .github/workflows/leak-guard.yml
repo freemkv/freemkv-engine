@@ -8,9 +8,10 @@ on:
 # Least privilege: the reusable guard only reads the repo.
 permissions:
   contents: read
+# A push's run checks only that push's commits, so a newer push must not cancel it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   leak-guard:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
