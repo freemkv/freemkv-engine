@@ -879,10 +879,11 @@ pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
     }
 }
 
-/// Refuse muxing `titles` (indices into `disc.titles`, scanned from the image at `path`)
-/// when the image was staged for an MKV rip and its scope does not hold every sector of
-/// their extents, or holds some never read (a stopped staging): those would mux zeros. Checked by extents, so
-/// a staging mux that re-maps its titles against the staged image still passes.
+/// Refuse muxing `titles` (indices into `disc.titles`, scanned from the image at `path`) when
+/// some sector of their extents is not in the image: outside the scope of an image staged for
+/// an MKV rip, or never read (a sweep stopped part-way). Those would mux zeros. Checked by
+/// extents, so a staging mux that re-maps its titles against the staged image still passes. An
+/// image with no mapfile passes unchecked.
 pub fn ensure_titles_staged(
     path: &std::path::Path,
     disc: &libfreemkv::Disc,
@@ -893,11 +894,13 @@ pub fn ensure_titles_staged(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::from(e)),
     };
-    let Some(scope) = map.scope() else {
-        return Ok(());
-    };
-    // In scope is not enough: a staging sweep stopped part-way leaves NonTried there too.
+    // In scope is not enough: a sweep stopped part-way leaves NonTried there too, in a
+    // whole-disc map as in a staged one.
     let unread = map.ranges_with(&[mapfile::SectorStatus::NonTried]);
+    // A whole image with nothing left unread holds every title.
+    if map.scope().is_none() && unread.is_empty() {
+        return Ok(());
+    }
     let count = disc.titles.len();
     if let Some(&index) = titles.iter().find(|&&i| i >= count) {
         return Err(Error::DiscTitleRange { index, count });
@@ -905,8 +908,11 @@ pub fn ensure_titles_staged(
     let extents = titles.iter().flat_map(|&i| &disc.titles[i].extents);
     for e in extents {
         let want = (e.start_lba as u64 * 2048, e.sector_count as u64 * 2048);
-        let have: u64 = mapfile::intersect(&[want], scope).iter().map(|r| r.1).sum();
-        if have != want.1 || !mapfile::intersect(&[want], &unread).is_empty() {
+        let staged = map.scope().is_none_or(|scope| {
+            let have: u64 = mapfile::intersect(&[want], scope).iter().map(|r| r.1).sum();
+            have == want.1
+        });
+        if !staged || !mapfile::intersect(&[want], &unread).is_empty() {
             return Err(Error::ImageScoped {
                 path: path.display().to_string(),
             });
