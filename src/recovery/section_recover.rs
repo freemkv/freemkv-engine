@@ -349,7 +349,7 @@ enum ReadHit {
 }
 
 // Waits for a drive that is not ready or has no disc; `stop` cuts it short.
-fn pause_not_ready(stop: &mut dyn FnMut() -> bool) {
+pub(super) fn pause_not_ready(stop: &mut dyn FnMut() -> bool) {
     let mut left = ABSENT_PAUSE_MS;
     while left > 0 {
         if stop() {
@@ -369,7 +369,7 @@ const WITNESS_WAITS: u32 = 20;
 pub(super) enum AfterChange {
     SameDisc,
     OtherDisc,
-    DeadBus,
+    DeadBus(Error),
 }
 
 // Compares the disc's volume descriptors with the image's. With none to compare it is taken for
@@ -406,7 +406,7 @@ pub(super) fn disc_after_change<R: SectorSource + ?Sized>(
             Err(e) => e,
         };
         if e.is_scsi_transport_failure() {
-            return AfterChange::DeadBus;
+            return AfterChange::DeadBus(e);
         }
         let settling = e
             .scsi_sense()
@@ -555,7 +555,7 @@ fn read_span_as(
             ctx.fatal = Some(super::classify_pass_abort(e, lba));
             ReadHit::Fatal
         }
-        Err(_) if matches!(change, AfterChange::DeadBus) => {
+        Err(_) if matches!(change, AfterChange::DeadBus(_)) => {
             tracing::warn!(
                 target: "freemkv::disc",
                 phase = "section_recover.transport",

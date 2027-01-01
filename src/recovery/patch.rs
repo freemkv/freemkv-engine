@@ -17,7 +17,8 @@ use super::mapfile::{self, MapStats, Mapfile, SectorStatus};
 use super::section_recover::{
     AfterChange, Bisect, CachePrime, Direction, HandlerCtx, HandlerOutcome, HandlerScoreboard,
     Jump, Linear, Oscillate, PatchReader, ReadParams, RecoverySink, SECTOR, SPEED_MAX_KBS,
-    SectionHandler, SpeedPref, SpeedSweep, TimeoutPref, disc_after_change, run_handlers,
+    SectionHandler, SpeedPref, SpeedSweep, TimeoutPref, disc_after_change, pause_not_ready,
+    run_handlers,
 };
 
 // Wall-clock budget one handler gets before the chain tries the next idea
@@ -638,11 +639,20 @@ pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
         Err(e) if super::read_error::medium_changed(&e) => e,
         Err(_) => return Ok(false),
     };
-    match disc_after_change(reader, Some(&witness), &mut || halt.is_cancelled()) {
+    let mut stop = || halt.is_cancelled();
+    let mut change = disc_after_change(reader, Some(&witness), &mut stop);
+    if matches!(change, AfterChange::DeadBus(_)) {
+        // A timeout looks like a dead bus, and a disc spinning up gives one: ask once more.
+        pause_not_ready(&mut stop);
+        change = disc_after_change(reader, Some(&witness), &mut stop);
+    }
+    match change {
         AfterChange::OtherDisc => Err(super::classify_pass_abort(e, WITNESS_LBA)),
         // A Stop is answered as the same disc.
         AfterChange::SameDisc => Ok(!halt.is_cancelled()),
-        AfterChange::DeadBus => Ok(false),
+        AfterChange::DeadBus(_) if halt.is_cancelled() => Ok(false),
+        // The 06/28 is told only once: the disc may be another one.
+        AfterChange::DeadBus(bus) => Err(bus),
     }
 }
 
