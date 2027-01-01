@@ -161,8 +161,9 @@ pub enum RecoveryEvent<'a> {
     },
     /// Pass `pass` recovered nothing (`recovered == 0`): the passes end.
     NoProgress { pass: u32, recovered: u64 },
-    /// The end-of-recovery promotion was applied to `map` (`intact` is false when part of
-    /// it failed to record): its Unreadable ranges are the confirmed loss.
+    /// The end-of-recovery promotion was applied to `map` (`intact` is false when part of it failed
+    /// to record): its Unreadable ranges are the confirmed loss. With no finished patch pass nothing
+    /// is promoted, and its damage is still retryable.
     Promoted {
         map: &'a crate::Mapfile,
         intact: bool,

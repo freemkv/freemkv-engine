@@ -385,7 +385,7 @@ pub fn pre_pass_converged(mux_scope_bad: Option<u64>, bytes_good: u64) -> bool {
     bytes_good > 0 && patch_pass_decision_measured(mux_scope_bad, None) == PatchDecision::Converged
 }
 
-/// The end-of-recovery promotion: after the final patch pass, bytes still in a "maybe" state
+/// The end-of-recovery promotion: once a patch pass has finished, bytes still in a "maybe" state
 /// become `Unreadable` (confirmed lost). Returns the `(from, to)` statuses the loop applies.
 ///
 /// BOTH maybe-states are promoted (`NonTrimmed` and `NonScraped`). The loop applies it to the
@@ -777,11 +777,11 @@ impl Default for MultipassOpts {
 pub enum OnPatchFailure {
     /// The run fails with the pass's error.
     Fail,
-    /// The passes end and the recovery finishes with what was read (promotion, loss gate);
-    /// the failure is reported as [`RecoveryEvent::PatchFailed`]. A dead bus or a missing disc
-    /// ends the run wedged instead under [`AfterWedge::Stop`]. A missing key (E7022, E7032), a
-    /// disc change (UNIT ATTENTION) or another disc (`disc-mismatch`) still fails the run: none
-    /// is disc damage.
+    /// The passes end and the recovery finishes with what was read (the loss gate, and the
+    /// promotion of what a finished patch pass tried); the failure is
+    /// [`RecoveryEvent::PatchFailed`]. A dead bus or a missing disc ends the run wedged instead
+    /// under [`AfterWedge::Stop`]. A missing key (E7022, E7032), a disc change (UNIT ATTENTION)
+    /// or another disc (`disc-mismatch`) still fails the run: none is disc damage.
     Finish,
 }
 
@@ -790,8 +790,8 @@ pub enum OnPatchFailure {
 pub enum AfterWedge {
     /// The recovery ends there, its damage left retryable and unpromoted.
     Stop,
-    /// The pass counts like any other: the no-progress rule decides, what is still bad at the
-    /// end is promoted, and [`MultipassResult::wedged`] stays false.
+    /// The pass counts like any other: the no-progress rule decides, what is still bad once a patch
+    /// pass has finished is promoted, and [`MultipassResult::wedged`] stays false.
     Continue,
 }
 
@@ -1319,7 +1319,10 @@ pub(crate) fn recover(
                 // status, so what stays retryable never drops out of the loss.
                 let mut promotion_intact = true;
                 let (promote_from, promote_to) = end_of_recovery_promotion();
+                // Only what a finished patch pass tried is confirmed lost: with none (converged
+                // after the sweep, or the first one failed) the damage stays retryable.
                 let promoted = match crate::recovery::scope_of_pass(&map, scope.as_deref()) {
+                    _ if passes < 2 => Ok(()),
                     None => map.promote(promote_from, promote_to),
                     Some(within) => intersect(&map.ranges_with(promote_from), &within)
                         .into_iter()

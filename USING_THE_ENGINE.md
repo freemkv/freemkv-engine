@@ -290,7 +290,11 @@ interchangeable:
 
 * `mp.complete` — the rip actually finished (nothing unreadable, nothing
   pending, not halted, not aborted). This is the ONLY "done" test; a run that
-  merely used up `max_passes` is not complete.
+  merely used up `max_passes` is not complete. For an MKV deliverable it also
+  counts damage outside the ripped titles, which stays retryable when no patch
+  pass tried it. The titles themselves are whole when `mp.lost_bytes == 0`, the
+  run was not halted, wedged or aborted, and
+  `ensure_titles_staged(path, &disc, &titles)` passes.
 * `mp.halted` — the user pressed Stop. Resume from the mapfile whenever they
   ask.
 * `mp.wedged` — a pass ended on a TRANSPORT FAULT (the USB-bridge / firmware
@@ -475,6 +479,7 @@ fn rip(src: PathBuf, iso_out: PathBuf, opts: MultipassOpts) -> Result<JoinHandle
     let sink = UiSink::new();            // your impl
     Ok(std::thread::spawn(move || -> Result<()> {
         let mp = multipass_rip(&disc, &mut *reader, &iso_out, &job, &opts, &sink)?;
+        // An MKV's titles can still be whole here: see mp.complete above.
         if !mp.complete {
             show_partial(mp);
             return Ok(());
