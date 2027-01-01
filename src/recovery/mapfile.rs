@@ -39,9 +39,9 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(1000);
 // past any real damage map, so a wrong or planted file fails fast instead of filling memory.
 const MAX_MAPFILE_BYTES: u64 = 256 << 20;
 
-// The same bound in runs: short lines would fit tens of millions under the byte cap. Above
-// what our own writer can save in [`MAX_MAPFILE_BYTES`].
-const MAX_MAPFILE_ENTRIES: usize = 9 << 20;
+// The same bound in runs and scope ranges together: short lines would fit tens of millions
+// under the byte cap. This many of our own lines still fit in [`MAX_MAPFILE_BYTES`].
+const MAX_MAPFILE_ENTRIES: usize = 8 << 20;
 
 #[cfg(test)]
 thread_local! {
@@ -415,6 +415,10 @@ impl Mapfile {
                 // Like the identity headers, a malformed scope is refused: dropping it
                 // would present a partial image as a whole-disc one.
                 if let Some(sc) = rest.strip_prefix("freemkv-scope:") {
+                    // Before the ranges are collected: n commas are n + 1 ranges.
+                    if sc.bytes().filter(|&b| b == b',').count() >= cap {
+                        return Err(invalid("too_large"));
+                    }
                     let Some(ranges) = parse_scope(sc.trim()) else {
                         return Err(invalid("scope"));
                     };
@@ -494,6 +498,9 @@ impl Mapfile {
             cursor = e.pos.saturating_add(e.size);
             // Coalesced so a loaded map meets the maximal-run invariant `record()` relies on.
             push_coalesced(&mut filled, e);
+            if filled.len() + scope.as_ref().map_or(0, Vec::len) > cap {
+                return Err(invalid("too_large"));
+            }
         }
         let entries = filled;
         let total_size = entries
