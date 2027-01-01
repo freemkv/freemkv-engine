@@ -966,7 +966,7 @@ fn title(
                 mux.batch_sectors = libfreemkv::disc::detect_max_batch_sectors(&device);
             }
             let hint = title.title.size_bytes;
-            let label = format!("disc title {}", title.title.playlist);
+            let label = format!("disc playlist {}", title.title.playlist);
             let source = libfreemkv::Source::from_reader(reader, *title);
             watch.mux(&label, hint, |ctx| {
                 libfreemkv::mux_with_keys(source, keys.as_ref(), &plan.dest, &mux, ctx)
