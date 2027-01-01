@@ -3805,6 +3805,118 @@ fn a_sweep_retried_after_a_bus_loss_resumes_what_it_read() {
     }
 }
 
+// [`Dying`], and the map cannot be examined once the bus is lost: a link to itself stands in
+// its place. A `passing` fault puts it back when the reader is next asked for.
+#[cfg(unix)]
+struct LosesMap {
+    inner: Dying,
+    map: std::path::PathBuf,
+    aside: std::path::PathBuf,
+    passing: bool,
+}
+
+#[cfg(unix)]
+impl PassHost for LosesMap {
+    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+        if self.passing && self.aside.exists() {
+            std::fs::remove_file(&self.map).unwrap();
+            std::fs::rename(&self.aside, &self.map).unwrap();
+        }
+        &mut self.inner
+    }
+    fn recover_transport(&mut self, _attempt: u32, _e: &libfreemkv::Error) -> bool {
+        self.inner.dies_at = None;
+        std::fs::rename(&self.map, &self.aside).unwrap();
+        std::os::unix::fs::symlink(&self.map, &self.map).unwrap();
+        true
+    }
+}
+
+// `rip_over_a_bus_loss` on a [`LosesMap`] host: the run, and that host.
+#[cfg(unix)]
+fn rip_losing_the_map(
+    disc: &libfreemkv::Disc,
+    iso: &std::path::Path,
+    raw: bool,
+    dies_at: u32,
+    passing: bool,
+) -> (crate::Result<MultipassResult>, LosesMap) {
+    let (inner, _reads) = stamp_reader(0xC2);
+    let map = disc.mapfile_for(iso);
+    let mut host = LosesMap {
+        inner: Dying {
+            inner,
+            dies_at: Some(dies_at),
+        },
+        aside: map.with_extension("aside"),
+        map,
+        passing,
+    };
+    let opts = MultipassOpts {
+        max_passes: 1,
+        max_sweep_attempts: 2,
+        is_iso_output: true,
+        ..Default::default()
+    };
+    let job = Job {
+        raw,
+        ..raw_job(iso)
+    };
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None);
+    let r = recover(
+        disc,
+        &mut host,
+        iso,
+        &job,
+        &opts,
+        None,
+        &crate::NoopSink,
+        &halt,
+    );
+    assert!(
+        host.inner.dies_at.is_none(),
+        "fixture check: the bus was lost"
+    );
+    (r, host)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retry_whose_mapfile_cannot_be_examined_keeps_the_image() {
+    let (_dir, iso) = scratch_iso("retry-no-stat");
+    let disc = whole_disc();
+    let (r, host) = rip_losing_the_map(&disc, &iso, true, 2000, false);
+    assert!(matches!(r, Err(libfreemkv::Error::IoError { .. })), "{r:?}");
+    assert_eq!(marker_at(&iso, 0), 0xC2);
+    std::fs::remove_file(&host.map).unwrap();
+    std::fs::rename(&host.aside, &host.map).unwrap();
+    let map = Mapfile::load(&host.map).unwrap();
+    assert!(map.stats().bytes_good > 0);
+}
+
+// With an earlier map, a failed stat cannot show whether the fresh sweep replaced it.
+#[cfg(unix)]
+#[test]
+fn a_retry_that_cannot_tell_an_old_mapfile_from_its_own_keeps_the_image() {
+    let (_dir, iso) = scratch_iso("retry-old-map");
+    // Building a CSS reader reads the disc before the old map is removed.
+    let disc = libfreemkv::Disc {
+        format: libfreemkv::DiscFormat::Dvd,
+        content_format: libfreemkv::ContentFormat::DvdPs,
+        encrypted: true,
+        css: Some(libfreemkv::css::CssState {
+            title_key: [0x11, 0x22, 0x33, 0x44, 0x55],
+            crack_span: None,
+        }),
+        ..whole_disc()
+    };
+    finished_image(&disc, &iso, None);
+    let (r, _host) = rip_losing_the_map(&disc, &iso, false, 0, true);
+    assert!(matches!(r, Err(libfreemkv::Error::IoError { .. })), "{r:?}");
+    assert_eq!(marker_at(&iso, 3000), 0xA1);
+}
+
 // ── Loss that only partly can be timed, and the badge of a refused run ──
 
 #[test]

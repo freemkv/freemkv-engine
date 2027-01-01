@@ -837,6 +837,7 @@ fn well_formed_locales_work_from_settings_and_the_command_line() {
         ("sl-solba", "slv", vec![]),
         ("rm-vallader", "roh", vec![]),
         ("en-simple", "eng", vec![]),
+        ("ksh-oecher", "ksh", vec![]),
         // Extensions and private use.
         ("en-US-u-hc-h12", "eng", vec![]),
         ("zh-u-co-pinyin", "zho", vec![2]),

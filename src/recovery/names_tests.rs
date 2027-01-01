@@ -1229,3 +1229,18 @@ fn a_dropped_undo_that_cannot_be_deleted_owes_no_status() {
     assert!(undo.exists(), "the undo could not be deleted");
     assert_eq!(std::fs::read(&iso).unwrap(), vec![7u8; 4096]);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_image_that_cannot_be_examined_keeps_its_names_as_unexpected() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("d.iso");
+    std::os::unix::fs::symlink(&iso, &iso).unwrap();
+    let unexpected = Some(DecryptedNames::Kept {
+        cause: NamesKept::Unexpected,
+    });
+    assert_eq!(finish_image_names(&iso, true), unexpected);
+    assert_eq!(finish_image_names(&iso, false), None);
+    assert_eq!(finish_image_names(&dir.path().join("x.iso"), true), None);
+    assert_eq!(finish_image_names(dir.path(), true), None);
+}

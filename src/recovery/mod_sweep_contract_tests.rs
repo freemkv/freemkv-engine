@@ -1296,6 +1296,71 @@ fn a_hung_output_reports_the_pending_of_its_own_scope() {
     }
 }
 
+// The writer is slower than the reads: the queue is full each time the figures are asked for.
+#[test]
+fn a_slow_writer_still_reports_the_maps_figures() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("slow.iso");
+    let sectors = 128 * 210;
+    let d = disc(sectors);
+    let mut o = opts(false, true);
+    o.batch_sectors = Some(128);
+    sweep::SLOW_CONSUMER.with(|c| c.set(Some((Duration::from_millis(10), Duration::ZERO))));
+    let text = logged(|| {
+        sweep(&d, &mut reader(sectors, |_| None), &iso, &o).unwrap();
+    });
+    sweep::SLOW_CONSUMER.with(|c| c.set(None));
+    let seen = |l: &str| l.contains("sweep inner iter") && l.contains("bytes_pending=");
+    assert!(
+        text.lines().any(seen),
+        "no figures reached the producer: {text}"
+    );
+}
+
+// A mapfile that calls more read than the image holds: a title in the missing part is refused.
+// Damage past the image's end is no loss.
+#[test]
+fn a_title_past_the_end_of_a_cut_image_is_refused() {
+    let mut d = disc(64);
+    d.titles = [0, 40]
+        .into_iter()
+        .map(|start_lba| {
+            let mut t = libfreemkv::DiscTitle::empty();
+            t.extents = vec![libfreemkv::disc::Extent {
+                start_lba,
+                sector_count: 16,
+            }];
+            t
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("cut.iso");
+    std::fs::File::create(&iso)
+        .unwrap()
+        .set_len(48 * 2048)
+        .unwrap();
+    let stage = |tail: mapfile::SectorStatus| {
+        let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), 64 * 2048, "t").unwrap();
+        m.record(0, 40 * 2048, mapfile::SectorStatus::Finished)
+            .unwrap();
+        m.record(40 * 2048, 24 * 2048, tail).unwrap();
+        m.flush().unwrap();
+    };
+    stage(mapfile::SectorStatus::Finished);
+    ensure_titles_staged(&iso, &d, &[0]).expect("a title the image holds");
+    let r = ensure_titles_staged(&iso, &d, &[1]);
+    assert!(
+        matches!(
+            r,
+            Err(Error::ImageTruncated { have, want }) if have == 48 * 2048 && want == 64 * 2048
+        ),
+        "{r:?}"
+    );
+    stage(mapfile::SectorStatus::NonTrimmed);
+    ensure_titles_staged(&iso, &d, &[1]).expect("damage past the end is no loss");
+}
+
 // A mapfile that is empty or cut short says nothing of the image past it: that part may
 // never have been read.
 #[test]
@@ -1360,7 +1425,7 @@ fn a_mapfile_that_ends_before_its_image_does_not_make_it_whole() {
         ),
         "{cut:?}"
     );
-    assert!(!may_lack(), "longer than the image");
+    assert!(may_lack(), "longer than the image");
     ensure_titles_staged(&iso, &d, &[0]).expect("longer than the image");
     ensure_titles_staged(&iso, &d, &[1]).expect("longer than the image");
 

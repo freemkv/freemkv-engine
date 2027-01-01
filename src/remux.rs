@@ -915,10 +915,14 @@ fn partial_path(target: &Path) -> PathBuf {
 }
 
 fn remove_stale_partial(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
+    gone(std::fs::remove_file(path))
+}
+
+// A removal's result: a file that was not there is removed.
+fn gone(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        removed => removed,
     }
 }
 
@@ -1054,6 +1058,16 @@ pub(crate) trait RemuxIo: Sync {
     /// How the landing's cleanup removes a file; a test seam for a mount that hangs.
     fn remover(&self) -> fn(&Path) -> io::Result<()> {
         |path| std::fs::remove_file(path)
+    }
+    /// How the durable sync opens the file; a test seam for a share that hangs. Read-write:
+    /// Windows' FlushFileBuffers needs a handle with GENERIC_WRITE.
+    fn opener(&self) -> fn(&Path) -> io::Result<std::fs::File> {
+        |path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+        }
     }
     /// How a beat bumps the mtime of the file it works on; a test seam for a share that hangs.
     fn toucher(&self) -> fn(&std::fs::File) {
@@ -1302,7 +1316,7 @@ fn land_verified(
         if let Some(b) = beacon.take() {
             b.stop();
         }
-        remove_stale_partial(&target_partial)?;
+        gone((rio.remover())(&target_partial))?;
         // Another remux may wait on the stage's lock: the stage's mtime follows the copy.
         let relay = Beacon::follow(&target_partial, partial, timing.lock_beat);
         copy_staged(partial, &target_partial, halt, sink, rio, timing)?;
@@ -1662,11 +1676,7 @@ fn durable_sync(
     timing: RemuxTiming,
 ) -> io::Result<()> {
     sink.event(&Event::Phase { name: "sync" });
-    // Read-write: Windows' FlushFileBuffers needs a handle with GENERIC_WRITE.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(partial)?;
+    let file = (rio.opener())(partial)?;
     let mut every = Activity::new(timing.activity_every);
     let mut speed = file_speed();
     let mut beat = LockBeat::new(file.try_clone().ok(), timing.lock_beat, rio.toucher());

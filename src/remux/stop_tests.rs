@@ -71,6 +71,7 @@ struct FakeIo {
     write: WritePlan,
     remover: fn(&Path) -> io::Result<()>,
     toucher: fn(&std::fs::File),
+    opener: fn(&Path) -> io::Result<std::fs::File>,
     dir_sync: DirSync,
     // The folder sync saw the cancel through its halt.
     dir_halted: AtomicBool,
@@ -95,6 +96,12 @@ impl FakeIo {
             remover: |path| std::fs::remove_file(path),
             toucher: |file| {
                 let _ = file.set_modified(std::time::SystemTime::now());
+            },
+            opener: |path| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
             },
             dir_sync: DirSync::default(),
             dir_halted: AtomicBool::new(false),
@@ -212,6 +219,9 @@ impl RemuxIo for FakeIo {
     }
     fn toucher(&self) -> fn(&std::fs::File) {
         self.toucher
+    }
+    fn opener(&self) -> fn(&Path) -> io::Result<std::fs::File> {
+        self.opener
     }
 }
 
@@ -1598,7 +1608,7 @@ fn a_hung_share_does_not_keep_the_stages_lock() {
     rio.timing.cleanup_wait = Duration::from_millis(200);
     rio.remover = |path| {
         if path.ends_with("Movie.mkv.partial") {
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(1));
         }
         std::fs::remove_file(path)
     };
@@ -1606,6 +1616,94 @@ fn a_hung_share_does_not_keep_the_stages_lock() {
     let sink = Events::default();
     run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux).unwrap_err();
     assert!(!sidecar_for(&stage).exists(), "the stage's lock is held");
+}
+
+// Stops once a call on the share hangs; holds when that began.
+struct StopOnHang(&'static Mutex<Option<Instant>>);
+impl Sink for StopOnHang {
+    fn should_cancel(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+}
+
+// The first call hangs until `release`, noting when it began.
+fn hang_once(hung: &Mutex<Option<Instant>>, release: &AtomicBool) {
+    let mut at = hung.lock().unwrap();
+    if at.is_some() {
+        return;
+    }
+    *at = Some(Instant::now());
+    drop(at);
+    while !release.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// The target's lock stays until the abandoned removal ends: it could take a later remux's file.
+#[test]
+fn a_stop_ends_a_hung_removal_on_the_targets_share() {
+    static HUNG: Mutex<Option<Instant>> = Mutex::new(None);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let (target, mtime) = old_target(dir.path());
+    let stage = dir.path().join("7.mkv.partial");
+    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    rio.timing.cleanup_wait = Duration::from_millis(200);
+    rio.remover = |path| {
+        if path.ends_with("Movie.mkv.partial") {
+            hang_once(&HUNG, &RELEASE);
+        }
+        std::fs::remove_file(path)
+    };
+    cancel_later(|| RELEASE.store(true, Ordering::SeqCst), STOP_LATENCY * 10);
+    let mux = writes(good(), true);
+    let sink = StopOnHang(&HUNG);
+    let e = run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux).unwrap_err();
+    let landed = Instant::now();
+    assert!(libfreemkv::is_halt(&e), "{e}");
+    let began = HUNG.lock().unwrap().expect("it hung");
+    assert!(landed.saturating_duration_since(began) < STOP_LATENCY);
+    assert!(
+        sidecar_for(&target).exists(),
+        "the lock went before the removal it covers"
+    );
+    RELEASE.store(true, Ordering::SeqCst);
+    let t0 = Instant::now();
+    while sidecar_for(&target).exists() && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    untouched(&target, mtime);
+    assert!(!stage.exists(), "the stage is left behind");
+}
+
+#[test]
+fn a_stop_ends_a_hung_open_on_the_targets_share() {
+    static HUNG: Mutex<Option<Instant>> = Mutex::new(None);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let (target, mtime) = old_target(dir.path());
+    let stage = dir.path().join("7.mkv.partial");
+    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    rio.opener = |path| {
+        if path.ends_with("Movie.mkv.partial") {
+            hang_once(&HUNG, &RELEASE);
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+    };
+    cancel_later(|| RELEASE.store(true, Ordering::SeqCst), STOP_LATENCY * 10);
+    let mux = writes(good(), true);
+    let sink = StopOnHang(&HUNG);
+    let e = run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux).unwrap_err();
+    let landed = Instant::now();
+    assert!(libfreemkv::is_halt(&e), "{e}");
+    let began = HUNG.lock().unwrap().expect("it hung");
+    assert!(landed.saturating_duration_since(began) < STOP_LATENCY);
+    RELEASE.store(true, Ordering::SeqCst);
+    untouched(&target, mtime);
+    assert!(!stage.exists(), "the stage is left behind");
 }
 
 // A remux queued on the target watches `<target>.partial`: it must change while this one

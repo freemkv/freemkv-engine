@@ -2006,6 +2006,33 @@ fn a_title_never_read_by_a_stopped_copy_is_refused() {
     }
 }
 
+// An image cut since it was swept: a title past the cut is refused, and nothing is written.
+#[test]
+fn a_title_past_the_end_of_a_cut_image_is_refused_before_the_mux() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "src.iso");
+    swept_sidecar(&fx.disc, &iso, None);
+    let (start, sectors) = fx.clip(1);
+    let image = std::fs::OpenOptions::new().write(true).open(&iso).unwrap();
+    image
+        .set_len(u64::from(start + sectors / 2) * 2048)
+        .unwrap();
+    drop(image);
+    let source = format!("iso://{}", iso.display());
+    let out = dir.path().join("o.mkv");
+    for keying in [Keying::Resolve, Keying::RawAll] {
+        let titles = Selection::Titles(vec![1]);
+        let r = image_title_run(&fx, &source, &out, titles, keying, None).0;
+        assert!(
+            matches!(r, Err(libfreemkv::Error::ImageTruncated { .. })),
+            "{keying:?}: {}",
+            verdict(r)
+        );
+        assert!(!out.exists(), "{keying:?}: nothing is written");
+    }
+}
+
 // A folder that holds something is written into only when forced.
 #[test]
 fn force_decides_a_non_empty_folder() {
