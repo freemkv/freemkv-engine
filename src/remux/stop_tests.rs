@@ -76,6 +76,8 @@ struct FakeIo {
     // The folder sync saw the cancel through its halt.
     dir_halted: AtomicBool,
     in_sync: AtomicBool,
+    // When the sync cancelled `SyncPlan::stop`.
+    sync_stopped: Mutex<Option<Instant>>,
     returned: Arc<AtomicU64>,
     release: Arc<AtomicBool>,
 }
@@ -106,6 +108,7 @@ impl FakeIo {
             dir_sync: DirSync::default(),
             dir_halted: AtomicBool::new(false),
             in_sync: AtomicBool::new(false),
+            sync_stopped: Mutex::default(),
             returned: Arc::default(),
             release: Arc::default(),
         }
@@ -156,6 +159,7 @@ impl RemuxIo for FakeIo {
         self.in_sync.store(true, Ordering::SeqCst);
         let window = match &self.sync.stop {
             Some(op) => {
+                *self.sync_stopped.lock().unwrap() = Some(Instant::now());
                 op.cancel();
                 STOP_LATENCY
             }
@@ -529,14 +533,12 @@ fn remux_durable_sync_is_stall_based_and_stoppable() {
         stop: Some(op.clone()),
     };
     let rio = FakeIo::new(stall, ReadPlan::default());
-    let t0 = Instant::now();
     let e = run(&target, &Events::default(), &op, &rio, writes(good(), true)).unwrap_err();
+    let landed = Instant::now();
     assert!(libfreemkv::is_halt(&e), "{e}");
-    assert!(
-        rio.in_sync.load(Ordering::SeqCst),
-        "stopped inside the sync"
-    );
-    assert!(t0.elapsed() < STOP_LATENCY);
+    let stopped_at = rio.sync_stopped.lock().unwrap();
+    let stopped_at = stopped_at.expect("stopped inside the sync");
+    assert!(landed.saturating_duration_since(stopped_at) < STOP_LATENCY);
     untouched(&target, mtime);
 }
 
