@@ -1792,6 +1792,7 @@ fn patch_linked(
         state.halted = true;
     }
     let summary = settle(run_result, finish_result, consumer_failed)?;
+    halt.note_retryable(summary.stats.less(&state.outside).bytes_retryable);
     // `close` published the final state: end the pass's bar on it.
     if work_total > 0 && !state.halted && !state.wedged_exit {
         let title = super::progress_title(disc, main_title);

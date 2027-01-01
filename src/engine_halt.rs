@@ -10,7 +10,7 @@
 use crate::sink::Sink;
 use libfreemkv::halt::{Halt, WAIT_SLICE};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The op token, an optional narrower flag, and the Sink probe where the entry has one.
@@ -31,6 +31,8 @@ pub struct EngineHalt<'a> {
     seen: AtomicBool,
     // A pass ended on a transport fault (a one-pass copy reports no `wedged` of its own).
     wedged: AtomicBool,
+    // Damage the last pass left retryable: neither pass result splits it from unread bytes.
+    retryable: AtomicU64,
 }
 
 impl std::fmt::Debug for EngineHalt<'_> {
@@ -40,8 +42,10 @@ impl std::fmt::Debug for EngineHalt<'_> {
             .field("op_private", &self.op_private)
             .field("extra", &self.extra)
             .field("sink", &self.sink.is_some())
+            .field("sink_watched", &self.sink_watched)
             .field("seen", &self.seen)
             .field("wedged", &self.wedged)
+            .field("retryable", &self.retryable)
             .finish()
     }
 }
@@ -57,6 +61,7 @@ impl EngineHalt<'static> {
             sink_watched: false,
             seen: AtomicBool::new(false),
             wedged: AtomicBool::new(false),
+            retryable: AtomicU64::new(0),
         }
     }
 
@@ -70,6 +75,7 @@ impl EngineHalt<'static> {
             sink_watched: false,
             seen: AtomicBool::new(false),
             wedged: AtomicBool::new(false),
+            retryable: AtomicU64::new(0),
         }
     }
 }
@@ -88,6 +94,7 @@ impl<'a> EngineHalt<'a> {
             sink_watched: false,
             seen: self.seen,
             wedged: self.wedged,
+            retryable: self.retryable,
         }
     }
 
@@ -141,6 +148,14 @@ impl<'a> EngineHalt<'a> {
 
     pub(crate) fn wedged(&self) -> bool {
         self.wedged.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_retryable(&self, bytes: u64) {
+        self.retryable.store(bytes, Ordering::Release);
+    }
+
+    pub(crate) fn retryable(&self) -> u64 {
+        self.retryable.load(Ordering::Acquire)
     }
 
     /// The caller's op token (a private, never-cancelled one for a legacy entry).

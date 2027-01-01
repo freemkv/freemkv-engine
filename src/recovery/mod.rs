@@ -1743,6 +1743,7 @@ fn sweep_linked(
     halt_requested |= summary.cut_short;
 
     let stats = summary.stats.less(&outside);
+    halt.note_retryable(stats.bytes_retryable);
     tracing::debug!(
         target: "freemkv::disc",
         phase = "sweep_done",

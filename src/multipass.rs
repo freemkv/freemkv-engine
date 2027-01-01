@@ -94,8 +94,9 @@ pub fn lost_ms_in_title(title: &libfreemkv::DiscTitle, bad_bytes: u64) -> f64 {
 /// The engine's one loss verdict over the ripped titles: what was lost and whether it aborts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LossVerdict {
-    /// Unreadable bytes under the deliverable's scope: the whole disc for an ISO, inside the
-    /// titles for a mux, and the whole disc's when a title has no extents to scope by.
+    /// Damaged bytes (unreadable or still retryable) under the deliverable's scope: the whole disc
+    /// for an ISO, inside the titles for a mux, and the whole disc's when a title has no extents to
+    /// scope by.
     pub lost_bytes: u64,
     /// Playback milliseconds lost in the titles. NaN when a damaged title has no extents, so
     /// its share of the damage cannot be timed: the loss is then reported in bytes only.
@@ -165,11 +166,11 @@ pub fn effective_abort_secs(is_iso_output: bool, configured: u64) -> u64 {
     if is_iso_output { 0 } else { configured }
 }
 
-/// The unreadable byte count that the abort gate scopes to: whole-disc for an
+/// The damaged byte count (unreadable or still retryable) that the abort gate scopes to: whole-disc for an
 /// ISO deliverable, in-title only for a muxed output (a scratched menu/trailer
 /// outside the muxed title does not count for an MKV/M2TS mux). This is the RAW
 /// source of truth the `abort_on_lost_secs == 0` ("perfect") gate keys on — no
-/// bitrate, no float — so a zero-bitrate title can never hide unreadable loss.
+/// bitrate, no float — so a zero-bitrate title can never hide loss.
 ///
 /// Ported verbatim from autorip's `abort_lost_bytes`.
 pub fn abort_lost_bytes(
@@ -689,7 +690,8 @@ pub struct MultipassResult {
     pub main_lost_ms: f64,
     /// Damaged bytes the loss verdict counted ([`LossVerdict::lost_bytes`]): the whole
     /// disc for an ISO, the ripped titles' otherwise. The loss when `main_lost_ms` is NaN.
-    /// A run with no verdict (halted, wedged, single pass) counts the whole image's.
+    /// A run with no verdict (halted, wedged, single pass) counts the whole image's, or a staged
+    /// image's scope, and never bytes merely unread.
     pub lost_bytes: u64,
     /// Damage classification from the residual loss.
     pub severity: crate::DamageSeverity,
@@ -944,6 +946,7 @@ fn wedged_result(
     good_bytes: u64,
     unreadable_bytes: u64,
     pending_bytes: u64,
+    retryable_bytes: u64,
 ) -> MultipassResult {
     sink.log(
         Level::Warn,
@@ -956,7 +959,7 @@ fn wedged_result(
         pending_bytes,
         good_bytes,
         main_lost_ms: interrupted_lost_ms(unreadable_bytes, pending_bytes),
-        lost_bytes: unreadable_bytes,
+        lost_bytes: unreadable_bytes + retryable_bytes,
         severity: interrupted_severity(unreadable_bytes, pending_bytes),
         passes,
         aborted_for_loss: false,
@@ -1206,6 +1209,7 @@ pub(crate) fn recover(
                         last_good,
                         last_unreadable,
                         last_pending,
+                        halt.retryable(),
                     ));
                 }
                 Err(e)
@@ -1257,6 +1261,7 @@ pub(crate) fn recover(
                     last_good,
                     last_unreadable,
                     last_pending,
+                    halt.retryable(),
                 ));
             }
             sink.log(
@@ -1292,7 +1297,7 @@ pub(crate) fn recover(
             pending_bytes: last_pending,
             good_bytes: last_good,
             main_lost_ms: interrupted_lost_ms(last_unreadable, last_pending),
-            lost_bytes: last_unreadable,
+            lost_bytes: last_unreadable + halt.retryable(),
             severity: interrupted_severity(last_unreadable, last_pending),
             passes,
             aborted_for_loss: false,
@@ -1407,7 +1412,7 @@ pub(crate) fn recover(
                 // deliberately: this fail-safe path must over-report, not under-report.
                 (
                     LossVerdict {
-                        lost_bytes: last_unreadable,
+                        lost_bytes: last_unreadable + halt.retryable(),
                         lost_ms: f64::NAN,
                         aborts: true,
                     },
@@ -1546,7 +1551,12 @@ fn single_pass(
         // 0.0 would falsely claim "no playback lost" beside real damage.
         // NaN marks it unquantified — except zero bad sectors, genuinely 0.0.
         main_lost_ms: if bad_sectors == 0 { 0.0 } else { f64::NAN },
-        lost_bytes: cr.bytes_unreadable,
+        // Un-halted, all it covers was read: what is pending is retryable damage.
+        lost_bytes: cr.bytes_unreadable
+            + match cr.halted {
+                true => halt.retryable(),
+                false => cr.bytes_pending,
+            },
         // Severity comes from the SECTOR count, which single-pass knows.
         // NaN would wrongly escalate to Serious via `classify_damage`'s
         // fail-safe (right for the abort gate; single-pass has none).
