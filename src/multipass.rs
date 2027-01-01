@@ -1200,11 +1200,12 @@ pub(crate) fn recover(
         );
         // A retry resumes what a failed attempt wrote, never a map the fresh sweep was still
         // to replace: that one's file is unchanged.
-        let map_file = || {
-            let m = std::fs::metadata(&mapfile_path).ok()?;
-            Some((m.modified().ok()?, m.len()))
-        };
-        let before = map_file();
+        let map_file =
+            || match std::fs::metadata(&mapfile_path).and_then(|m| Ok((m.modified()?, m.len()))) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                stat => stat.map(Some),
+            };
+        let before = map_file().map_err(libfreemkv::Error::from)?;
         let mut attempt = 0u32;
         let mut last_err = None;
         // A Stop during a fault of the drive, or while the host recovers it, ends the run as a Stop.
@@ -1220,9 +1221,18 @@ pub(crate) fn recover(
                 ));
             }
             let bridge = ProgressBridge::new(sink);
+            // With no map before, whatever is there is the attempt's own. Else a failed stat
+            // cannot tell the two apart: the run ends, and the map and image stay.
+            let resume = resume
+                || (attempt > 1
+                    && match map_file() {
+                        Ok(now) => now.is_some() && now != before,
+                        Err(_) if before.is_none() => true,
+                        Err(e) => return Err(libfreemkv::Error::from(e)),
+                    });
             let sweep_opts = SweepOptions {
                 decrypt: pass_should_decrypt(job.raw),
-                resume: resume || (attempt > 1 && map_file().is_some_and(|m| Some(m) != before)),
+                resume,
                 batch_sectors: None,
                 skip_on_error: true,
                 progress: Some(&bridge),
