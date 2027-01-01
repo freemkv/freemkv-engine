@@ -96,10 +96,8 @@ pub(super) fn try_recv_progress(rx: &Receiver<ProgressSnapshot>) -> Option<Progr
 pub(super) struct SweepSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     file: F,
     map: Mapfile,
-    /// `sync_all`-on-failure-is-an-error iff the output is a regular
-    /// file. `/dev/null` and pipes always fail `sync_all`; that's not
-    /// a real error.
-    is_regular: bool,
+    /// Whether a failed sync is an error ([`super::output_must_sync`]).
+    must_sync: bool,
     /// Back-channel for `StatsRequest` responses. The producer caches
     /// the latest snapshot and uses it for the progress callback;
     /// dropped sends on a full channel are by design.
@@ -159,7 +157,7 @@ impl<F: ImageFile> SweepSink<F> {
     // must sync the image first, or earlier Finished records would outrun their data.
     fn record(&mut self, run: (u64, u64, SectorStatus)) -> Result<(), Error> {
         let every = self.persist_every;
-        super::record_durably(&mut self.file, &mut self.map, self.is_regular, every, run)
+        super::record_durably(&mut self.file, &mut self.map, self.must_sync, every, run)
     }
 
     /// Construct a new `SweepSink` plus the matching progress
@@ -168,14 +166,14 @@ impl<F: ImageFile> SweepSink<F> {
     pub(super) fn new(
         file: F,
         map: Mapfile,
-        is_regular: bool,
+        must_sync: bool,
     ) -> (Self, Receiver<ProgressSnapshot>) {
         let (prog_tx, prog_rx) = sync_channel::<ProgressSnapshot>(1);
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut sink = SweepSink {
             file,
             map,
-            is_regular,
+            must_sync,
             prog_tx,
             zero: Box::new([0u8; ZERO_CHUNK]),
             persist_every: super::IMAGE_PERSIST_INTERVAL,
@@ -290,15 +288,19 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
         // Drain the writeback pipeline + fsync the ISO, then persist
         // any pending mapfile state. Same finalisation order as the
         // pre-Pipeline consumer loop.
-        if let Err(e) = self.file.sync_all()
-            && self.is_regular
-        {
-            // The data is not durable: the dropped map must not flush it as Finished.
-            self.map.disown_handle().disown();
-            return Err(Error::from(e));
+        if let Err(e) = self.file.sync_all() {
+            if self.must_sync {
+                // The data is not durable: the dropped map must not flush it as Finished.
+                self.map.disown_handle().disown();
+                return Err(Error::from(e));
+            }
+            tracing::warn!(
+                target: "freemkv::disc",
+                phase = "sweep.sync.skipped",
+                error = %e,
+                "sweep: the output could not be synced; it is no file or block device, so the pass goes on"
+            );
         }
-        // Non-regular outputs (/dev/null, pipes) always fail
-        // sync_all; that's not a real error.
         self.map.flush()?;
 
         Ok(ConsumerSummary {

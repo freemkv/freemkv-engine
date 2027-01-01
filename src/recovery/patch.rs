@@ -216,9 +216,8 @@ pub(super) struct PatchSummary {
 pub(super) struct PatchSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     file: F,
     map: Mapfile,
-    /// Whether the output is a regular file (so a `sync_all` failure
-    /// is real). `/dev/null` etc. always fail `sync_all`; ignore those.
-    is_regular: bool,
+    /// Whether a failed sync is an error ([`super::output_must_sync`]).
+    must_sync: bool,
     /// Snapshot the producer reads, at most `REPUBLISH_CADENCE` behind the records applied.
     /// `Mutex` rather than separate atomics because the producer wants stats + drilldown as
     /// a coherent pair.
@@ -253,11 +252,11 @@ impl PatchSink {
     pub(super) fn new(
         path: &std::path::Path,
         map: Mapfile,
-        is_regular: bool,
+        must_sync: bool,
         title: Option<libfreemkv::DiscTitle>,
     ) -> Result<(Self, Arc<Mutex<SharedPatchState>>)> {
         let file = libfreemkv::io::WritebackFile::open(path).map_err(Error::from)?;
-        Ok(PatchSink::over(file, map, is_regular, title))
+        Ok(PatchSink::over(file, map, must_sync, title))
     }
 }
 
@@ -266,7 +265,7 @@ impl<F: ImageFile> PatchSink<F> {
     pub(super) fn over(
         file: F,
         map: Mapfile,
-        is_regular: bool,
+        must_sync: bool,
         title: Option<libfreemkv::DiscTitle>,
     ) -> (Self, Arc<Mutex<SharedPatchState>>) {
         let shared = Arc::new(Mutex::new(SharedPatchState::from_map(&map, title.as_ref())));
@@ -276,7 +275,7 @@ impl<F: ImageFile> PatchSink<F> {
         let sink = Self {
             file,
             map,
-            is_regular,
+            must_sync,
             shared,
             title,
             last_republish: None,
@@ -307,7 +306,7 @@ impl<F: ImageFile> PatchSink<F> {
     // Every record goes through here: whichever one persists the map syncs the image first.
     fn record(&mut self, run: (u64, u64, SectorStatus)) -> Result<()> {
         let every = self.persist_every;
-        super::record_durably(&mut self.file, &mut self.map, self.is_regular, every, run)
+        super::record_durably(&mut self.file, &mut self.map, self.must_sync, every, run)
     }
 
     /// Republish the shared snapshot. When `force` is false the update is
@@ -377,10 +376,10 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
     }
 
     fn close(mut self) -> std::result::Result<Self::Output, Error> {
-        // Drain in-flight writeback then fsync; failure matters only on regular
-        // files since pipes / `/dev/null` etc. always fail `sync_all`.
+        // Drain in-flight writeback then fsync; failure matters only where the output must
+        // sync ([`super::output_must_sync`]).
         if let Err(e) = self.file.sync_all() {
-            if self.is_regular {
+            if self.must_sync {
                 tracing::warn!(
                     target: "freemkv::disc",
                     phase = "patch.sync.failed",
@@ -393,11 +392,11 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
                 self.map.disown_handle().disown();
                 return Err(Error::from(e));
             }
-            tracing::debug!(
+            tracing::warn!(
                 target: "freemkv::disc",
                 phase = "patch.sync.skipped",
                 error = %e,
-                "patch: sync_all failed for non-regular file; ignoring"
+                "patch: the output could not be synced; it is no file or block device, so the pass goes on"
             );
         }
         self.map.flush().map_err(Error::from)?;

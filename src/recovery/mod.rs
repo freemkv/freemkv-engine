@@ -443,15 +443,23 @@ pub(crate) fn no_image(path: &std::path::Path) -> Result<bool> {
     }
 }
 
-// Whether the output is a REGULAR FILE — governs sync_all-failure severity and pre-sizing. A
+// Whether the output is a REGULAR FILE — governs pre-sizing. A
 // metadata error defaults to `true` (patch's prior behavior).
 pub(crate) fn output_is_regular(m: std::io::Result<std::fs::Metadata>) -> bool {
     m.map(|md| md.file_type().is_file()).unwrap_or(true)
 }
 
-// Whether a failed sync of the output means lost data.
+// Whether a failed sync of the output means lost data: a regular file or a block device. A pipe,
+// a terminal, /dev/null or a raw (character) device has nothing to sync.
 pub(crate) fn output_must_sync(m: std::io::Result<std::fs::Metadata>) -> bool {
-    output_is_regular(m)
+    #[cfg(unix)]
+    let block = {
+        use std::os::unix::fs::FileTypeExt as _;
+        m.as_ref().is_ok_and(|m| m.file_type().is_block_device())
+    };
+    #[cfg(not(unix))]
+    let block = false;
+    block || output_is_regular(m)
 }
 
 // A fresh sweep MUST start from an empty mapfile: if the stale file
@@ -705,17 +713,17 @@ pub(crate) const IMAGE_PERSIST_INTERVAL: std::time::Duration = std::time::Durati
 
 // Records `[pos, pos + len)` as `status` in memory. Once `every` has passed since the last
 // persist, it syncs the image and only then persists the map, so a saved map never marks
-// unsynced bytes Finished. `is_regular: false` (`/dev/null`, a pipe) persists without a sync.
+// unsynced bytes Finished. `must_sync: false` (`/dev/null`, a pipe) persists without a sync.
 pub(crate) fn record_durably<F: ImageFile>(
     file: &mut F,
     map: &mut mapfile::Mapfile,
-    is_regular: bool,
+    must_sync: bool,
     every: std::time::Duration,
     (pos, len, status): (u64, u64, mapfile::SectorStatus),
 ) -> Result<()> {
     map.record_unpersisted(pos, len, status)?;
     if map.persist_due_after(every) {
-        if is_regular {
+        if must_sync {
             file.sync_all().map_err(|e| image_write_failed(map, e))?;
         }
         map.flush()?;
@@ -1464,7 +1472,7 @@ fn sweep_linked(
     // cannot write into it, while one still alive may at any moment, so the pass never trusts
     // the image to read zero.
     let late_writer = abandoned_writer_alive(&mapfile_path);
-    // A resume opens the image as it is; any other pass empties and pre-sizes it. `is_regular` MUST
+    // A resume opens the image as it is; any other pass empties and pre-sizes it. `must_sync` MUST
     // come from the open handle: a failed `metadata(path)` would pass for a pipe. `fresh`: a regular
     // image this pass emptied, so it reads zero until written.
     let (file, must_sync, fresh) = if resume && existing_len.is_some_and(|len| len > 0) {
