@@ -6,6 +6,15 @@ project follows semantic versioning.
 
 ## [1.8.16] — UNRELEASED
 
+### Added
+
+- `open_scan_from`: opens and scans a drive with the configured key sources. When a disc needs a host certificate, the scan asks them in order, one after the other, and the online key service can supply one. `KeyParamsData::sources` builds the list.
+
+### Changed
+
+- **A run takes the drive's host certificates from the same key sources as its keys, in the same order.** They came from the keydb in `KeyParamsData::cert_keydb`, also for a request that asks only the online service. That field is no longer read.
+- A keydb is read for host certificates only when a drive's scan needs one, no longer before every drive scan.
+
 ### Fixed
 
 - A folder run (`Output::Tree`, `extract_tree`, `extract_tree_with`) reports its progress: `Sink::progress` with pass `"extract"`, and the raw passes as `Event::Pass`. It reported nothing until it ended.

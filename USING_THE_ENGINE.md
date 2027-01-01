@@ -166,7 +166,7 @@ use freemkv_engine::{
     // the seam
     Sink, Level, Progress, Event, NoopSink,
     // scanning
-    open_scan, scan_image, ImageSource,
+    open_scan_from, scan_image, ImageSource,
     // recovery / multipass
     recover_to_iso, multipass_rip, MultipassOpts, MultipassResult,
     multipass_rip_staged, mkv_staging_scope, ensure_whole_image, ensure_titles_staged,
@@ -390,8 +390,9 @@ filesystem.
 // ISO file or extracted folder (fully synthetic-testable, no drive):
 let (disc, mut reader) = scan_image(&ImageSource::from_path(path))?;
 
-// Live drive: scan, then lock the tray, with no key call.
-let mut session = open_scan(target, credentials, /* raw_copy */ false)?;
+// Live drive: scan, then lock the tray, with no key call. `plan.keys` is a `KeyParamsData`.
+let sources = plan.keys.sources();
+let mut session = open_scan_from(target, sources, /* raw_copy */ false, &halt, &progress)?;
 let disc = session.take_disc();         // Option<Disc>
 session.stage_drive_as_reader();
 let mut reader = session.take_reader();   // Option<Box<dyn SectorSource>>
@@ -400,7 +401,13 @@ let mut reader = session.take_reader();   // Option<Box<dyn SectorSource>>
 `disc.titles` is your tree source. Each `DiscTitle` carries the video/audio/
 subtitle streams and metadata (codec, resolution, duration, size) — the Info
 panel fields. All `Disc` fields are public. Pass `raw_copy = true` to
-`open_scan` only for a raw (never-decrypting) disc→ISO copy.
+`open_scan_from` only for a raw (never-decrypting) disc→ISO copy.
+
+A drive that no firmware unlocker opens needs a host certificate to read an AACS disc.
+The scan asks the key sources for one, in the configured order, and asks the next source
+only when the earlier ones did not open the drive. It is the list the keys come from: a
+source switched off for keys gives no certificate either. `open_scan` and `open_scan_with`
+take certificates you already hold instead.
 
 ---
 
@@ -454,7 +461,7 @@ lock (a session over SSH), only idle sleep is held off.
 - **Don't recompute speed/ETA** — use `Progress.speed_bps` / `.eta_secs`.
 - **Don't add a direct `libfreemkv` dep just for the disc model** — the engine
   re-exports `Disc`/`DiscTitle`/stream types/`Halt`, and wraps scanning and
-  muxing (`scan_image`, `open_scan`, `mux_image_titles`, `remux_iso`).
+  muxing (`scan_image`, `open_scan_from`, `mux_image_titles`, `remux_iso`).
 - **Don't call recovery on the UI thread** — it blocks; run it on a worker and
   marshal `Sink` callbacks back.
 
