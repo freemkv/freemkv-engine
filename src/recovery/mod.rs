@@ -283,20 +283,7 @@ pub(crate) fn copy_titled(
             // Every sector is Finished AND the image it describes is intact —
             // a prior copy completed. Re-issuing the command is a no-op
             // (don't re-sweep a finished ISO).
-            // No pass runs to compare the disc with the image, so it is done here; an unanswered
-            // check leaves the result as it was.
-            patch::refuse_another_disc(path, &map, reader, halt, false)?;
-            halt.note_blanked(map.blanked());
-            let mut result = CopyResult::new(
-                disc_size,
-                stats.bytes_good,
-                stats.bytes_unreadable,
-                0,
-                0,
-                false,
-            );
-            result.complete &= map.blanked() == 0;
-            return Ok(result);
+            return without_a_pass(path, &map, reader, halt);
         }
         if !covers_disc {
             // Mapfile capacity != disc capacity: force a full (non-resume) sweep so
@@ -338,16 +325,7 @@ pub(crate) fn copy_titled(
                 "copy dispatch: all bad sectors already Unreadable \
                  (retryable=0, nontried=0) — returning terminal result",
             );
-            patch::refuse_another_disc(path, &map, reader, halt, false)?;
-            halt.note_blanked(map.blanked());
-            return Ok(CopyResult::new(
-                disc_size,
-                stats.bytes_good,
-                stats.bytes_unreadable,
-                0,
-                0,
-                false,
-            ));
+            return without_a_pass(path, &map, reader, halt);
         }
         // Plain copy has no patch pass and the sweep aborts on the first read error,
         // so a fully-attempted mapfile with bad bytes is terminal. Re-running must
@@ -356,16 +334,7 @@ pub(crate) fn copy_titled(
             "copy dispatch: plain copy, disc fully attempted (bad={}) — terminal result",
             bad_bytes,
         );
-        patch::refuse_another_disc(path, &map, reader, halt, false)?;
-        halt.note_blanked(map.blanked());
-        return Ok(CopyResult::new(
-            disc_size,
-            stats.bytes_good,
-            stats.bytes_unreadable,
-            stats.bytes_pending,
-            0,
-            false,
-        ));
+        return without_a_pass(path, &map, reader, halt);
     }
     sweep_internal(disc, reader, path, opts, false, halt, main_title)
 }
@@ -778,6 +747,30 @@ pub(crate) fn saved_at_stop<R>(
 ) -> Option<mapfile::MapStats> {
     let abandoned = matches!(finished, Err(Error::Halted)) && halt.is_cancelled();
     abandoned.then(|| map.saved_stats())
+}
+
+// The result of a copy with no pass to run. No pass compares the disc with the image, so it is
+// done here; an unanswered check leaves the result as it was, and a Stop by then ends it as one.
+fn without_a_pass(
+    path: &std::path::Path,
+    map: &mapfile::Mapfile,
+    reader: &mut dyn SectorSource,
+    halt: &EngineHalt<'_>,
+) -> Result<CopyResult> {
+    patch::refuse_another_disc(path, map, reader, halt, false)?;
+    let stats = map.stats();
+    halt.note_retryable(stats.bytes_retryable);
+    halt.note_blanked(map.blanked());
+    let mut result = CopyResult::new(
+        map.total_size(),
+        stats.bytes_good,
+        stats.bytes_unreadable,
+        stats.bytes_pending,
+        0,
+        halt.is_cancelled(),
+    );
+    result.complete &= halt.blanked() == 0;
+    Ok(result)
 }
 
 fn sweep_internal(
