@@ -438,6 +438,12 @@ pub(super) fn compute_initial_state(
 pub(super) const WITNESS_LBA: u32 = 16;
 const WITNESS_SECTORS: u64 = 32;
 
+#[cfg(test)]
+thread_local! {
+    // How many of this thread's next reads of an image's descriptors fail.
+    static FAIL_WITNESS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The image's sectors from [`WITNESS_LBA`] on, as far as the map calls them read.
 pub(super) struct DiscWitness {
     image: Vec<u8>,
@@ -455,6 +461,14 @@ impl DiscWitness {
 
     fn read(path: &std::path::Path, map: &Mapfile) -> std::io::Result<Option<Self>> {
         use std::io::{ErrorKind, Read as _, Seek as _};
+        #[cfg(test)]
+        {
+            let left = FAIL_WITNESS.get();
+            if left > 0 {
+                FAIL_WITNESS.set(left - 1);
+                return Err(std::io::Error::other("witness"));
+            }
+        }
         let base = WITNESS_LBA as u64 * SECTOR;
         let want = (base, WITNESS_SECTORS * SECTOR);
         let mut image = vec![0u8; want.1 as usize];

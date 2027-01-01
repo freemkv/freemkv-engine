@@ -4183,15 +4183,9 @@ fn a_resumed_multipass_rip_does_not_re_read_what_a_cut_image_holds() {
     assert!(img[2048 * 2048..].iter().all(|&b| b == 0xB7));
 }
 
-// A finish-policy run on a CSS disc whose drive fails with `error` once a retry pass starts:
-// its decrypting reader reads the UDF as that pass is set up.
-fn setup_fault_run(
-    after_wedge: AfterWedge,
-    error: fn() -> libfreemkv::Error,
-    tag: &str,
-) -> (MultipassResult, u32, MapStats) {
-    let (_dir, iso) = scratch_iso(tag);
-    let disc = libfreemkv::Disc {
+// A CSS disc: a decrypting pass over it reads the UDF as it is set up.
+fn css_disc() -> libfreemkv::Disc {
+    libfreemkv::Disc {
         format: libfreemkv::DiscFormat::Dvd,
         content_format: libfreemkv::ContentFormat::DvdPs,
         encrypted: true,
@@ -4200,7 +4194,18 @@ fn setup_fault_run(
             crack_span: None,
         }),
         ..whole_disc()
-    };
+    }
+}
+
+// A finish-policy run on a CSS disc whose drive fails with `error` once a retry pass starts:
+// its decrypting reader reads the UDF as that pass is set up.
+fn setup_fault_run(
+    after_wedge: AfterWedge,
+    error: fn() -> libfreemkv::Error,
+    tag: &str,
+) -> (MultipassResult, u32, MapStats) {
+    let (_dir, iso) = scratch_iso(tag);
+    let disc = css_disc();
     let mut host = PatchBreaker {
         inner: never_healing_reader(),
         patching: false,
@@ -4648,4 +4653,165 @@ fn a_first_pass_over_a_staged_image_counts_what_the_sweep_will_read() {
         .expect("a pass over a staged image");
         assert_eq!(*sink.0.lock().unwrap(), Some(want), "asked {scope:?}");
     }
+}
+
+// The bus dies while the output hangs: whichever error wins, the output is not swept again.
+#[test]
+fn a_hung_output_is_not_swept_again_after_a_lost_bus() {
+    struct Hung<'h, 'a> {
+        halt: &'h crate::EngineHalt<'a>,
+        calls: u32,
+    }
+    impl libfreemkv::SectorSource for Hung<'_, '_> {
+        fn read_sectors(
+            &mut self,
+            _lba: u32,
+            _count: u16,
+            _buf: &mut [u8],
+            _recovery: bool,
+        ) -> libfreemkv::Result<usize> {
+            self.halt.mark_output_hung();
+            Err(dead_bus())
+        }
+        fn capacity_sectors(&self) -> u32 {
+            4096
+        }
+    }
+    impl PassHost for Hung<'_, '_> {
+        fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+            self
+        }
+        fn recover_transport(&mut self, _attempt: u32, _e: &libfreemkv::Error) -> bool {
+            self.calls += 1;
+            true
+        }
+    }
+    let (_dir, iso) = scratch_iso("hung-and-dead");
+    let disc = test_disc(4096, vec![test_title(0, 4096)]);
+    let opts = MultipassOpts {
+        max_passes: 2,
+        max_sweep_attempts: 2,
+        ..Default::default()
+    };
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None);
+    let mut host = Hung {
+        halt: &halt,
+        calls: 0,
+    };
+    let r = recover(
+        &disc,
+        &mut host,
+        &iso,
+        &raw_job(&iso),
+        &opts,
+        None,
+        &crate::NoopSink,
+        &halt,
+    );
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(host.calls, 0);
+}
+
+// Once `failing`, a Stop lands as the drive's reads fail.
+struct StopAsItFails {
+    inner: MultiSpotReader,
+    op: libfreemkv::Halt,
+    failing: bool,
+}
+impl libfreemkv::SectorSource for StopAsItFails {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> libfreemkv::Result<usize> {
+        if self.failing {
+            self.op.cancel();
+            return Err(dead_bus());
+        }
+        self.inner.read_sectors(lba, count, buf, recovery)
+    }
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity
+    }
+}
+impl PassHost for StopAsItFails {
+    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+        self
+    }
+    fn before_patch(&mut self, _pass: u32) {
+        self.failing = true;
+    }
+}
+
+#[test]
+fn a_stop_while_a_patch_reader_is_set_up_is_a_stop() {
+    for policy in [OnPatchFailure::Fail, OnPatchFailure::Finish] {
+        let (_dir, iso) = scratch_iso("patch-reader-stop");
+        let disc = css_disc();
+        let op = libfreemkv::Halt::new();
+        let mut host = StopAsItFails {
+            inner: never_healing_reader(),
+            op: op.clone(),
+            failing: false,
+        };
+        let job = Job {
+            raw: false,
+            ..raw_job(&iso)
+        };
+        let opts = MultipassOpts {
+            max_passes: 3,
+            on_patch_failure: policy,
+            ..Default::default()
+        };
+        let sink = HookSink::new("never-logged-trigger", false, Box::new(|| {}));
+        let halt = crate::EngineHalt::new(&op, None);
+        let r = recover(&disc, &mut host, &iso, &job, &opts, None, &sink, &halt)
+            .expect("a Stop is a result, not a failed pass");
+        assert!(r.halted, "{policy:?}: {r:?}");
+        let milestones = sink.milestones.lock().unwrap();
+        assert_eq!(
+            milestones.last().map(String::as_str),
+            Some("stopped 2"),
+            "{policy:?}: {milestones:?}"
+        );
+        assert!(
+            !milestones.iter().any(|m| m.starts_with("failed")),
+            "{policy:?}: {milestones:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stop_while_a_single_pass_is_set_up_is_a_stop() {
+    let (_dir, iso) = scratch_iso("single-reader-stop");
+    let disc = css_disc();
+    let op = libfreemkv::Halt::new();
+    let mut host = StopAsItFails {
+        inner: never_healing_reader(),
+        op: op.clone(),
+        failing: true,
+    };
+    let job = Job {
+        raw: false,
+        ..raw_job(&iso)
+    };
+    let opts = MultipassOpts {
+        max_passes: 0,
+        ..Default::default()
+    };
+    let halt = crate::EngineHalt::new(&op, None);
+    let r = recover(
+        &disc,
+        &mut host,
+        &iso,
+        &job,
+        &opts,
+        None,
+        &crate::NoopSink,
+        &halt,
+    );
+    assert!(matches!(r, Err(libfreemkv::Error::Halted)), "{r:?}");
 }

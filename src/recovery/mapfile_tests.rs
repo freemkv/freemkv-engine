@@ -2087,3 +2087,18 @@ fn a_long_line_that_is_not_text_is_refused() {
     let e = mf.expect_err("refused");
     assert_eq!(invalid_kind(&e), Some("too_large"));
 }
+
+// The count of units left undecrypted is kept by every save; a damaged one still counts.
+#[test]
+fn a_blanked_count_survives_a_save() {
+    for (value, saved) in [("3", "3"), ("x", "1")] {
+        let p = tmpfile("blanked");
+        std::fs::write(&p, format!("# freemkv-blanked: {value}\n0x0 0x1000 +\n")).unwrap();
+        let mut mf = Mapfile::load(&p).unwrap();
+        mf.record(0, 0x800, SectorStatus::Unreadable).unwrap();
+        mf.flush().unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let line = format!("# freemkv-blanked: {saved}\n");
+        assert!(text.contains(&line), "{value}: {text}");
+    }
+}

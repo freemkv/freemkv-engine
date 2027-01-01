@@ -807,3 +807,19 @@ fn a_bridge_fault_restarts_the_missing_disc_retries() {
     let a = handle_read_error(&absent(), &mut ctx);
     assert_eq!(a, ReadAction::Retry { pause_secs: 3 });
 }
+
+// A bridge fault is another response: the NOT READY retries start over after it.
+#[test]
+fn a_bridge_fault_restarts_the_not_ready_retries() {
+    let mut ctx = ReadCtx::for_sweep(32);
+    let retry = ReadAction::Retry { pause_secs: 3 };
+    for _ in 0..2 {
+        assert_eq!(handle_read_error(&not_ready_err(), &mut ctx), retry);
+    }
+    handle_read_error(&bridge_degradation_err(), &mut ctx);
+    for _ in 0..3 {
+        assert_eq!(handle_read_error(&not_ready_err(), &mut ctx), retry);
+    }
+    let spent = handle_read_error(&not_ready_err(), &mut ctx);
+    assert!(!matches!(spent, ReadAction::Retry { .. }), "{spent:?}");
+}
