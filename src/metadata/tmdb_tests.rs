@@ -1782,6 +1782,11 @@ fn an_apostrophe_is_missing_or_a_space_in_a_label() {
     ]);
     let best = pick_best("Oceans Eleven", items.as_array().unwrap(), false, &[]);
     assert_eq!(best.unwrap().title, "Ocean's Eleven");
+    // The candidate list agrees with the automatic pick.
+    assert_eq!(
+        ranked(items, "Oceans Eleven"),
+        ["Ocean's Eleven", "Oceans Eleven Thousand"]
+    );
     let one = [result("Ocean's Eleven", 2001, MediaKind::Movie, 1)];
     let hit = exact_match(&one, "Oceans Eleven", MediaKind::Movie, 0);
     assert_eq!(hit.map(|r| r.tmdb_id), Some(1));

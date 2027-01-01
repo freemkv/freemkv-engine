@@ -1670,6 +1670,55 @@ fn a_scoped_multipass_run_patches_its_damage_on_the_next_run() {
     }
 }
 
+// A unit no key opens stays zeros: the patch pass that reads the last bad sector does not
+// make the staged image complete.
+#[test]
+fn a_staged_patch_pass_over_a_blanked_unit_is_not_complete() {
+    for garbled in [false, true] {
+        let fx = bd_image(&[Some(K1), Some(K1), Some(K2)], 2);
+        let keys = whole_disc_keys(&fx);
+        let staged = [fx.clip(0), fx.clip(2)];
+        let mut image = fx.img.image.clone();
+        if garbled {
+            let at = (fx.clip(0).0 + 15) as usize * 2048;
+            libfreemkv::test_util::damage_unit_seed(&mut image[at..at + 6144]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("o.iso");
+        let mut drive = Drive::new(&image);
+        let p = Plan {
+            multipass: true,
+            titles: Selection::Titles(vec![0, 2]),
+            ..plan("disc://", &format!("iso://{}", dst.display()))
+        };
+        let mut pass = |damage| {
+            drive.set(damage);
+            let run = RunWith {
+                keys: Some(keys.clone()),
+                held: Some(Held::Disc {
+                    disc: &fx.disc,
+                    reader: &mut drive,
+                }),
+                scope: Some(&staged),
+                ..RunWith::default()
+            };
+            let r = run_with(&p, run, &crate::NoopSink).expect("a pass");
+            let Report::Image { copy, .. } = r else {
+                panic!("an image report")
+            };
+            copy
+        };
+        let bad = fx.clip(2).0 + 3;
+        let first = pass(Damage::Range(bad, bad + 1));
+        assert!(first.bytes_pending > 0, "{first:?}");
+        let map = crate::Mapfile::load(&crate::mapfile_path_for(&dst)).unwrap();
+        assert_eq!(map.blanked() > 0, garbled, "blanked in the first pass");
+        let second = pass(Damage::None);
+        assert_eq!(second.bytes_pending, 0, "{second:?}");
+        assert_eq!(second.complete, !garbled, "{second:?}");
+    }
+}
+
 // A one-pass run whose patch pass a transport fault ended says so: its damage is the
 // drive's, not the disc's.
 #[test]

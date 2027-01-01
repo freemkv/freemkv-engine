@@ -410,7 +410,9 @@ fn a_capture_cut_short_by_a_fault_is_logged() {
     let log = warnings(|| {
         capture_drive_data(&mut dead).unwrap();
     });
-    assert!(log.contains("drive capture: CDB 3c failed"), "{log}");
+    // Both READ BUFFER queries, 0xF1 and mode 6, say so: a silent 0xF1 hides skipped windows.
+    let failed = log.matches("drive capture: CDB 3c failed").count();
+    assert_eq!(failed, 2, "{log}");
     let illegal = libfreemkv::ScsiSense {
         sense_key: 5,
         asc: 0x24,
