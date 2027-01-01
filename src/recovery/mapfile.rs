@@ -1321,12 +1321,15 @@ fn read_capped(path: &Path) -> io::Result<String> {
     if file.metadata()?.len() > MAX_MAPFILE_BYTES {
         return Err(invalid("too_large"));
     }
-    let mut text = String::new();
-    file.take(MAX_MAPFILE_BYTES + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_MAPFILE_BYTES {
+    let mut bytes = Vec::new();
+    file.take(MAX_MAPFILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MAPFILE_BYTES {
         return Err(invalid("too_large"));
     }
-    Ok(text)
+    // A comment has no set encoding (ddrescue copies its command line there); a bad byte in any
+    // other line still fails that line's parse.
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 fn single_char(field: &str) -> Option<char> {
