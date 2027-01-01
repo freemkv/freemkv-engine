@@ -1024,10 +1024,11 @@ pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
 
 /// Refuse muxing `titles` (indices into `disc.titles`, scanned from the image at `path`) when
 /// some sector of their extents is not in the image: outside the scope of an image staged for
-/// an MKV rip, or never read (a sweep stopped part-way, or past the end of a cut mapfile).
-/// Those would mux zeros. Checked by extents, so a staging mux that re-maps its titles against
-/// the staged image still passes. An image with no mapfile passes unchecked. Units that could
-/// not be decrypted are not looked for.
+/// an MKV rip, or never read (a sweep stopped part-way, or past the end of a cut mapfile), both
+/// [`Error::ImageScoped`]; or read, but past the end of an image cut since
+/// ([`Error::ImageTruncated`]). Checked by extents, so a staging mux that re-maps its titles
+/// against the staged image still passes. An image with no mapfile passes unchecked. Units that
+/// could not be decrypted are not looked for.
 pub fn ensure_titles_staged(
     path: &std::path::Path,
     disc: &libfreemkv::Disc,
@@ -1053,8 +1054,9 @@ pub(crate) fn titles_staged_in(
     let mut unread = map.ranges_with(&[mapfile::SectorStatus::NonTried]);
     // Past every entry, so the list stays in order.
     unread.extend(unrecorded_tail(path, map)?);
-    // A whole image with nothing left unread holds every title.
-    if map.scope().is_none() && unread.is_empty() {
+    let cut = cut_image(path, map)?;
+    // A whole image with nothing left unread, and not cut since, holds every title.
+    if map.scope().is_none() && unread.is_empty() && cut.is_none() {
         return Ok(());
     }
     let count = disc.titles.len();
@@ -1062,6 +1064,11 @@ pub(crate) fn titles_staged_in(
         return Err(Error::DiscTitleRange { index, count });
     }
     let extents = titles.iter().flat_map(|&i| &disc.titles[i].extents);
+    // Read once, but past the end of an image that was cut since.
+    let lost = cut.map_or_else(Vec::new, |(have, want)| {
+        let finished = map.ranges_with(&[mapfile::SectorStatus::Finished]);
+        mapfile::intersect(&finished, &[(have, want - have)])
+    });
     for e in extents {
         let want = (e.start_lba as u64 * 2048, e.sector_count as u64 * 2048);
         let staged = map.scope().is_none_or(|scope| {
@@ -1073,14 +1080,26 @@ pub(crate) fn titles_staged_in(
                 path: path.display().to_string(),
             });
         }
+        if let Some((have, want_end)) = cut
+            && !mapfile::intersect(&[want], &lost).is_empty()
+        {
+            return Err(Error::ImageTruncated {
+                have,
+                want: want_end,
+            });
+        }
     }
     Ok(())
 }
 
 // Whether `map`, of the image at `path`, leaves room for an unread title: it records a scope,
-// has sectors never read, or ends before the image.
+// has sectors never read, ends before the image, or was read past the image's end.
 pub(crate) fn may_lack_titles(map: &mapfile::Mapfile, path: &std::path::Path) -> Result<bool> {
-    Ok(map.is_partial() || unrecorded_tail(path, map)?.is_some())
+    Ok(
+        map.is_partial()
+            || unrecorded_tail(path, map)?.is_some()
+            || cut_image(path, map)?.is_some(),
+    )
 }
 
 /// `(lba, sectors)` ranges as the mapfile's `(pos, size)` byte ranges.

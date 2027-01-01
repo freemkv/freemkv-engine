@@ -1189,9 +1189,9 @@ enum Unjudged {
     Image(libfreemkv::Error),
 }
 
-// E6022 when `src` is an image that does not hold all of title `idx`. Only an image whose
-// mapfile leaves room for that is scanned for it (`disc`: the scan in hand); what could not
-// be read is handed back for the caller to judge or report.
+// E6022 when `src` is an image that does not hold all of title `idx`, E6015 when it was cut short
+// of it. Only an image whose mapfile leaves room for that is scanned (`disc`: the scan in hand);
+// what could not be read is handed back for the caller to judge or report.
 fn refuse_unstaged(
     src: &crate::ImageSource,
     disc: Option<&libfreemkv::Disc>,
@@ -1249,7 +1249,10 @@ pub(crate) fn refuse_unstaged_opened(
     };
     if let Some(map) = probed.sidecar() {
         match crate::recovery::titles_staged_in(map, src.path(), probed.disc(), &[idx]) {
-            Err(e @ libfreemkv::Error::ImageScoped { .. }) => return Err(e),
+            Err(
+                e @ (libfreemkv::Error::ImageScoped { .. }
+                | libfreemkv::Error::ImageTruncated { .. }),
+            ) => return Err(e),
             Ok(()) => return Ok(()),
             // The open's mapfile is in hand, so it is the image that cannot be measured.
             Err(e @ libfreemkv::Error::IoError { .. }) => unread = Unjudged::Image(e),

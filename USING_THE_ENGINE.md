@@ -346,7 +346,8 @@ image that still ends in zeros. An image cut shorter than what its mapfile
 calls read is E6015. Recorded damage does not refuse it. Before
 muxing titles from an image, call `ensure_titles_staged(path, &disc, &indices)`:
 it returns E6022 when the image does not hold every sector of those titles:
-outside a staged image's scope, or never read (a stopped rip).
+outside a staged image's scope, or never read (a stopped rip); and E6015 when
+the image was cut short of what was read of them.
 A title run of `run()`/`run_with()` and `remux_iso*` make this check themselves.
 
 `reader` is a `&mut dyn libfreemkv::SectorSource`; the scan hands back a
