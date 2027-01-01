@@ -1096,3 +1096,25 @@ fn a_language_name_lookup_reads_the_table_once() {
     }
     assert_eq!(NAMES_READ.with(std::cell::Cell::get), 0);
 }
+
+// Where isolang gives several languages one name, the first in its table is that name's.
+#[test]
+fn a_shared_language_name_is_the_tables_first() {
+    use std::collections::hash_map::Entry;
+    let mut first = std::collections::HashMap::new();
+    let mut shared = std::collections::HashSet::new();
+    for language in Language::match_names(|_| true) {
+        let name = language.to_name().to_lowercase();
+        match first.entry(name.clone()) {
+            Entry::Vacant(free) => {
+                free.insert(language);
+            }
+            Entry::Occupied(_) => {
+                shared.insert(name);
+            }
+        }
+    }
+    for name in shared {
+        assert_eq!(isolang_name(&name), Some(first[&name]), "{name}");
+    }
+}
