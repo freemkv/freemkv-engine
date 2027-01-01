@@ -14,6 +14,19 @@ use libfreemkv::error::Error;
 use libfreemkv::scsi;
 use libfreemkv::scsi::SenseFamily;
 
+/// The disc left the drive: NOT READY / MEDIUM NOT PRESENT, 02/3A (libfreemkv reads it as an
+/// absent disc too, `scsi::not_ready_presence`).
+pub(crate) fn medium_absent(err: &Error) -> bool {
+    err.scsi_sense()
+        .is_some_and(|s| s.sense_key == scsi::SENSE_KEY_NOT_READY && s.asc == 0x3A)
+}
+
+/// 06/28, NOT READY TO READY CHANGE: the disc in the drive may be another one now.
+pub(crate) fn medium_changed(err: &Error) -> bool {
+    err.scsi_sense()
+        .is_some_and(|s| s.is_unit_attention() && s.asc == 0x28)
+}
+
 /// In-flight bookkeeping a read loop must keep across iterations. The
 /// handler reads and mutates this. Caller owns the storage.
 pub(crate) struct ReadCtx {

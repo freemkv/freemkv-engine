@@ -45,10 +45,21 @@ pub(crate) fn is_damage_candidate(err: &Error) -> bool {
 /// Label the error that aborted a pass at `block_lba`.
 ///
 /// Only a disc/medium read fault becomes [`Error::DiscRead`] (E6000,
-/// "disc may be dirty — clean it"); dead-bus transport faults and every other
-/// error keep their own code so disconnects never misreport as bad sectors.
+/// "disc may be dirty — clean it"); a changed or missing disc is E4000, and dead-bus
+/// transport faults and every other error keep their own code.
 fn classify_pass_abort(err: Error, block_lba: u32) -> Error {
     match err {
+        // The disc was changed or taken out, or the drive was reset: not a dirty disc.
+        e if read_error::medium_absent(&e)
+            || e.scsi_sense().is_some_and(|s| s.is_unit_attention()) =>
+        {
+            let (status, sense) = extract_scsi_context(&e);
+            Error::ScsiError {
+                opcode: libfreemkv::scsi::SCSI_READ_10,
+                status,
+                sense,
+            }
+        }
         // Already a DiscRead: its sector is the source's own (at least as
         // precise as the batch start) and a `None` status must stay `None`.
         e @ Error::DiscRead { .. } => e,
