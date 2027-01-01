@@ -9,8 +9,8 @@
 use crate::sink::Sink;
 use std::path::Path;
 
-/// Extract `disc`'s decrypted UDF file tree to `dest`, with the legacy disc-banked keys:
-/// [`extract_tree_with`] with no key set (until KU-F1 moves both shells to the set).
+/// [`extract_tree_with`] with no key set: for a disc without AACS. An AACS disc is refused
+/// (E7022).
 pub fn extract_tree(
     disc: &libfreemkv::Disc,
     reader: &mut dyn libfreemkv::SectorSource,
@@ -22,13 +22,12 @@ pub fn extract_tree(
 }
 
 /// Extract `disc`'s decrypted UDF file tree to `dest`, reading every AACS file through
-/// `keys` (the rip's up-front set, scope `WholeDisc`, KU §3.1): proven files by its map,
-/// the rest proven on arrival; a readable unit no held key opens stops the run (E7032).
+/// `keys` (a `WholeDisc` set). An AACS disc with no set is refused (E7022); a readable unit
+/// no held key opens stops the run (E7032).
 ///
-/// `force` mirrors the CLI's `--force`: without it, a non-empty `dest` is refused. `sink` gets
-/// the whole tree's bytes as [`Sink::progress`] (pass `"extract"`), and its
-/// [`Sink::should_cancel`] is polled by a watcher thread. Cancel can stop mid-file: the
-/// interrupted file stays `<name>.partial` and the result reports `halted`.
+/// Without `force` a non-empty `dest` is refused. `sink` gets the whole tree's bytes as
+/// [`Sink::progress`] (pass `"extract"`); its [`Sink::should_cancel`] can stop mid-file,
+/// leaving `<name>.partial` and reporting `halted`.
 pub fn extract_tree_with(
     disc: &libfreemkv::Disc,
     reader: &mut dyn libfreemkv::SectorSource,
@@ -38,6 +37,7 @@ pub fn extract_tree_with(
     sink: &dyn Sink,
 ) -> crate::Result<libfreemkv::ExtractResult> {
     let _awake = crate::KeepAwake::acquire();
+    crate::resolve::ensure_decryptable_with(disc, false, keys)?;
     // One should_cancel → halt bridge for the whole engine (see `with_cancel_watcher`), so
     // cancelling even a small extraction is deterministic. Both shells poll the result.
     crate::run::with_cancel_watcher(sink, |halt| {
