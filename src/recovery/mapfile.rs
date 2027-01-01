@@ -388,7 +388,10 @@ impl Mapfile {
             }
             if let Some(rest) = t.strip_prefix('#') {
                 let rest = rest.trim();
-                if let Some(v) = rest.strip_prefix("Rescue Logfile. Created by ") {
+                let by = ["Rescue Logfile. Created by ", "Mapfile. Created by "]
+                    .iter()
+                    .find_map(|h| rest.strip_prefix(h));
+                if let Some(v) = by {
                     version = v.to_string();
                 }
                 // The identity headers are not best-effort: dropping a malformed one
