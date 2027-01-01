@@ -127,6 +127,18 @@ project follows semantic versioning.
 - A second `null://` read test of a disc in the same process reads the disc again, also after its temp folder was removed.
 - The debug output of a plan no longer shows the key service's URL, which can hold a password.
 - An empty title list no longer blocks an image, folder or read-test job in preflight.
+- Pressing Stop before a fresh rip starts no longer empties the image already at that path or drops its mapfile.
+- A fresh rip over an image that cannot be written (read-only, or in use by another program) now fails without replacing that image's mapfile.
+- A resumed rip that could not check which disc is in the drive no longer records that disc as the image's.
+- Stopping a staged rip while its output hangs now reports the unread bytes of that staging, not of the whole disc or of an earlier one.
+- A Stop that lands on a dead drive connection during the first pass now ends as a stop, not as a failure.
+- A stopped rip, or one the drive ended, now rates its damage by all damaged sectors found, not only those given up on.
+- Time at risk in the main title is now shown for titles whose size or duration the disc does not state.
+- The log now says when the image could not be read to check that the same disc is in the drive.
+- A very large mapfile that is not text is refused instead of using several times its size in memory.
+- The first progress figures of a run over a staged image now count everything that run will read.
+- An image whose mapfile is empty or cut short is no longer accepted as complete (E6022).
+- On a full volume, a fresh rip that cannot start no longer leaves a partial old image that would pass for a complete one.
 
 ## [1.8.15] — 2026-12-30
 
