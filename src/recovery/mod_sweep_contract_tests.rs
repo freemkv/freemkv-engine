@@ -616,6 +616,11 @@ fn a_fresh_sweep_ignores_a_map_put_back_after_it_removed_the_old_one() {
     m.record(0, total, mapfile::SectorStatus::Finished).unwrap();
     m.flush().unwrap();
     drop(m);
+    let mut old = mapfile::Mapfile::create(&d.mapfile_for(&iso), total, "t").unwrap();
+    old.record(0, total, mapfile::SectorStatus::Finished)
+        .unwrap();
+    old.flush().unwrap();
+    drop(old);
     // A non-empty directory cannot be removed: the warning fires between removal and load.
     let undo = dir.path().join("put-back.iso.names-undo");
     std::fs::create_dir(&undo).unwrap();

@@ -1843,6 +1843,10 @@ impl SectorSource for Logged {
         let span = lba..lba + u32::from(count);
         if self.dead.iter().any(|d| span.contains(d)) {
             self.failed.push(lba);
+            assert!(
+                self.failed.len() < 100,
+                "the handler does not stop reading dead sectors"
+            );
             return Err(bad_sector(lba));
         }
         self.inner.read_sectors(lba, count, buf, recovery)
@@ -1856,6 +1860,16 @@ impl SectorSource for Logged {
 // reader, with the clip's sectors `dead` unreadable. Returns the bytes still bad and each
 // failed read's first sector in the clip.
 fn on_units(handler: &mut dyn SectionHandler, len: u32, dead: &[u32]) -> (u64, Vec<u32>) {
+    on_units_from(handler, 0, len, dead)
+}
+
+// `on_units` over the `len` sectors from the clip's sector `from`.
+fn on_units_from(
+    handler: &mut dyn SectionHandler,
+    from: u32,
+    len: u32,
+    dead: &[u32],
+) -> (u64, Vec<u32>) {
     let fx = bd_image_sized(&[(Some(K1), 40)], 1);
     let keys = resolve(
         &fx,
@@ -1870,7 +1884,7 @@ fn on_units(handler: &mut dyn SectionHandler, len: u32, dead: &[u32]) -> (u64, V
         dead: dead.iter().map(|d| s + d).collect(),
         failed: Vec::new(),
     };
-    let mut bad = SubRanges::from_section(u64::from(s) * SECTOR, u64::from(len) * SECTOR);
+    let mut bad = SubRanges::from_section(u64::from(s + from) * SECTOR, u64::from(len) * SECTOR);
     {
         let mut reader = crate::recovery::whole_disc_decrypting_reader(
             &fx.disc,
@@ -1939,4 +1953,26 @@ fn helpers_without_units_step_as_before() {
     assert_eq!(ctx.block_start(100 * SECTOR, 32 * SECTOR, 0), 68 * SECTOR);
     let p = 40 * SECTOR;
     assert_eq!((ctx.unit_start(p), ctx.unit_end(p)), (p, p + SECTOR));
+}
+
+// Each handler steps, primes and backs off by whole decrypt units of three sectors: a
+// smaller step reads into a dead unit again.
+#[test]
+fn the_handlers_step_by_whole_units() {
+    let params = ReadParams::fast();
+
+    let (bad, _) = on_units(&mut Jump { params }, 64, &[5, 35]);
+    assert_eq!(bad, 45 * SECTOR, "the jump lands on a unit head");
+
+    let (_, failed) = on_units_from(&mut CachePrime { params }, 4, 2, &[5]);
+    assert_eq!(failed.len(), 1, "primed before the dead unit: {failed:?}");
+
+    let (_, failed) = on_units_from(&mut Oscillate { params }, 3, 3, &[4]);
+    assert_eq!(failed.len(), 2, "primed outside the dead unit: {failed:?}");
+
+    for dead in [7, 1] {
+        let (bad, failed) = on_units(&mut Bisect { params }, 9, &[dead]);
+        assert_eq!(bad, 3 * SECTOR, "dead {dead}");
+        assert_eq!(failed.len(), 2, "dead {dead}: {failed:?}");
+    }
 }

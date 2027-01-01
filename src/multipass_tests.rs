@@ -1822,6 +1822,9 @@ fn multipass_rip_aborts_when_the_mapfile_cannot_be_read_at_the_gate() {
         result.aborted_for_loss,
         "the abort must fire even under a {GENEROUS_TOLERANCE_SECS}s tolerance"
     );
+    // The whole disc was swept: what is pending is retryable.
+    assert!(result.lost_bytes > 0, "{result:?}");
+    assert_eq!(result.lost_bytes, result.pending_bytes, "{result:?}");
     assert!(!result.complete, "a rip the gate refused is never complete");
     assert_eq!(
         result.severity,
@@ -4400,6 +4403,8 @@ fn a_hung_output_ends_the_run_without_reading_its_mapfile() {
     assert!(r.main_lost_ms.is_nan() && r.aborted_for_loss, "{r:?}");
     assert!(r.pending_bytes > 0 && r.unreadable_bytes == 0, "{r:?}");
     assert_eq!(stats.bytes_unreadable, 0);
+    assert!(stats.bytes_retryable > 0);
+    assert_eq!(r.lost_bytes, stats.bytes_retryable, "{r:?}");
     assert_eq!(
         log.patch_failed.load(std::sync::atomic::Ordering::SeqCst),
         1
