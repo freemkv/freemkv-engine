@@ -539,27 +539,12 @@ fn pick_best(
             continue;
         };
         let k = key(&cand, popularity);
-        let better = best.as_ref().is_none_or(|(_, bk)| key_gt(k, *bk));
+        let better = best.as_ref().is_none_or(|(_, bk)| k > *bk);
         if better {
             best = Some((cand, k));
         }
     }
     best.map(|(r, _)| r)
-}
-
-/// Lexicographic "is `a` a better rank than `b`" for [`pick_best`]'s key. Hand
-/// rolled because the key ends in an `f64` (popularity), which is not `Ord`.
-fn key_gt(a: (u8, bool, bool, f64), b: (u8, bool, bool, f64)) -> bool {
-    if a.0 != b.0 {
-        return a.0 > b.0;
-    }
-    if a.1 != b.1 {
-        return a.1;
-    }
-    if a.2 != b.2 {
-        return a.2;
-    }
-    a.3 > b.3
 }
 
 /// Parse one `search/multi` result into a `TmdbResult` + its popularity.
@@ -730,13 +715,14 @@ fn strip_trailing_disc(s: &str) -> Option<&str> {
     strip_trailing_word_number(s, DISC_WORDS)
 }
 
-fn number_in_range(digits: &str) -> bool {
-    digits.parse::<u16>().is_ok_and(|n| (1..=99).contains(&n))
+// A season or disc number: 1 to 99.
+fn in_range(digits: &str) -> Option<u16> {
+    digits.parse().ok().filter(|n| (1..=99).contains(n))
 }
 
 fn strip_trailing_word_number<'a>(s: &'a str, words: &[&str]) -> Option<&'a str> {
     let digits_start = s.trim_end_matches(|c: char| c.is_ascii_digit());
-    if digits_start.len() == s.len() || !number_in_range(&s[digits_start.len()..]) {
+    if digits_start.len() == s.len() || in_range(&s[digits_start.len()..]).is_none() {
         return None; // no trailing digits, or out of range
     }
     let head = digits_start.trim_end(); // strip the space(s) before the number
@@ -782,9 +768,9 @@ fn joined_season_disc(label: &str) -> Option<(u16, u16)> {
         let rest = (SEASON_WORDS.iter().find_map(|word| low.strip_prefix(word)))
             .or_else(|| low.strip_prefix('s'))?;
         let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-        let season = rest[..rest.len() - tail.len()].parse::<u16>().ok()?;
+        let season = in_range(&rest[..rest.len() - tail.len()])?;
         let disc = compact_token_number(tail, DISC_PREFIXES)?;
-        (1..=99).contains(&season).then_some((season, disc))
+        Some((season, disc))
     })
 }
 
@@ -805,10 +791,7 @@ fn number_after_word(s: &str, words: &[&str]) -> Option<u16> {
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
-            if !compound
-                && let Ok(n) = digits.parse::<u16>()
-                && (1..=99).contains(&n)
-            {
+            if !compound && let Some(n) = in_range(&digits) {
                 return Some(n);
             }
             from = pos + word.len();
@@ -825,8 +808,7 @@ fn compact_token_number(s: &str, prefixes: &[&str]) -> Option<u16> {
             if let Some(rest) = low.strip_prefix(pfx)
                 && !rest.is_empty()
                 && rest.chars().all(|c| c.is_ascii_digit())
-                && let Ok(n) = rest.parse::<u16>()
-                && (1..=99).contains(&n)
+                && let Some(n) = in_range(rest)
             {
                 return Some(n);
             }
