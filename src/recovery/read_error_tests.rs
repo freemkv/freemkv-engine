@@ -50,10 +50,9 @@ fn recovered_err() -> Error {
     }
 }
 
-// Past the zone entry, with the first-failure jump off: skips and pauses alone.
+// Past the zone entry, so no zone-entry cooldown.
 fn in_zone(batch: u16) -> ReadCtx {
     let mut ctx = ReadCtx::for_sweep(batch);
-    ctx.fast_jump_threshold = u64::MAX;
     ctx.in_damage_zone = true;
     ctx
 }
@@ -77,11 +76,6 @@ fn a_key_stop_aborts_the_pass_and_leaves_the_damage_state_untouched() {
         );
         assert_eq!(ctx.total_errors, 0, "{err}: not counted as a read error");
         assert_eq!(ctx.consecutive_failures, 0);
-        assert_eq!(ctx.consecutive_outer_failures, 0);
-        assert!(
-            ctx.damage_window.is_empty(),
-            "{err}: no damage-window entry"
-        );
         assert_eq!((ctx.jumps_taken, ctx.wedge_count), (0, 0));
         assert!(ctx.last_error_at.is_none());
     }
@@ -192,7 +186,7 @@ fn many_recovered_errors_never_jump() {
 #[test]
 fn pass_1_marginal_jumps_immediately() {
     // 2026-05-11 rewrite: Pass 1 jumps on the FIRST marginal error
-    // (fast_jump_threshold=1) instead of SkipBlock — retrying the same
+    // instead of SkipBlock — retrying the same
     // LBA quickly triggers the BU40N firmware fast-fail; Pass N revisits later.
     let mut ctx = ReadCtx::for_sweep(32);
     let action = handle_read_error(&medium_err(), &mut ctx);
@@ -203,47 +197,15 @@ fn pass_1_marginal_jumps_immediately() {
 }
 
 #[test]
-fn medium_error_with_batch_1_skips() {
-    let mut ctx = in_zone(1);
-    let action = handle_read_error(&medium_err(), &mut ctx);
-    match action {
-        ReadAction::SkipBlock { pause_secs } => assert!(pause_secs >= 1),
-        other => panic!("expected SkipBlock, got {other:?}"),
-    }
-}
-
-#[test]
 fn pass_1_jumps_immediately_on_first_outer_failure() {
-    // 2026-05-11 rewrite: fast_jump_threshold=1, not 4 — even ONE error
+    // 2026-05-11 rewrite: even ONE error
     // triggers a jump since firmware fast-fail is sensitive to retry cadence
     // (the observed wedge hit at 7 errors/6.5s); jumping on #1 avoids the cascade.
     let mut ctx = ReadCtx::for_sweep(32);
     let a = handle_read_error(&medium_err(), &mut ctx);
     assert!(
         matches!(a, ReadAction::JumpAhead { .. }),
-        "expected JumpAhead on first outer failure (fast_jump_threshold=1), got {a:?}"
-    );
-}
-
-#[test]
-fn outer_success_resets_consecutive_outer_failures() {
-    // `on_success` must clear the outer-failure counter, or scattered
-    // failures across clean regions would fire a fast-entry jump. Fast-jump off
-    // and window suppressed, so the counter stays non-zero.
-    let mut ctx = in_zone(1);
-    ctx.damage_threshold_pct = 101; // no window jump; nothing else resets it
-    for _ in 0..3 {
-        handle_read_error(&medium_err(), &mut ctx);
-    }
-    assert_eq!(
-        ctx.consecutive_outer_failures, 3,
-        "fixture invalid: the failures must have accumulated, or the reset \
-             below is asserted against a counter that was already 0"
-    );
-    ctx.on_success();
-    assert_eq!(
-        ctx.consecutive_outer_failures, 0,
-        "a successful read ends the outer-failure streak"
+        "expected JumpAhead on first outer failure, got {a:?}"
     );
 }
 
@@ -366,9 +328,8 @@ fn pass_1_zone_entry_uses_long_cooldown() {
 
 #[test]
 fn pass_1_subsequent_in_zone_errors_skip_long_cooldown() {
-    // Regression: fast-jump resets consecutive_outer_failures after each
-    // jump, so zone-entry must key off in_damage_zone, not that counter —
-    // otherwise every error in a damaged region pays the 30s cooldown.
+    // Zone entry keys off in_damage_zone, not off a failure counter: otherwise every error in
+    // a damaged region pays the 30s cooldown.
     let mut ctx = ReadCtx::for_sweep(32);
     // First error: genuine zone entry, gets the long cooldown.
     let first = handle_read_error(&medium_err(), &mut ctx);
@@ -378,8 +339,7 @@ fn pass_1_subsequent_in_zone_errors_skip_long_cooldown() {
         ReadAction::JumpAhead { pause_secs, .. } => assert_eq!(pause_secs, 32),
         other => panic!("expected JumpAhead on first error, got {other:?}"),
     }
-    // We are now still in the damage zone; the jump reset the outer
-    // counter. A second error must NOT re-arm the 30 s cooldown.
+    // We are now still in the damage zone. A second error must NOT re-arm the 30 s cooldown.
     assert!(ctx.in_damage_zone);
     let second = handle_read_error(&medium_err(), &mut ctx);
     let pause = match second {
@@ -398,56 +358,6 @@ fn pass_1_subsequent_in_zone_errors_skip_long_cooldown() {
     );
 }
 
-// The WINDOW trigger, isolated from the fast-entry trigger: disable the fast path
-// (`u64::MAX`) so only the window can fire, then pin both
-// no-jump-while-short and jump-on-fill.
-#[test]
-fn damage_window_fills_then_jumps() {
-    let mut ctx = ReadCtx::for_sweep(1);
-    ctx.fast_jump_threshold = u64::MAX;
-    ctx.damage_window_max = 4;
-    ctx.damage_threshold_pct = 50;
-
-    // Reads 1-3: the window is not full yet, so the window trigger must
-    // NOT fire — a partly-filled window is not evidence of a damage zone.
-    for i in 1..=3 {
-        let a = handle_read_error(&medium_err(), &mut ctx);
-        assert!(
-            matches!(a, ReadAction::SkipBlock { .. }),
-            "read {i} filled only {}/4 of the window and must skip in \
-                 place, got {a:?}",
-            ctx.damage_window.len()
-        );
-    }
-
-    // Read 4 fills the window at 100% bad, which clears the 50% threshold.
-    let a = handle_read_error(&medium_err(), &mut ctx);
-    assert!(
-        matches!(a, ReadAction::JumpAhead { .. }),
-        "a full window at 100% bad against a 50% threshold must jump, \
-             got {a:?}"
-    );
-}
-
-// The threshold is a real comparison, not a formality: an unreachable
-// threshold must never jump, so an inverted/dropped comparison in the
-// impl doesn't only get caught by the test above.
-#[test]
-fn an_unreachable_damage_threshold_never_jumps() {
-    let mut ctx = ReadCtx::for_sweep(1);
-    ctx.fast_jump_threshold = u64::MAX;
-    ctx.damage_window_max = 4;
-    ctx.damage_threshold_pct = 101; // unsatisfiable: bad_pct maxes at 100
-    for i in 1..=12 {
-        let a = handle_read_error(&medium_err(), &mut ctx);
-        assert!(
-            matches!(a, ReadAction::SkipBlock { .. }),
-            "read {i}: no density can reach 101%, so the window trigger \
-                 must stay silent, got {a:?}"
-        );
-    }
-}
-
 #[test]
 fn jump_multiplier_resets_after_damage_zone_exit() {
     // A zone that doubles the multiplier must not carry the inflated
@@ -462,15 +372,18 @@ fn jump_multiplier_resets_after_damage_zone_exit() {
         ctx.jump_multiplier > 1,
         "expected the multiplier to inflate inside a damage zone"
     );
-    // Exit the zone: damage_window_max consecutive good reads.
-    for _ in 0..ctx.damage_window_max {
+    // Exit the zone: 16 consecutive good reads.
+    for _ in 0..15 {
         ctx.on_success();
     }
+    assert!(ctx.in_damage_zone && ctx.jump_multiplier > 1);
+    ctx.on_success();
     assert!(!ctx.in_damage_zone, "zone should have exited");
     assert_eq!(
         ctx.jump_multiplier, 1,
         "jump_multiplier must reset to 1 on zone exit"
     );
+    assert_eq!(ctx.total_reads_ok, 16);
 }
 
 #[test]
@@ -485,7 +398,7 @@ fn bridge_degradation_count_resets_on_success() {
 }
 
 #[test]
-fn on_success_resets_failure_counters_and_pushes_window() {
+fn on_success_resets_failure_counters() {
     let mut ctx = ReadCtx::for_sweep(32);
     for _ in 0..3 {
         handle_read_error(&medium_err(), &mut ctx);
@@ -494,7 +407,6 @@ fn on_success_resets_failure_counters_and_pushes_window() {
     ctx.on_success();
     assert_eq!(ctx.consecutive_good, 1);
     assert_eq!(ctx.consecutive_failures, 0);
-    assert!(*ctx.damage_window.last().unwrap());
 }
 
 // Additional hardening: retry-budget boundaries, transport-abort
@@ -690,10 +602,6 @@ fn jump_multiplier_caps_and_jump_distance_stays_bounded() {
     const MAX_JUMP_MULTIPLIER: u64 = 64;
     let batch: u16 = 32;
     let mut ctx = ReadCtx::for_sweep(batch);
-    // Small window + 0% threshold so every failure can window-trigger
-    // a jump and keep doubling the multiplier toward the cap.
-    ctx.damage_window_max = 2;
-    ctx.damage_threshold_pct = 0;
     let mut last_jump_sectors = 0u64;
     for _ in 0..40 {
         if let ReadAction::JumpAhead { sectors, .. } = handle_read_error(&medium_err(), &mut ctx) {
@@ -753,17 +661,16 @@ fn the_first_damage_jump_clears_exactly_64_mib() {
 #[test]
 fn the_long_streak_escalation_fires_at_its_threshold() {
     let mut ctx = in_zone(1);
-    ctx.damage_threshold_pct = 101; // window jumps off; pause path only
 
     // Failures 1..=9 are ordinary: the standard 5 s pause, no escalation.
     for i in 1..=9 {
         match handle_read_error(&medium_err(), &mut ctx) {
-            ReadAction::SkipBlock { pause_secs } => assert_eq!(
-                pause_secs, 5,
+            ReadAction::JumpAhead { pause_secs, .. } => assert_eq!(
+                pause_secs, 7,
                 "failure {i} is below the streak threshold and gets the \
-                     ordinary 5 s pause"
+                     ordinary 5 s pause, plus the 2 s post-jump extra"
             ),
-            other => panic!("failure {i}: expected SkipBlock, got {other:?}"),
+            other => panic!("failure {i}: expected JumpAhead, got {other:?}"),
         }
         assert_eq!(
             ctx.long_pause_escalations, 0,
@@ -776,8 +683,8 @@ fn the_long_streak_escalation_fires_at_its_threshold() {
     // THRESHOLD and every failure after it stays escalated.
     for i in 10..=13u64 {
         match handle_read_error(&medium_err(), &mut ctx) {
-            ReadAction::SkipBlock { pause_secs } => assert_eq!(pause_secs, 5),
-            other => panic!("failure {i}: expected SkipBlock, got {other:?}"),
+            ReadAction::JumpAhead { pause_secs, .. } => assert_eq!(pause_secs, 7),
+            other => panic!("failure {i}: expected JumpAhead, got {other:?}"),
         }
         assert_eq!(
             ctx.long_pause_escalations,
@@ -808,33 +715,20 @@ fn the_long_streak_escalation_fires_at_its_threshold() {
 #[test]
 fn the_zone_entry_cooldown_outranks_the_streak_escalation() {
     let mut ctx = ReadCtx::for_sweep(1);
-    ctx.fast_jump_threshold = u64::MAX;
-    ctx.damage_threshold_pct = 101;
     // Pre-load a long failure streak WITHOUT entering the zone, so both
     // conditions hold on the next error.
     ctx.consecutive_failures = 50;
     match handle_read_error(&medium_err(), &mut ctx) {
-        ReadAction::SkipBlock { pause_secs } => assert_eq!(
-            pause_secs, 30,
+        ReadAction::JumpAhead { pause_secs, .. } => assert_eq!(
+            pause_secs, 32,
             "the zone-entry cooldown wins over the streak escalation"
         ),
-        other => panic!("expected SkipBlock, got {other:?}"),
+        other => panic!("expected JumpAhead, got {other:?}"),
     }
     assert_eq!(
         ctx.long_pause_escalations, 0,
         "the escalation branch must not also run"
     );
-}
-
-#[test]
-fn the_damage_window_holds_exactly_its_cap() {
-    let mut ctx = ReadCtx::for_sweep(32);
-    let cap = ctx.damage_window_max;
-    for n in 1..=cap + 4 {
-        ctx.on_success();
-        assert_eq!(ctx.damage_window.len(), n.min(cap), "after {n} reads");
-    }
-    assert_eq!(ctx.total_reads_ok, cap as u64 + 4);
 }
 
 #[test]

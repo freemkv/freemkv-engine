@@ -1587,8 +1587,8 @@ fn sweep_linked(
             match read_result {
                 Ok(_) => {
                     read_ok_count += 1;
-                    // `ReadCtx` owns the damage zone (exit after `damage_window_max` clean
-                    // reads, jump multiplier reset with it); the drive speed follows it.
+                    // `ReadCtx` owns the damage zone (its exit resets the jump multiplier too); the
+                    // drive speed follows it.
                     let was_in_zone = read_ctx.in_damage_zone;
                     read_ctx.on_success();
                     if was_in_zone && !read_ctx.in_damage_zone {

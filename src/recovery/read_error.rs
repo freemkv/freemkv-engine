@@ -3,7 +3,7 @@
 //! Pass 1 (`recovery::sweep_linked`, this crate) calls into
 //! `handle_read_error` after every failed `read_sectors` — the ONE
 //! production call site. The handler classifies the error, updates the
-//! in-flight context (counters, damage window, retry budgets), and
+//! in-flight context (counters, damage zone, retry budgets), and
 //! returns a `ReadAction` the caller dispatches on.
 //!
 //! Pass N does not route here.
@@ -39,30 +39,8 @@ pub(crate) struct ReadCtx {
     /// Failed reads since the last success. Resets to 0 on success.
     /// Drives long-pause escalation on persistent failure.
     pub(crate) consecutive_failures: u64,
-    /// Failed batch reads since the last success. Drives the
-    /// fast-entry damage-jump on Pass 1 (skip the disc-level grind
-    /// once we're clearly in a damaged region; Pass N will recover
-    /// the actual sectors). Reset on success.
-    pub(crate) consecutive_outer_failures: u64,
-    /// Sliding window of recent read outcomes (true=ok, false=fail).
-    /// Capped at `damage_window_max`. Drives damage-jump decisions.
-    pub(crate) damage_window: Vec<bool>,
-    /// Maximum number of outcome entries kept in `damage_window`; the
-    /// oldest is evicted once this is exceeded. A whole count (e.g. 16).
-    pub(crate) damage_window_max: usize,
-    /// Fraction of `damage_window` entries that must be failures before
-    /// the window-based damage-jump fires, as a whole-number percentage
-    /// (e.g. `12` = 12%).
-    pub(crate) damage_threshold_pct: usize,
-    /// Trigger a damage-jump after this many consecutive outer-batch
-    /// failures, even when the damage_window isn't full yet. Pass 1
-    /// uses a small value (1 — jump on the first outer failure; see
-    /// the 2026-05-11 rewrite in `for_sweep`) so we don't spend ~40
-    /// minutes grinding to fill a 16-block window before the first jump
-    /// on a damage zone we entered cleanly.
-    pub(crate) fast_jump_threshold: u64,
     /// Multiplier applied to damage-jump distance. Doubles each jump,
-    /// resets to 1 after `damage_window_max` consecutive good reads.
+    /// resets to 1 after [`ZONE_EXIT_GOOD_READS`] consecutive good reads.
     pub(crate) jump_multiplier: u64,
     /// NOT_READY retries used so far for the current LBA. Reset to 0 once the
     /// position moves on (a success, or a NOT_READY past its budget) and on any
@@ -124,22 +102,15 @@ pub(crate) struct ReadCtx {
 }
 
 impl ReadCtx {
-    /// Initial context for a Pass 1 sweep: `batch` sectors per read. Tuned for "fast and
-    /// accurate" — the damage-jump fast path triggers after just 1 outer-batch failure, so
-    /// every failed batch jumps ahead (zero-filled NonTrimmed, left for Pass N to revisit)
-    /// rather than grinding the same LBA. Transient errors still get a
-    /// small bounded number of retries (`NOT_READY_MAX_RETRIES` /
-    /// `BRIDGE_DEGRADATION_MAX_RETRIES`).
+    /// Initial context for a Pass 1 sweep: `batch` sectors per read. Every failed batch jumps
+    /// ahead (zero-filled NonTrimmed, left for Pass N to revisit) rather than grinding the same
+    /// LBA. Transient errors still get a small bounded number of retries
+    /// (`NOT_READY_MAX_RETRIES` / `BRIDGE_DEGRADATION_MAX_RETRIES`).
     pub(crate) fn for_sweep(batch: u16) -> Self {
         Self {
             batch,
             consecutive_good: 0,
             consecutive_failures: 0,
-            consecutive_outer_failures: 0,
-            damage_window: Vec::with_capacity(16),
-            damage_window_max: 16,
-            damage_threshold_pct: 12,
-            fast_jump_threshold: 1,
             jump_multiplier: 1,
             not_ready_retries: 0,
             absent_run: 0,
@@ -172,18 +143,11 @@ impl ReadCtx {
         // 15s-cooldown retry budget must be freed — otherwise it saturates
         // permanently after 5 cumulative events and later degradations lose data.
         self.bridge_degradation_count = 0;
-        self.consecutive_outer_failures = 0;
-        self.damage_window.push(true);
-        if self.damage_window.len() > self.damage_window_max {
-            self.damage_window.remove(0);
-        }
         // Diagnostic state.
         self.total_reads_ok += 1;
         self.last_success_at = Some(std::time::Instant::now());
-        // If we were in a damage zone and accumulated enough good
-        // reads to exit (damage_window now all-good), the zone is
-        // over. Don't reset zones_entered — that's a sweep total.
-        if self.in_damage_zone && self.consecutive_good >= self.damage_window_max as u64 {
+        // Enough good reads in a row: the zone is over. zones_entered is a sweep total and stays.
+        if self.in_damage_zone && self.consecutive_good >= ZONE_EXIT_GOOD_READS {
             self.in_damage_zone = false;
             self.last_error_family = None;
             // Reset the jump multiplier so the NEXT zone starts at the base
@@ -233,11 +197,11 @@ pub(crate) enum ReadAction {
     /// drive may recover from on its own.
     Retry { pause_secs: u64 },
     /// Mark the failed range NonTrimmed (zero-fill, retry in Pass N+),
-    /// then pause `pause_secs` before resuming the next LBA.
+    /// then pause `pause_secs` before resuming the next LBA. Used for a RECOVERED ERROR read.
     SkipBlock { pause_secs: u64 },
     /// Mark the failed range NonTrimmed AND advance position by
     /// `sectors` (zero-filling the gap as NonTrimmed). Then pause
-    /// `pause_secs`. Used when the damage-window threshold is crossed.
+    /// `pause_secs`. Used for every hard read failure and for a wedge.
     JumpAhead { sectors: u64, pause_secs: u64 },
     /// Unrecoverable at this layer. Caller propagates `Err` up to the
     /// outer pass loop / autorip, which can attempt USB re-enumeration,
@@ -255,6 +219,8 @@ const ZONE_ENTRY_COOLDOWN_SECS: u64 = 30;
 // kept as a separate name so the escalation is explicit at call sites.
 const CONSECUTIVE_FAIL_LONG_PAUSE_SECS: u64 = 5;
 const CONSECUTIVE_FAIL_LONG_PAUSE_THRESHOLD: u64 = 10;
+// Good reads in a row that end a damage zone.
+const ZONE_EXIT_GOOD_READS: u64 = 16;
 const POST_JUMP_EXTRA_PAUSE_SECS: u64 = 2;
 pub(super) const NOT_READY_PAUSE_SECS: u64 = 3;
 const NOT_READY_MAX_RETRIES: u32 = 3;
@@ -304,7 +270,6 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     CLASSIFIED.with(|c| c.set(c.get() + 1));
     ctx.consecutive_failures += 1;
     ctx.consecutive_good = 0;
-    ctx.consecutive_outer_failures += 1;
 
     // Diagnostic instrumentation — compute timing context BEFORE
     // mutating the timestamps so the log reflects the gap to the
@@ -339,7 +304,6 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
         target: "freemkv::disc",
         phase = "read_error",
         consecutive_failures = ctx.consecutive_failures,
-        consecutive_outer_failures = ctx.consecutive_outer_failures,
         ms_since_last_error,
         ms_since_last_success,
         total_errors = ctx.total_errors,
@@ -492,24 +456,9 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
         };
     }
 
-    // 5. Read failure — record it in the damage window, then decide between
-    //    skip-in-place and a damage-jump. Marginal media (MEDIUM_ERROR /
-    //    ABORTED_COMMAND) lands here too: SkipBlock now, Pass N revisits later.
-    ctx.damage_window.push(false);
-    if ctx.damage_window.len() > ctx.damage_window_max {
-        ctx.damage_window.remove(0);
-    }
-
-    let bad_count = ctx.damage_window.iter().filter(|&&b| !b).count();
-    let bad_pct = if ctx.damage_window.is_empty() {
-        0
-    } else {
-        bad_count * 100 / ctx.damage_window.len()
-    };
-
-    // Inter-error pause — wedge prevention via pacing. Zone entry (first error
-    // after a clean run) gets the long ZONE_ENTRY_COOLDOWN_SECS pause (a
-    // 2026-05-11 wedge hit after ~7 errors in 6.5s); others get the standard 5s.
+    // 5. Read failure, marginal media (MEDIUM ERROR, ABORTED COMMAND) included.
+    //    Zone entry (first error after a clean run) gets the long pause (a 2026-05-11 wedge
+    //    hit after ~7 errors in 6.5s); others get the standard 5s.
     let pause_secs = if is_zone_entry_transition {
         ZONE_ENTRY_COOLDOWN_SECS
     } else if ctx.consecutive_failures >= CONSECUTIVE_FAIL_LONG_PAUSE_THRESHOLD {
@@ -519,32 +468,18 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
         FAIL_PAUSE_SECS
     };
 
-    // 6. Damage-jump: too many failures → skip ahead by an escalating gap,
-    //    capped at MAX_JUMP_MULTIPLIER, sized to clear 100+ MB clusters in ~2
-    //    jumps via fast-entry or the window.
-    let fast_trigger = ctx.consecutive_outer_failures >= ctx.fast_jump_threshold;
-    let window_trigger =
-        ctx.damage_window.len() >= ctx.damage_window_max && bad_pct >= ctx.damage_threshold_pct;
-    if fast_trigger || window_trigger {
-        let mult = ctx.jump_multiplier.min(MAX_JUMP_MULTIPLIER);
-        let sectors = JUMP_BASE_SECTORS
-            .saturating_mul(ctx.batch as u64)
-            .saturating_mul(mult);
-        ctx.jump_multiplier = (ctx.jump_multiplier.saturating_mul(2)).min(MAX_JUMP_MULTIPLIER);
-        // Reset the outer-failure counter so a long damaged region
-        // doesn't keep firing fast-jump every read after the initial
-        // jump fired. The window-based trigger handles further jumps.
-        ctx.consecutive_outer_failures = 0;
-        ctx.jumps_taken += 1;
-        return ReadAction::JumpAhead {
-            sectors,
-            pause_secs: pause_secs + POST_JUMP_EXTRA_PAUSE_SECS,
-        };
+    // 6. Damage-jump: every such failure skips ahead, by a gap that doubles up to
+    //    MAX_JUMP_MULTIPLIER, sized to clear 100+ MB clusters in ~2 jumps. Pass N reads the gap.
+    let mult = ctx.jump_multiplier.min(MAX_JUMP_MULTIPLIER);
+    let sectors = JUMP_BASE_SECTORS
+        .saturating_mul(ctx.batch as u64)
+        .saturating_mul(mult);
+    ctx.jump_multiplier = (ctx.jump_multiplier.saturating_mul(2)).min(MAX_JUMP_MULTIPLIER);
+    ctx.jumps_taken += 1;
+    ReadAction::JumpAhead {
+        sectors,
+        pause_secs: pause_secs + POST_JUMP_EXTRA_PAUSE_SECS,
     }
-
-    // 7. Default: zero-fill the failed batch as NonTrimmed and pause
-    //    before the next read.
-    ReadAction::SkipBlock { pause_secs }
 }
 
 #[cfg(test)]
