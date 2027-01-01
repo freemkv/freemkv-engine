@@ -926,6 +926,32 @@ fn gone(removed: io::Result<()>) -> io::Result<()> {
     }
 }
 
+// A call on the target's share, on a worker of its own: a slow share is waited for as long as
+// it takes, and a Stop ends the wait, leaving the worker behind.
+fn on_share<T: Send + 'static>(
+    halt: &EngineHalt<'_>,
+    call: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("freemkv-remux-share".into())
+        .stack_size(crate::run::SMALL_STACK)
+        .spawn(move || {
+            let _ = tx.send(call());
+        })?;
+    loop {
+        match rx.recv_timeout(WAIT_SLICE) {
+            Ok(result) => return result,
+            Err(Disconnected) => {
+                return Err(libfreemkv::Error::WorkerLost { op: "share" }.into());
+            }
+            Err(Timeout) if halt.is_cancelled() => return Err(libfreemkv::Error::Halted.into()),
+            Err(Timeout) => {}
+        }
+    }
+}
+
 // Every exit of a landing, a panic included: the files not published are removed, then the
 // locks are deleted while held (§4.2). On a worker, so a hung mount costs the caller `wait`
 // at most; a lock stays held until the removals it covers end.
@@ -934,7 +960,12 @@ struct Cleanup {
     locks: Vec<ArtifactLock>,
     remove: fn(&Path) -> io::Result<()>,
     wait: Duration,
+    // A removal a Stop left running, and its file: waited for before that file's own removal.
+    busy: Option<Busy>,
 }
+
+// A file, and a channel that closes once its removal has ended.
+type Busy = (PathBuf, std::sync::mpsc::Receiver<()>);
 
 impl Cleanup {
     fn disarm(&mut self, published: &Path) {
@@ -942,8 +973,9 @@ impl Cleanup {
     }
 }
 
-// What the cleanup worker takes: the files to remove and the locks to delete after them.
-type Work = (Vec<PathBuf>, Vec<ArtifactLock>);
+// What the cleanup worker takes: the files to remove, the locks to delete after them, and a
+// removal still running.
+type Work = (Vec<PathBuf>, Vec<ArtifactLock>, Option<Busy>);
 
 fn delete_lock(lock: ArtifactLock) {
     if let Err(e) = lock.delete() {
@@ -951,8 +983,11 @@ fn delete_lock(lock: ArtifactLock) {
     }
 }
 
-fn clean((partials, mut locks): Work, remove: fn(&Path) -> io::Result<()>) {
+fn clean((partials, mut locks, mut busy): Work, remove: fn(&Path) -> io::Result<()>) {
     for p in partials {
+        if let Some((_, ended)) = busy.take_if(|(path, _)| *path == p) {
+            let _ = ended.recv();
+        }
         match remove(&p) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => tracing::warn!(
                 target: "freemkv::engine",
@@ -975,6 +1010,7 @@ impl Drop for Cleanup {
         let work = (
             std::mem::take(&mut self.partials),
             std::mem::take(&mut self.locks),
+            self.busy.take(),
         );
         let (slot, remove) = (Arc::new(std::sync::Mutex::new(Some(work))), self.remove);
         // Captures only a fn pointer, so it is `Copy`: run here if no thread starts.
@@ -1243,6 +1279,7 @@ fn land_verified(
         locks: vec![lock],
         remove: rio.remover(),
         wait: timing.cleanup_wait,
+        busy: None,
     };
     // Checked again: the target may have appeared while this remux waited for the lock.
     refuse_existing(job)?;
@@ -1316,7 +1353,13 @@ fn land_verified(
         if let Some(b) = beacon.take() {
             b.stop();
         }
-        gone((rio.remover())(&target_partial))?;
+        let (running, ended) = std::sync::mpsc::channel::<()>();
+        cleanup.busy = Some((target_partial.clone(), ended));
+        let (remove, stale) = (rio.remover(), target_partial.clone());
+        on_share(halt, move || {
+            let _running = running;
+            gone(remove(&stale))
+        })?;
         // Another remux may wait on the stage's lock: the stage's mtime follows the copy.
         let relay = Beacon::follow(&target_partial, partial, timing.lock_beat);
         copy_staged(partial, &target_partial, halt, sink, rio, timing)?;
@@ -1676,7 +1719,8 @@ fn durable_sync(
     timing: RemuxTiming,
 ) -> io::Result<()> {
     sink.event(&Event::Phase { name: "sync" });
-    let file = (rio.opener())(partial)?;
+    let (open, path) = (rio.opener(), partial.to_path_buf());
+    let file = on_share(halt, move || open(&path))?;
     let mut every = Activity::new(timing.activity_every);
     let mut speed = file_speed();
     let mut beat = LockBeat::new(file.try_clone().ok(), timing.lock_beat, rio.toucher());

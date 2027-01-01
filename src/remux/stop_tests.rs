@@ -454,6 +454,7 @@ fn remux_lock_wait_times_out_on_a_frozen_holder() {
         locks: vec![ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()],
         remove: OsRemuxIo.remover(),
         wait: Duration::from_secs(5),
+        busy: None,
     };
     let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
     let muxed = AtomicBool::new(false);
@@ -647,6 +648,7 @@ fn remux_should_cancel_still_cancels_everywhere() {
         locks: vec![ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()],
         remove: OsRemuxIo.remover(),
         wait: Duration::from_secs(5),
+        busy: None,
     };
     let w = Arc::new(Watch::default());
     let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
