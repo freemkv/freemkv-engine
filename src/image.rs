@@ -62,7 +62,9 @@ pub enum KeyInput {
     /// (E7022, or E7026 for Pending forensic keys).
     Known(KeyRing),
     /// Use the set, and ask the sources only for what it does not cover (e.g. the forensic
-    /// anchor it left Pending), with its in-memory VID.
+    /// anchor it left Pending), with its in-memory VID. A set that covers the scope but holds no
+    /// forensic keys stays in use when those cannot be had; [`OpenedImage::trace`] then shows what
+    /// was asked.
     Seeded(KeySourceFactory, KeyRing),
 }
 
@@ -490,7 +492,9 @@ fn key(
                     code,
                     "no forensic keys from the image; going on with the keys from the drive"
                 );
-                (seed, Some(f), Default::default())
+                // What was asked, though the keys in use are the drive's.
+                let asked = walk.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                (seed, Some(f), asked)
             } else {
                 let r = r.map_err(|e| vid_needs_disc(e, vid_in_hand, sidecar.as_ref()))?;
                 (r.keys, Some(f), r.trace)
