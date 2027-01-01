@@ -149,6 +149,7 @@ pub enum Report {
 
 /// A source the front end already opened, handed to [`run_with`] so the run does not open
 /// [`Plan::source`] again (one drive open and scan per rip, KU §3.2).
+/// Its keys are [`RunWith::keys`]: the run asks no key source for a held source.
 pub enum Held<'a> {
     /// A live drive, opened and scanned: a title run reads it as the session's reader.
     Session(&'a mut libfreemkv::DiscSession),
@@ -191,10 +192,13 @@ pub struct TitleOptions {
 /// through the [`Sink`].
 #[derive(Default)]
 pub struct RunWith<'a> {
-    /// The key sources to ask instead of [`Plan::keys`] (a seeded factory, a test seam).
+    /// The key sources to ask instead of [`Plan::keys`] (a seeded factory, a test seam). Only a
+    /// run that opens the source itself asks any: with [`held`](Self::held) set, none is asked.
     pub sources: Option<libfreemkv::KeySourceFactory>,
     /// The rip's key ring, acquired once up front (KU §2.1): the run reads through it and looks
     /// up no key. A drive the run opens itself may still ask the sources for host certificates.
+    /// A [`held`](Self::held) source is read with this ring alone: without it, a run that decrypts
+    /// an AACS disc is refused (E7022).
     pub keys: Option<libfreemkv::keys::KeyRing>,
     /// A source the front end already opened.
     pub held: Option<Held<'a>>,
