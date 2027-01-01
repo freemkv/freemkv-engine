@@ -1108,11 +1108,14 @@ fn a_prescanned_image_is_identified_only_by_real_identity() {
         )
     };
 
-    // 5. The UDF anchor is gone (the key file cannot be located): refused unless the
+    // 5. Every UDF anchor is gone (the key file cannot be located): refused unless the
     // sidecar marks some sector unread.
     let broken = staged_with(&fx, dir.path(), "noudf.iso");
     let mut b = std::fs::read(&broken).unwrap();
-    b[256 * 2048..257 * 2048].fill(0);
+    let last = b.len() / 2048 - 1;
+    for anchor in [256, last - 256, last] {
+        b[anchor * 2048..(anchor + 1) * 2048].fill(0);
+    }
     std::fs::write(&broken, b).unwrap();
     sidecar_text(&fx, &broken, &[], &format!("# freemkv-disc: {hash}\n"));
     assert!(

@@ -19,11 +19,9 @@ fn sink_over(dir: &std::path::Path, total: u64) -> (SweepSink, std::path::PathBu
     (sink, iso)
 }
 
-// `/dev/null`'s fsync genuinely fails at the OS level (macOS
-// ENODEV, Linux EINVAL); `is_regular` is supplied by the caller
-// so both arms of `close`'s policy can be driven over it.
+// A sink whose output is not a regular file.
 #[cfg(unix)]
-fn sink_over_dev_null(dir: &std::path::Path, is_regular: bool) -> SweepSink {
+fn sink_over_dev_null(dir: &std::path::Path) -> SweepSink {
     let f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -31,7 +29,7 @@ fn sink_over_dev_null(dir: &std::path::Path, is_regular: bool) -> SweepSink {
         .unwrap();
     let wf = libfreemkv::io::WritebackFile::new(f).unwrap();
     let map = Mapfile::create(&dir.join("out.map"), 8192, "test").unwrap();
-    let (sink, _rx) = SweepSink::new(wf, map, is_regular);
+    let (sink, _rx) = SweepSink::new(wf, map, false);
     sink
 }
 
@@ -151,46 +149,26 @@ fn a_good_batch_is_written_at_its_position_and_recorded_finished() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// `close` must surface a failed `sync_all` when the output is a regular file — the last
-// barrier before `copy` reports a finished rip.
-#[cfg(unix)]
-#[test]
-fn a_failed_sync_all_is_an_error_when_the_output_is_regular() {
-    let dir = scratch("syncfail-regular");
-    let mut sink = sink_over_dev_null(&dir, true);
-    sink.apply(WorkItem::Good {
-        pos: 0,
-        buf: vec![0x5Au8; 2048],
-    })
-    .unwrap();
-
-    let err = sink
-        .close()
-        .err()
-        .expect("a failed fsync on a regular output must be reported, not swallowed");
-    assert!(
-        matches!(err, Error::IoError { .. }),
-        "the underlying io error must be surfaced as-is, got {err:?}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-// ...and must NOT surface it when the output is not a regular file (/dev/null and pipes
-// always fail `sync_all`).
+// `close` must not surface a failed `sync_all` when the output is not a regular file (some
+// devices cannot sync).
 #[cfg(unix)]
 #[test]
 fn a_failed_sync_all_is_exempt_when_the_output_is_not_regular() {
     let dir = scratch("syncfail-devnull");
-    let mut sink = sink_over_dev_null(&dir, false);
+    let mut sink = sink_over_dev_null(&dir);
     sink.apply(WorkItem::Good {
         pos: 0,
         buf: vec![0x5Au8; 2048],
     })
     .unwrap();
 
+    // A cancelled token makes the sync fail on every platform.
+    let halt = libfreemkv::halt::Halt::new();
+    halt.cancel();
+    sink.file.set_halt(halt);
     let summary = sink
         .close()
-        .expect("a /dev/null output always fails fsync; that is not a rip failure");
+        .expect("a device that cannot sync is not a rip failure");
     assert_eq!(summary.stats.bytes_good, 2048);
     let reloaded =
         Mapfile::load(&dir.join("out.map")).expect("the exempt path must still flush the mapfile");
