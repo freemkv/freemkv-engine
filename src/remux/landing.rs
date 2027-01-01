@@ -3,7 +3,7 @@
 
 use super::beats::{Activity, Beacon, LockBeat};
 use super::cleanup::{Cleanup, on_share};
-use super::copy::{copy_staged, file_speed, rated};
+use super::copy::copy_staged;
 use super::mux_titles::finished;
 use super::rio::{RemuxIo, RemuxTiming};
 use super::verify::{verified_runtime, verify_watched};
@@ -11,6 +11,7 @@ use super::{RemuxJob, RemuxReport};
 use crate::engine_halt::EngineHalt;
 use crate::image::ImageSource;
 use crate::sink::{Event, Level, Sink};
+use crate::speed::{file_speed, rated};
 use libfreemkv::io::ArtifactLock;
 use std::io;
 use std::path::{Path, PathBuf};

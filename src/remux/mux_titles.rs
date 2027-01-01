@@ -7,7 +7,7 @@ use crate::image::{ImageSource, OpenedImage};
 use crate::mux::{
     RipOutcome, TitleResult, classify_title_error, mux_iso_title, mux_title, run_titles,
 };
-use crate::sink::{Event, Level, Sink};
+use crate::sink::{Event, Level, Sink, Tap};
 use libfreemkv::keys::KeyRing;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -60,8 +60,13 @@ pub(super) fn mux_titles(
     run_titles(&plan.titles, plan.explicit_selection, sink, |idx| {
         let dest = dest(idx);
         sink.event(&Event::TitleStart { idx, dest: &dest });
-        let watch = OpenedWatch::new(sink, &dest);
-        let result = mux(idx, plan.selection_for(idx), &dest, &watch);
+        let watch = OpenedWatch::new(&dest);
+        let note = |e: &Event<'_>| watch.note(e);
+        let watched = Tap {
+            event: Some(&note),
+            ..Tap::over(sink)
+        };
+        let result = mux(idx, plan.selection_for(idx), &dest, &watched);
         let result = result.and_then(|outcome| finished(outcome, idx, halt));
         let left = match result.is_err().then(|| watch.still_opened()) {
             Some(Ok(Some(path))) => std::fs::remove_file(path).err().map(|e| ("removed", e)),
@@ -118,20 +123,24 @@ pub(crate) fn output_file(dest: &str) -> Option<PathBuf> {
     }
 }
 
-// A title's sink that notes the identity of the file the mux opened, as `Event::OutputOpened`
+// Notes the identity of the file the mux opened, as `Event::OutputOpened`
 // reports it from the mux's own handle (no path I/O here): the run's evidence of its own file.
-pub(super) struct OpenedWatch<'a> {
-    inner: &'a dyn Sink,
+pub(super) struct OpenedWatch {
     path: Option<PathBuf>,
     pub(super) opened: std::sync::OnceLock<Option<(u64, u64)>>,
 }
 
-impl<'a> OpenedWatch<'a> {
-    pub(super) fn new(inner: &'a dyn Sink, dest: &str) -> Self {
+impl OpenedWatch {
+    pub(super) fn new(dest: &str) -> Self {
         OpenedWatch {
-            inner,
             path: output_file(dest),
             opened: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(super) fn note(&self, e: &Event<'_>) {
+        if let Event::OutputOpened { file, .. } = e {
+            self.opened.get_or_init(|| *file);
         }
     }
 
@@ -154,30 +163,6 @@ impl<'a> OpenedWatch<'a> {
     }
 }
 
-impl Sink for OpenedWatch<'_> {
-    fn log(&self, level: Level, msg: &str) {
-        self.inner.log(level, msg)
-    }
-    fn title_opened(&self, title: &libfreemkv::DiscTitle) {
-        self.inner.title_opened(title)
-    }
-    fn progress(&self, p: &crate::sink::Progress) {
-        self.inner.progress(p)
-    }
-    fn completed(&self, outcome: &crate::Outcome) {
-        self.inner.completed(outcome)
-    }
-    fn event(&self, e: &Event<'_>) {
-        if let Event::OutputOpened { file, .. } = e {
-            self.opened.get_or_init(|| *file);
-        }
-        self.inner.event(e)
-    }
-    fn should_cancel(&self) -> bool {
-        self.inner.should_cancel()
-    }
-}
-
 // A key refusal before any title started (E7022/E7026/E7034, or a halt), as the loop would
 // report it: a refusal is the first planned title's TitleStart, TitleDone(Err) and TitleFailed,
 // never read as a Stop; a halt sends no event and is logged cancelled, as between titles.
@@ -190,12 +175,12 @@ pub(super) fn refused_up_front(
     let refused = format!("keys refused before any output: {e}");
     let io: io::Error = e.into();
     let first = plan.titles.first().copied().unwrap_or(0);
-    let (verdict, code, kind) = (classify_title_error(&io), crate::error_code(&io), io.kind());
+    let verdict = classify_title_error(&io);
     match verdict {
         TitleResult::Halted => sink.log(Level::Info, "cancelled — stopping the whole rip"),
         _ => sink.log(Level::Error, &refused),
     }
-    let data = crate::mux::error_data(&io);
+    let failed = RipOutcome::failed(first, &io);
     if verdict != TitleResult::Halted && !plan.titles.is_empty() {
         let dest = dest(first);
         sink.event(&Event::TitleStart {
@@ -215,12 +200,7 @@ pub(super) fn refused_up_front(
     match verdict {
         TitleResult::Halted => RipOutcome::Halted,
         TitleResult::DiscLevelNoKey => RipOutcome::NoKey,
-        _ => RipOutcome::Failed {
-            title_index: first,
-            code,
-            kind,
-            data,
-        },
+        _ => failed,
     }
 }
 

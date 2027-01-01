@@ -5,6 +5,8 @@
 //! to its UI thread. It also carries cancellation: the engine polls
 //! [`Sink::should_cancel`] and passes a Stop on to libfreemkv as its `Halt` token.
 
+use crate::engine_halt::EngineHalt;
+
 /// Severity of a diagnostic line. Front-ends map this to colour / log level;
 /// the engine never decides presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +212,60 @@ pub trait Sink: Send + Sync {
 pub struct NoopSink;
 
 impl Sink for NoopSink {}
+
+/// A `Sink` that passes every call on to `inner`, with what one stage of a run adds to it.
+pub(crate) struct Tap<'a> {
+    pub(crate) inner: &'a dyn Sink,
+    /// Sees each event before `inner` does.
+    pub(crate) event: Option<&'a (dyn Fn(&Event<'_>) + Sync)>,
+    /// Sees each progress tick after `inner` did.
+    pub(crate) progress: Option<&'a (dyn Fn(&Progress) + Sync)>,
+    /// Answers `should_cancel` (op, extra and the Sink it probes): hands the op token to code
+    /// that polls a Sink (the mux watcher, the title loop).
+    pub(crate) halt: Option<&'a EngineHalt<'a>>,
+}
+
+impl<'a> Tap<'a> {
+    /// `inner` with nothing added yet.
+    pub(crate) fn over(inner: &'a dyn Sink) -> Self {
+        Tap {
+            inner,
+            event: None,
+            progress: None,
+            halt: None,
+        }
+    }
+}
+
+impl Sink for Tap<'_> {
+    fn log(&self, level: Level, msg: &str) {
+        self.inner.log(level, msg)
+    }
+    fn title_opened(&self, title: &libfreemkv::DiscTitle) {
+        self.inner.title_opened(title)
+    }
+    fn progress(&self, p: &Progress) {
+        self.inner.progress(p);
+        if let Some(saw) = self.progress {
+            saw(p);
+        }
+    }
+    fn completed(&self, outcome: &crate::Outcome) {
+        self.inner.completed(outcome)
+    }
+    fn event(&self, e: &Event<'_>) {
+        if let Some(sees) = self.event {
+            sees(e);
+        }
+        self.inner.event(e)
+    }
+    fn should_cancel(&self) -> bool {
+        match self.halt {
+            Some(halt) => halt.is_cancelled(),
+            None => self.inner.should_cancel(),
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "sink_tests.rs"]

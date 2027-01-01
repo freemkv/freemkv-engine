@@ -1097,7 +1097,7 @@ fn sweep_pipeline_full_good_100_batches() {
 }
 
 // copy() dispatch with covers_disc=true, retryable=0, nontried>0 must route
-// to sweep_internal(resume=true) so NonTried ranges are read, not abandoned.
+// to a resumed sweep so NonTried ranges are read, not abandoned.
 #[test]
 fn copy_dispatch_routes_to_sweep_when_nontried_gt_zero() {
     let tmp = tempfile::tempdir().unwrap();

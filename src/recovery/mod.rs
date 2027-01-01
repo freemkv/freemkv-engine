@@ -22,13 +22,12 @@ pub(crate) use image_file::{
 };
 pub use image_file::{ensure_titles_staged, ensure_whole_image};
 pub(crate) use pipeline::{
-    BufPool, BufReturn, IMAGE_PERSIST_INTERVAL, ImageFile, SendStall, finish_bounded_disowning,
-    image_write_failed, pass_failure, record_durably, saved_at_stop, send_bounded,
-    sweep_queue_depth,
+    BufPool, ImageFile, SendStall, finish_bounded_disowning, pass_failure, saved_at_stop,
+    send_bounded, sweep_queue_depth,
 };
-use pipeline::{FILL_ITEM_BYTES, note_teardown};
 #[cfg(test)]
-use pipeline::{finish_bounded, send_bounded_within};
+use pipeline::{BufReturn, IMAGE_PERSIST_INTERVAL, finish_bounded, send_bounded_within};
+use pipeline::{FILL_ITEM_BYTES, ImageOut, note_teardown};
 pub(crate) use scope::{
     outside_scope, progress_title, scope_of_pass, sector_scope_to_bytes, sweep_scope,
 };
@@ -54,7 +53,7 @@ pub fn copy_with(
     opts: &CopyOptions,
 ) -> EngineOutcome<CopyResult> {
     let halt = EngineHalt::new(op, opts.halt.clone());
-    let r = copy_in(disc, reader, path, opts, &halt);
+    let r = copy_titled(disc, reader, path, opts, &halt, None);
     EngineOutcome::from_result(r, &halt, |r| r.halted)
 }
 
@@ -71,28 +70,12 @@ pub fn copy(
     path: &std::path::Path,
     opts: &CopyOptions,
 ) -> Result<CopyResult> {
-    copy_in(
-        disc,
-        reader,
-        path,
-        opts,
-        &EngineHalt::legacy(opts.halt.clone()),
-    )
+    let halt = EngineHalt::legacy(opts.halt.clone());
+    copy_titled(disc, reader, path, opts, &halt, None)
 }
 
-// `copy` under `halt` (its `opts.halt` is already in it).
-pub(crate) fn copy_in(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &CopyOptions,
-    halt: &EngineHalt<'_>,
-) -> Result<CopyResult> {
-    copy_titled(disc, reader, path, opts, halt, None)
-}
-
-// `copy_in` reporting `main_title` (an index into `disc.titles`; `None`: title 0) as the main
-// title in its sweep's or patch's progress.
+// `copy` under `halt` (its `opts.halt` is already in it), reporting `main_title` (an index into
+// `disc.titles`; `None`: title 0) as the main title in its sweep's or patch's progress.
 pub(crate) fn copy_titled(
     disc: &libfreemkv::Disc,
     reader: &mut dyn SectorSource,
@@ -119,13 +102,17 @@ pub(crate) fn copy_titled(
     let mf_path = disc.mapfile_for(path);
     // The pass it dispatches to settles again and skips what this could not settle.
     names::settle_before_pass(path);
-    if mf_path.try_exists().map_err(Error::from)? {
+    // Whether the sweep it ends on, if any, resumes the map or starts over.
+    let resume = 'sweep: {
+        if !mf_path.try_exists().map_err(Error::from)? {
+            break 'sweep false;
+        }
         // A corrupt map restarts clean, as the sweep's own resume does; an unreadable one fails.
         let mut map = match mapfile::Mapfile::load(&mf_path) {
             Ok(map) => map,
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 tracing::info!("copy dispatch: → sweep (mapfile is corrupt/unparseable)");
-                return sweep_internal(disc, reader, path, opts, false, halt, main_title);
+                break 'sweep false;
             }
             Err(e) => return Err(Error::from(e)),
         };
@@ -134,7 +121,7 @@ pub(crate) fn copy_titled(
         let identity = mapfile::check_mapfile_identity(&map, disc, opts.keys.as_ref());
         if identity.is_err() && no_image(path)? {
             tracing::info!("copy dispatch: → sweep (another disc's mapfile has no image)");
-            return sweep_internal(disc, reader, path, opts, false, halt, main_title);
+            break 'sweep false;
         }
         // BEFORE any resume decision, including "already complete" below: a wrong
         // disc whose predecessor finished would otherwise report the job done
@@ -149,7 +136,7 @@ pub(crate) fn copy_titled(
         if map.is_raw().is_some_and(|raw| raw == opts.decrypt) {
             // An image of the other raw/decrypt mode: resuming or patching it would mix the two.
             tracing::warn!("copy dispatch: image is in the other raw/decrypt mode; overwriting it");
-            return sweep_internal(disc, reader, path, opts, false, halt, main_title);
+            break 'sweep false;
         }
         let stats = map.stats();
         let disc_size = disc.capacity_bytes;
@@ -171,36 +158,6 @@ pub(crate) fn copy_titled(
         // `iso_len_from_metadata`, not `unwrap_or(0)`, so a stat blip can't re-rip a disc.
         let image = image_state(path, disc_size)?;
         let iso_len = image.len;
-        // Fully attempted but the image cut short: the resumed sweep keeps what it still holds
-        // (damage recovered since may not read twice) and reads the rest again.
-        if covers_disc && stats.bytes_nontried == 0 && image.is_short() && iso_len >= 2048 {
-            tracing::info!("copy dispatch: → sweep resume (the image was cut)");
-            return sweep_internal(disc, reader, path, opts, true, halt, main_title);
-        }
-        // Fully attempted, but the image is gone. Nothing below would read those sectors again:
-        // there is no NonTried range, a patch refuses the image and a terminal result has none.
-        // Start over. (A longer image still holds them all.)
-        if covers_disc && stats.bytes_nontried == 0 && image.is_short() {
-            tracing::info!(
-                "copy dispatch: → sweep (disc fully attempted but ISO is {} — {} of {} bytes)",
-                if iso_len == 0 {
-                    "missing/empty"
-                } else {
-                    "truncated"
-                },
-                iso_len,
-                disc_size,
-            );
-            return sweep_internal(disc, reader, path, opts, false, halt, main_title);
-        }
-        // `bytes_nontried == 0` is implied by `bad_bytes == 0` (subset), so inverting it is an
-        // equivalent mutant — don't chase it.
-        if covers_disc && bad_bytes == 0 && stats.bytes_nontried == 0 {
-            // Every sector is Finished AND the image holds them all —
-            // a prior copy completed. Re-issuing the command is a no-op
-            // (don't re-sweep a finished ISO).
-            return without_a_pass(path, &image, &map, reader, halt);
-        }
         if !covers_disc {
             // Mapfile capacity != disc capacity: force a full (non-resume) sweep so
             // [0, disc_size) is covered fresh. Under-cover would abandon the readable
@@ -210,7 +167,7 @@ pub(crate) fn copy_titled(
                 map.total_size(),
                 disc_size,
             );
-            return sweep_internal(disc, reader, path, opts, false, halt, main_title);
+            break 'sweep false;
         }
         // NonTried bytes mean a prior sweep was halted (Ctrl-C/crash) mid-way — route
         // to resume sweep FIRST, even with retryable bytes present, since patch only
@@ -222,7 +179,35 @@ pub(crate) fn copy_titled(
                 stats.bytes_nontried,
                 stats.bytes_retryable,
             );
-            return sweep_internal(disc, reader, path, opts, true, halt, main_title);
+            break 'sweep true;
+        }
+        // Fully attempted but the image cut short: the resumed sweep keeps what it still holds
+        // (damage recovered since may not read twice) and reads the rest again.
+        if image.is_short() && iso_len >= 2048 {
+            tracing::info!("copy dispatch: → sweep resume (the image was cut)");
+            break 'sweep true;
+        }
+        // Fully attempted, but the image is gone. Nothing below would read those sectors again:
+        // there is no NonTried range, a patch refuses the image and a terminal result has none.
+        // Start over. (A longer image still holds them all.)
+        if image.is_short() {
+            tracing::info!(
+                "copy dispatch: → sweep (disc fully attempted but ISO is {} — {} of {} bytes)",
+                if iso_len == 0 {
+                    "missing/empty"
+                } else {
+                    "truncated"
+                },
+                iso_len,
+                disc_size,
+            );
+            break 'sweep false;
+        }
+        if bad_bytes == 0 {
+            // Every sector is Finished AND the image holds them all —
+            // a prior copy completed. Re-issuing the command is a no-op
+            // (don't re-sweep a finished ISO).
+            return without_a_pass(path, &image, &map, reader, halt);
         }
         // From here covers_disc=true and nontried=0: the whole disc was
         // attempted. Only the retry/patch decision differs by mode.
@@ -251,8 +236,17 @@ pub(crate) fn copy_titled(
             bad_bytes,
         );
         return without_a_pass(path, &image, &map, reader, halt);
-    }
-    sweep_internal(disc, reader, path, opts, false, halt, main_title)
+    };
+    let sweep_opts = SweepOptions {
+        decrypt: opts.decrypt,
+        resume,
+        batch_sectors: None,
+        skip_on_error: opts.multipass,
+        progress: opts.progress,
+        halt: opts.halt.clone(),
+        keys: opts.keys.clone(),
+    };
+    sweep_titled(disc, reader, path, &sweep_opts, None, halt, main_title)
 }
 
 // What goes in the mapfile's `# Rescue Logfile. Created by …` header — must name the crate that
@@ -299,37 +293,12 @@ fn without_a_pass(
     let stats = map.stats();
     halt.note_retryable(stats.bytes_retryable);
     halt.note_blanked(map.blanked());
-    let mut result = CopyResult::new(
+    Ok(CopyResult::of_map(
         map.total_size(),
-        stats.bytes_good,
-        stats.bytes_unreadable,
-        stats.bytes_pending,
-        0,
+        &stats,
         halt.is_cancelled(),
-    );
-    result.complete &= halt.blanked() == 0;
-    Ok(result)
-}
-
-fn sweep_internal(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &CopyOptions,
-    resume: bool,
-    halt: &EngineHalt<'_>,
-    main_title: Option<usize>,
-) -> Result<CopyResult> {
-    let sweep_opts = SweepOptions {
-        decrypt: opts.decrypt,
-        resume,
-        batch_sectors: None,
-        skip_on_error: opts.multipass,
-        progress: opts.progress,
-        halt: opts.halt.clone(),
-        keys: opts.keys.clone(),
-    };
-    sweep_titled(disc, reader, path, &sweep_opts, None, halt, main_title)
+        halt,
+    ))
 }
 
 fn patch_internal(
@@ -364,16 +333,7 @@ fn patch_internal(
             "Patch completed"
         );
     }
-    let mut result = CopyResult::new(
-        pr.bytes_total,
-        pr.bytes_good,
-        pr.bytes_unreadable,
-        pr.bytes_pending,
-        pr.bytes_recovered_this_pass,
-        pr.halted,
-    );
-    result.complete &= halt.blanked() == 0;
-    Ok(result)
+    Ok(CopyResult::of_patch(&pr, halt))
 }
 
 /// Pass 1 of a multipass rip: walk the disc forward, write every readable
@@ -391,14 +351,8 @@ pub fn sweep(
     path: &std::path::Path,
     opts: &SweepOptions,
 ) -> Result<CopyResult> {
-    sweep_in(
-        disc,
-        reader,
-        path,
-        opts,
-        None,
-        &EngineHalt::legacy(opts.halt.clone()),
-    )
+    let halt = EngineHalt::legacy(opts.halt.clone());
+    sweep_titled(disc, reader, path, opts, None, &halt, None)
 }
 
 /// [`sweep()`] under the op token `op`, as [`copy_with`].
@@ -410,7 +364,7 @@ pub fn sweep_with(
     opts: &SweepOptions,
 ) -> EngineOutcome<CopyResult> {
     let halt = EngineHalt::new(op, opts.halt.clone());
-    let r = sweep_in(disc, reader, path, opts, None, &halt);
+    let r = sweep_titled(disc, reader, path, opts, None, &halt, None);
     EngineOutcome::from_result(r, &halt, |r| r.halted)
 }
 
@@ -429,14 +383,8 @@ pub fn sweep_scoped(
     scope: &[(u32, u32)],
 ) -> Result<CopyResult> {
     let halt = EngineHalt::legacy(opts.halt.clone());
-    sweep_in(
-        disc,
-        reader,
-        path,
-        opts,
-        Some(sector_scope_to_bytes(scope)),
-        &halt,
-    )
+    let scope = Some(sector_scope_to_bytes(scope));
+    sweep_titled(disc, reader, path, opts, scope, &halt, None)
 }
 
 #[cfg(test)]
@@ -450,20 +398,8 @@ thread_local! {
     pub(crate) static FIRST_BLANKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-// A sweep under `halt`, which already holds `opts.halt`.
-pub(crate) fn sweep_in(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &SweepOptions,
-    scope: Option<Vec<(u64, u64)>>,
-    halt: &EngineHalt<'_>,
-) -> Result<CopyResult> {
-    sweep_titled(disc, reader, path, opts, scope, halt, None)
-}
-
-// `sweep_in` reporting `main_title` (an index into `disc.titles`; `None`: title 0) as the
-// main title in its progress.
+// A sweep under `halt`, which already holds `opts.halt`, reporting `main_title` (an index into
+// `disc.titles`; `None`: title 0) as the main title in its progress.
 pub(crate) fn sweep_titled(
     disc: &libfreemkv::Disc,
     reader: &mut dyn SectorSource,
@@ -527,6 +463,23 @@ impl CopyResult {
             complete: bytes_pending == 0 && bytes_unreadable == 0 && !halted,
             halted,
         }
+    }
+
+    // A pass that ended on the map's counts `s`. Units it could not decrypt leave it incomplete.
+    fn of_map(total: u64, s: &mapfile::MapStats, halted: bool, halt: &EngineHalt<'_>) -> Self {
+        let (good, bad, left) = (s.bytes_good, s.bytes_unreadable, s.bytes_pending);
+        let mut copy = Self::new(total, good, bad, left, 0, halted);
+        copy.complete &= halt.blanked() == 0;
+        copy
+    }
+
+    // As `of_map`, for a patch pass.
+    pub(crate) fn of_patch(p: &PatchOutcome, halt: &EngineHalt<'_>) -> Self {
+        let (good, bad, left) = (p.bytes_good, p.bytes_unreadable, p.bytes_pending);
+        let recovered = p.bytes_recovered_this_pass;
+        let mut copy = Self::new(p.bytes_total, good, bad, left, recovered, p.halted);
+        copy.complete &= halt.blanked() == 0;
+        copy
     }
 }
 
@@ -686,26 +639,18 @@ pub fn progress_snapshot_from_mapfile(
     // absent and corrupt may both yield None — but corruption must not pass
     // unremarked, which is what `.ok()?` did.
     let map = mapfile::load_if_present(mapfile_path).ok().flatten()?;
-    let stats = map.stats();
     // MAYBE set = not-yet-good (NonTrimmed/NonScraped/Unreadable), excluding
     // NonTried (the unread remainder) — same set the live patch emitter uses.
     let maybe = map.ranges_with(&mapfile::damage_sector_statuses());
-    let (main_bad, located) = patch::title_damage(title, &maybe, map.scope());
-    Some(libfreemkv::progress::PassProgress {
+    let damage = patch::title_damage(title, &maybe, map.scope());
+    Some(scope::pass_progress(
         kind,
-        work_done: 0,
-        work_total: 0,
-        bytes_good_total: stats.bytes_good,
-        bytes_unreadable_total: stats.bytes_unreadable,
-        bytes_pending_total: stats.bytes_pending,
-        bytes_retryable_total: stats.bytes_retryable,
+        (0, 0),
+        &map.stats(),
         bytes_total_disc,
-        disc_duration_secs: title.map(|t| t.duration_secs),
-        bytes_bad_in_main_title: main_bad,
-        main_title_duration_secs: title.map(|t| t.duration_secs),
-        main_title_size_bytes: title.map(|t| t.size_bytes),
-        located,
-    })
+        title,
+        damage,
+    ))
 }
 
 #[cfg(test)]

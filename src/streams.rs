@@ -91,29 +91,19 @@ impl StreamChoice {
     /// its language filter matched at least one stream, or the title simply has
     /// no streams of that class (nothing could match).
     pub fn unmatched(&self, title: &libfreemkv::DiscTitle) -> Vec<UnmatchedClass> {
-        let mut out = Vec::new();
-        for (class, sel) in self.classes() {
-            let _ = check_class(title, sel, class, &mut out);
-        }
-        out
+        (self.classes().into_iter())
+            .filter_map(|(class, sel)| match class.check(title, sel) {
+                ClassVerdict::Missed(miss) => Some(miss),
+                _ => None,
+            })
+            .collect()
     }
 
-    // The filtered classes in report order. A split subtitle policy checks BOTH sides, each
-    // against only its own streams (a forced-language miss used to go unreported); one list
-    // (both sides equal) ignores forcedness, so it is one check over every subtitle.
+    // The filtered classes in report order.
     fn classes(&self) -> Vec<(StreamClass, &StreamFilter)> {
-        let subs = &self.subtitles;
-        if subs.normal == subs.forced {
-            return vec![
-                (StreamClass::Audio, &self.audio),
-                (StreamClass::SubtitleAny, &subs.normal),
-            ];
-        }
-        vec![
-            (StreamClass::Audio, &self.audio),
-            (StreamClass::Subtitle, &subs.normal),
-            (StreamClass::SubtitleForced, &subs.forced),
-        ]
+        let mut classes = vec![(StreamClass::Audio, &self.audio)];
+        classes.extend(subtitle_classes(&self.subtitles));
+        classes
     }
 
     /// The requested language tags no language resolves from, in request order,
@@ -148,12 +138,10 @@ impl StreamChoice {
         let classes = self.classes();
         let mut missed = vec![false; classes.len()];
         let mut matched = vec![false; classes.len()];
-        let mut scratch = Vec::new();
         for title in titles {
             for (i, (class, sel)) in classes.iter().enumerate() {
-                scratch.clear();
-                match check_class(title, sel, *class, &mut scratch) {
-                    ClassVerdict::Missed => missed[i] = true,
+                match class.check(title, sel) {
+                    ClassVerdict::Missed(_) => missed[i] = true,
                     ClassVerdict::Matched => matched[i] = true,
                     // Not language-filtered, or the title has no such stream:
                     // neither evidence of a miss nor of a hit.
@@ -173,7 +161,6 @@ impl StreamChoice {
 }
 
 /// What one language filter did against one class of one title.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ClassVerdict {
     /// `all` / `none` — nothing to miss.
     Unfiltered,
@@ -182,7 +169,7 @@ enum ClassVerdict {
     /// At least one stream of the class matched the request.
     Matched,
     /// The class is present and NOTHING matched — the loss this reports.
-    Missed,
+    Missed(UnmatchedClass),
 }
 
 /// A language-filtered class (audio or subtitle) where the requested languages
@@ -207,73 +194,17 @@ pub struct UnmatchedClass {
     pub available: Vec<String>,
 }
 
-fn check_class(
-    title: &libfreemkv::DiscTitle,
-    sel: &StreamFilter,
-    class: StreamClass,
-    out: &mut Vec<UnmatchedClass>,
-) -> ClassVerdict {
-    // Only an explicit language filter can "miss"; all/none are always honored.
-    let StreamFilter::Langs(tags) = sel else {
-        return ClassVerdict::Unfiltered;
-    };
-    // Keep EVERY stream, including empty-language-tag ones: "no audio" is not a
-    // miss, but "audio with no language tag" is (a filter can't match it).
-    // Filtering empties out made the two identical, shipping video-only at exit 0.
-    let present: Vec<String> = class_languages(title, class);
-    if present.is_empty() {
-        // The title has no streams of this class at all — nothing to match, and
-        // not a "wrong file": there was never a track to keep.
-        return ClassVerdict::Absent;
+// The classes a subtitle policy filters. A split policy covers BOTH sides, each against only its
+// own streams (a forced-language miss used to go unreported); one list (both sides equal)
+// ignores forcedness, so it is one class over every subtitle.
+fn subtitle_classes(subs: &SubtitleFilter) -> Vec<(StreamClass, &StreamFilter)> {
+    if subs.normal == subs.forced {
+        return vec![(StreamClass::SubtitleAny, &subs.normal)];
     }
-    let wanted: Vec<Language> = tags.iter().filter_map(|t| normalize_lang(t)).collect();
-    let any_match = present
-        .iter()
-        .any(|l| stream_lang(l).is_some_and(|pl| wanted.iter().any(|&w| same_language(pl, w))));
-    if !any_match {
-        // Report an untagged track as "und" (ISO 639-2 undetermined), not a
-        // blank, so the message reads "available audio: und" instead of
-        // trailing off, showing the tracks exist but carry no language.
-        let mut available: Vec<String> = present
-            .into_iter()
-            .map(|l| if l.is_empty() { "und".to_string() } else { l })
-            .collect();
-        available.sort();
-        available.dedup();
-        out.push(UnmatchedClass {
-            class: class.key(),
-            requested: tags.clone(),
-            available,
-        });
-        return ClassVerdict::Missed;
-    }
-    ClassVerdict::Matched
-}
-
-// Raw language tags of every stream of `class` on `title` (order preserved,
-// not deduped). Empty tags are RETAINED: an untagged stream still counts as a
-// stream of the class, so "no tracks" stays distinguishable from "no tagged".
-fn class_languages(title: &libfreemkv::DiscTitle, class: StreamClass) -> Vec<String> {
-    match class {
-        StreamClass::Audio => title
-            .audio_streams()
-            .map(|a| a.language.to_string())
-            .collect(),
-        StreamClass::Subtitle => title
-            .subtitle_streams()
-            .filter(|s| !s.forced)
-            .map(|s| s.language.to_string())
-            .collect(),
-        StreamClass::SubtitleForced => title
-            .subtitle_streams()
-            .filter(|s| s.forced)
-            .map(|s| s.language.to_string())
-            .collect(),
-        StreamClass::SubtitleAny => title
-            .subtitle_streams()
-            .map(|s| s.language.to_string())
-            .collect(),
-    }
+    vec![
+        (StreamClass::Subtitle, &subs.normal),
+        (StreamClass::SubtitleForced, &subs.forced),
+    ]
 }
 
 /// What can go wrong translating a language policy. `Sink`-renderable data, not
@@ -338,8 +269,8 @@ pub fn resolve_stream_selection_forced(
     subtitles: &SubtitleFilter,
 ) -> Result<StreamSelection, StreamSelError> {
     Ok(StreamSelection {
-        audio: resolve_audio(title, audio)?,
-        subtitle: resolve_subtitles(title, subtitles)?,
+        audio: resolve_class(title, &[(StreamClass::Audio, audio)])?,
+        subtitle: resolve_class(title, &subtitle_classes(subtitles))?,
     })
 }
 
@@ -355,7 +286,79 @@ enum StreamClass {
     SubtitleAny,
 }
 
+/// One stream of a class: its number in the title's complete audio or subtitle list (from 1),
+/// its PID and its raw language tag, which is empty on an untagged stream.
+struct Track<'a> {
+    number: usize,
+    pid: u16,
+    language: &'a str,
+}
+
 impl StreamClass {
+    // The streams of this class on `title`, in stream order. Untagged ones are RETAINED, so "no
+    // tracks" stays distinguishable from "no tagged". Each subtitle is classed by the `forced`
+    // flag libfreemkv already set, never re-derived.
+    fn tracks(self, title: &libfreemkv::DiscTitle) -> Vec<Track<'_>> {
+        let track = |(number, pid, language)| Track {
+            number,
+            pid,
+            language,
+        };
+        if matches!(self, StreamClass::Audio) {
+            return (1..)
+                .zip(title.audio_streams())
+                .map(|(i, a)| track((i, a.pid, a.language.as_str())))
+                .collect();
+        }
+        (1..)
+            .zip(title.subtitle_streams())
+            .filter(|(_, s)| match self {
+                StreamClass::Subtitle => !s.forced,
+                StreamClass::SubtitleForced => s.forced,
+                _ => true,
+            })
+            .map(|(i, s)| track((i, s.pid, s.language.as_str())))
+            .collect()
+    }
+
+    // What `sel` does against this class of `title`.
+    fn check(self, title: &libfreemkv::DiscTitle, sel: &StreamFilter) -> ClassVerdict {
+        // Only an explicit language filter can "miss"; all/none are always honored.
+        let StreamFilter::Langs(tags) = sel else {
+            return ClassVerdict::Unfiltered;
+        };
+        // EVERY stream, including untagged ones: "no audio" is not a miss, but "audio with no
+        // language tag" is (a filter can't match it). Filtering empties out made the two
+        // identical, shipping video-only at exit 0.
+        let present = self.tracks(title);
+        if present.is_empty() {
+            // Not a "wrong file": there was never a track to keep.
+            return ClassVerdict::Absent;
+        }
+        let wanted: Vec<Language> = tags.iter().filter_map(|t| normalize_lang(t)).collect();
+        if present.iter().any(|t| {
+            stream_lang(t.language).is_some_and(|l| wanted.iter().any(|&w| same_language(l, w)))
+        }) {
+            return ClassVerdict::Matched;
+        }
+        // Report an untagged track as "und" (ISO 639-2 undetermined), not a
+        // blank, so the message reads "available audio: und" instead of
+        // trailing off, showing the tracks exist but carry no language.
+        let mut available: Vec<String> = (present.iter())
+            .map(|t| match t.language {
+                "" => "und".to_string(),
+                tag => tag.to_string(),
+            })
+            .collect();
+        available.sort();
+        available.dedup();
+        ClassVerdict::Missed(UnmatchedClass {
+            class: self.key(),
+            requested: tags.clone(),
+            available,
+        })
+    }
+
     /// Stable, localizable key for this class.
     fn key(self) -> &'static str {
         match self {
@@ -464,69 +467,34 @@ impl Wanted {
     }
 }
 
-fn resolve_audio(
+// The PIDs the filters of `sides` keep, each among its own class's streams: one side for audio,
+// one or two disjoint ones for subtitles, whose union this is.
+fn resolve_class(
     title: &libfreemkv::DiscTitle,
-    sel: &StreamFilter,
+    sides: &[(StreamClass, &StreamFilter)],
 ) -> Result<PidFilter, StreamSelError> {
     // `All` stays the library's `All` rather than an enumerated PID list, so an
     // unfiltered rip is byte-identical to no selection at all.
-    if matches!(sel, StreamFilter::All) {
+    if sides
+        .iter()
+        .all(|(_, sel)| matches!(sel, StreamFilter::All))
+    {
         return Ok(PidFilter::All);
     }
-    validate_indices(sel, "audio", title.audio_streams().count())?;
-    let wanted = Wanted::compile(sel)?.among(title.audio_streams().map(|a| a.language.as_str()));
-    // A SET, not a fallback chain: every audio stream matching ANY listed
-    // language is kept, so "German & Spanish audio" keeps both.
-    Ok(PidFilter::Only(
-        title
-            .audio_streams()
-            .enumerate()
-            .filter(|(i, a)| wanted.keeps(&a.language, i + 1))
-            .map(|(_, a)| a.pid)
-            .collect(),
-    ))
-}
-
-// Subtitle PIDs = (non-forced streams matching sel.normal) ∪ (forced streams
-// matching sel.forced). Each stream is classified by the `forced` flag
-// libfreemkv already set (never re-derived), so the two sides never contend.
-fn resolve_subtitles(
-    title: &libfreemkv::DiscTitle,
-    sel: &SubtitleFilter,
-) -> Result<PidFilter, StreamSelError> {
-    // Both sides unfiltered is the archival default: keep the library's `All`.
-    if matches!(sel.normal, StreamFilter::All) && matches!(sel.forced, StreamFilter::All) {
-        return Ok(PidFilter::All);
+    for (class, sel) in sides {
+        validate_indices(sel, title, *class)?;
     }
-    // Compile both sides up front: a typo on the forced side is an error even
-    // when the disc carries no forced subtitle at all.
-    let count = title.subtitle_streams().count();
-    validate_indices(&sel.normal, "subtitle", count)?;
-    validate_indices(&sel.forced, "subtitle", count)?;
-    // One list for both sides ignores forcedness, so it is matched against every subtitle.
-    let one_list = sel.normal == sel.forced;
-    let side = |forced: bool| {
-        title
-            .subtitle_streams()
-            .filter(move |s| one_list || s.forced == forced)
-            .map(|s| s.language.as_str())
-    };
-    let normal = Wanted::compile(&sel.normal)?.among(side(false));
-    let forced = Wanted::compile(&sel.forced)?.among(side(true));
-    Ok(PidFilter::Only(
-        title
-            .subtitle_streams()
-            .enumerate()
-            .filter(|(i, s)| {
-                if s.forced {
-                    forced.keeps(&s.language, i + 1)
-                } else {
-                    normal.keeps(&s.language, i + 1)
-                }
-            })
-            .map(|(_, s)| s.pid)
-            .collect(),
-    ))
+    // Every side is compiled, whatever the disc carries: a typo on the forced side is an error
+    // even when there is no forced subtitle at all. A SET, not a fallback chain: every stream
+    // matching ANY listed language is kept, so "German & Spanish audio" keeps both.
+    let mut kept: Vec<Track> = Vec::new();
+    for (class, sel) in sides {
+        let tracks = class.tracks(title);
+        let wanted = Wanted::compile(sel)?.among(tracks.iter().map(|t| t.language));
+        kept.extend((tracks.into_iter()).filter(|t| wanted.keeps(t.language, t.number)));
+    }
+    kept.sort_unstable_by_key(|t| t.number);
+    Ok(PidFilter::Only(kept.into_iter().map(|t| t.pid).collect()))
 }
 
 // A stream's language: an untagged one is `und` (undetermined), as the refusal reports it.
@@ -841,23 +809,27 @@ fn everyday_name(name: &str) -> Option<&'static str> {
     })
 }
 
+// An index counts the complete audio or subtitle list, forced or not.
 fn validate_indices(
     sel: &StreamFilter,
-    class: &'static str,
-    count: usize,
+    title: &libfreemkv::DiscTitle,
+    class: StreamClass,
 ) -> Result<(), StreamSelError> {
-    if let StreamFilter::Indices(indices) = sel {
-        for &requested in indices {
-            if requested == 0 || requested > count {
-                return Err(StreamSelError::IndexOutOfRange {
-                    class,
-                    requested,
-                    count,
-                });
-            }
-        }
+    let StreamFilter::Indices(indices) = sel else {
+        return Ok(());
+    };
+    let (class, count) = match class {
+        StreamClass::Audio => ("audio", title.audio_streams().count()),
+        _ => ("subtitle", title.subtitle_streams().count()),
+    };
+    match indices.iter().find(|&&i| i == 0 || i > count) {
+        Some(&requested) => Err(StreamSelError::IndexOutOfRange {
+            class,
+            requested,
+            count,
+        }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]

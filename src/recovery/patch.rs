@@ -180,32 +180,11 @@ impl PatchCtx<'_, '_> {
         // Two schedulers pick the handler chain per range: FLAT bandit runs one
         // scorecard-ordered pass over the full pool (best for a hardened, late-
         // resume residual); TIER sweeps easy bulk first, then escalates (fresh rip).
-        if patch_flat_mode() {
-            for (range_idx, &(range_pos, range_size)) in ordered.iter().enumerate() {
-                if sections[range_idx].is_empty() {
-                    continue;
-                }
-                // Single flat pass: this IS the final (only) tier for the range,
-                // so surviving residue is recorded NonTrimmed for the next pass.
-                let outcome = self.recover_section(
-                    0,
-                    range_idx,
-                    num_ranges,
-                    range_pos,
-                    range_size,
-                    &mut sections[range_idx],
-                    /* final_tier */ true,
-                    /* flat */ true,
-                )?;
-                match outcome {
-                    RegionOutcome::Completed => {}
-                    RegionOutcome::Halted | RegionOutcome::TransportFault => return Ok(()),
-                }
-            }
-            return Ok(());
-        }
-        for tier in 0..PATCH_TIERS {
-            let final_tier = tier + 1 == PATCH_TIERS;
+        let flat = patch_flat_mode();
+        let tiers = if flat { 1 } else { PATCH_TIERS };
+        for tier in 0..tiers {
+            // Residue surviving the last tier is recorded NonTrimmed for the next pass.
+            let final_tier = tier + 1 == tiers;
             for (range_idx, &(range_pos, range_size)) in ordered.iter().enumerate() {
                 if sections[range_idx].is_empty() {
                     continue; // already fully recovered by an earlier tier
@@ -218,7 +197,7 @@ impl PatchCtx<'_, '_> {
                     range_size,
                     &mut sections[range_idx],
                     final_tier,
-                    /* flat */ false,
+                    flat,
                 )?;
                 match outcome {
                     RegionOutcome::Completed => {}
@@ -471,43 +450,31 @@ pub(super) fn report_patch_progress(
     let Some(reporter) = opts.progress else {
         return halt.is_cancelled();
     };
-    // Both figures come from the snapshot, derived over the COMPLETE damage set.
-    // They used to be computed from a range list capped at 8192 entries, which
-    // silently under-reported at-risk bytes on a disc fragmented past that cap.
-    let (s, main_title_bad, located, still_bad_work) = {
+    // The figures and the drilldown come from the snapshot, derived over the COMPLETE damage set
+    // (a range list capped at 8192 entries under-reported a fragmented disc), so the client
+    // renders them verbatim and never reads the mapfile.
+    let (s, damage, still_bad_work) = {
         let g = lock_snapshot(shared);
         (
             g.stats.less(&state.outside),
-            g.bad_bytes_in_title,
-            g.located.clone(),
+            (g.bad_bytes_in_title, g.located.clone()),
             g.damage_in_scope,
         )
     };
-    let kind = pass_kind(state.initial_batch, opts.reverse);
     // Progress = bytes RECOVERED, not a per-range counter: breadth-first tiers bring back
     // readable bulk before any range finishes. `still_bad_work` covers the map's own scope;
     // `skipped` takes out of it the damage this run does not work on.
     let recovered = state
         .work_total
         .saturating_sub(still_bad_work.saturating_sub(state.skipped));
-    let pp = libfreemkv::progress::PassProgress {
-        kind,
-        work_done: recovered,
-        work_total: state.work_total,
-        bytes_good_total: s.bytes_good,
-        bytes_unreadable_total: s.bytes_unreadable,
-        bytes_pending_total: s.bytes_pending,
-        bytes_retryable_total: s.bytes_retryable,
-        bytes_total_disc: total_bytes,
-        disc_duration_secs: main_title.map(|t| t.duration_secs),
-        bytes_bad_in_main_title: main_title_bad,
-        main_title_duration_secs: main_title.map(|t| t.duration_secs),
-        main_title_size_bytes: main_title.map(|t| t.size_bytes),
-        // The rendered drilldown — located ranges + at-risk movie time —
-        // derived by the sink from the in-memory bad-range set + title so the
-        // client renders it verbatim and never reads the mapfile.
-        located,
-    };
+    let pp = super::scope::pass_progress(
+        pass_kind(state.initial_batch, opts.reverse),
+        (recovered, state.work_total),
+        &s,
+        total_bytes,
+        main_title,
+        damage,
+    );
     reporter.event(&libfreemkv::Event::Pass(&pp));
     halt.is_cancelled()
 }
@@ -562,7 +529,7 @@ pub fn patch_with(
     opts: &PatchOptions,
 ) -> crate::EngineOutcome<PatchOutcome> {
     let halt = crate::EngineHalt::new(op, opts.halt.clone());
-    let r = patch_in(disc, reader, path, opts, &halt);
+    let r = patch_titled(disc, reader, path, opts, &halt, None, None);
     crate::EngineOutcome::from_result(r, &halt, |r| r.halted)
 }
 
@@ -581,28 +548,12 @@ pub fn patch(
     path: &std::path::Path,
     opts: &PatchOptions,
 ) -> Result<PatchOutcome> {
-    patch_in(
-        disc,
-        reader,
-        path,
-        opts,
-        &EngineHalt::legacy(opts.halt.clone()),
-    )
+    let halt = EngineHalt::legacy(opts.halt.clone());
+    patch_titled(disc, reader, path, opts, &halt, None, None)
 }
 
-// A patch pass under `halt`, which already holds `opts.halt`.
-pub(crate) fn patch_in(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &PatchOptions,
-    halt: &EngineHalt<'_>,
-) -> Result<PatchOutcome> {
-    patch_titled(disc, reader, path, opts, halt, None, None)
-}
-
-// `patch_in` reporting `main_title` (an index into `disc.titles`; `None`: title 0) as the
-// main title in its progress.
+// A patch pass under `halt`, which already holds `opts.halt`, reporting `main_title` (an index
+// into `disc.titles`; `None`: title 0) as the main title in its progress.
 // `scope` limits it to a staging's sectors when the map records none (see `scope_of_pass`).
 pub(crate) fn patch_titled(
     disc: &libfreemkv::Disc,
@@ -617,7 +568,7 @@ pub(crate) fn patch_titled(
     halt.linked(|lib| patch_linked(disc, reader, path, opts, halt, lib, main_title, scope))
 }
 
-// `patch_in` with `lib`, the libfreemkv token that follows `halt`.
+// `patch_titled` with `lib`, the libfreemkv token that follows `halt`.
 #[allow(clippy::too_many_arguments)]
 fn patch_linked(
     disc: &libfreemkv::Disc,
@@ -763,7 +714,7 @@ fn patch_linked(
     )?;
     // Spans are at most one handler read (64 KiB); a few spares cover the depth-1 queue.
     let pool = super::BufPool::new(WRITE_THROUGH_DEPTH + 2, 0);
-    sink.recycle_into(pool.returner());
+    sink.out.recycle = pool.returner();
     if let Some(s) = &pass_scope {
         sink.list_within(s.clone());
     }

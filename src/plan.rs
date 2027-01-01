@@ -13,7 +13,7 @@ use crate::job::{Selection, StreamChoice};
 use crate::keys::KeyParams;
 use crate::multipass::{MultipassOpts, MultipassResult, PassHost};
 use crate::recovery::CopyResult;
-use crate::sink::{Event, Sink};
+use crate::sink::{Event, Sink, Tap};
 use std::path::PathBuf;
 
 /// One rip request: what to read, what to write, and how. Pure data.
@@ -356,31 +356,18 @@ fn with_run_halt<T>(
     halt: Option<libfreemkv::Halt>,
     f: impl FnOnce(&libfreemkv::Halt) -> T,
 ) -> T {
-    use std::sync::atomic::{AtomicBool, Ordering};
     let Some(halt) = halt else {
         return crate::run::with_cancel_watcher(sink, |flag| {
             f(&libfreemkv::Halt::from_arc(flag.clone()))
         });
     };
-    // Ask once before starting: a watcher alone makes cancellation a race the work can win.
-    if sink.should_cancel() {
-        halt.cancel();
-    }
-    let done = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let watcher = crate::run::spawn_small(s, "freemkv-run-watch", || {
-            while !done.load(Ordering::Acquire) {
-                if sink.should_cancel() {
-                    halt.cancel();
-                    return;
-                }
-                std::thread::park_timeout(std::time::Duration::from_millis(100));
-            }
-        });
-        let _wake = crate::run::WakeOnDrop(watcher.thread().clone());
-        let _signal_done = crate::run::SignalDone(&done);
-        f(&halt)
-    })
+    crate::run::watched(
+        "freemkv-run-watch",
+        crate::run::ASK_EVERY,
+        || sink.should_cancel(),
+        || halt.cancel(),
+        || f(&halt),
+    )
 }
 
 // An opened source: the scanned disc, its raw reader, and the keys the run acquired.
@@ -559,36 +546,6 @@ fn whole_source<'a>(
     }
 }
 
-// The Sink, with each pass report also given to the front end's own listener.
-struct Tee<'a> {
-    sink: &'a dyn Sink,
-    events: Option<std::sync::Arc<dyn libfreemkv::Events>>,
-}
-
-impl Sink for Tee<'_> {
-    fn log(&self, level: crate::Level, msg: &str) {
-        self.sink.log(level, msg)
-    }
-    fn title_opened(&self, title: &libfreemkv::DiscTitle) {
-        self.sink.title_opened(title)
-    }
-    fn progress(&self, p: &crate::sink::Progress) {
-        self.sink.progress(p)
-    }
-    fn completed(&self, outcome: &crate::Outcome) {
-        self.sink.completed(outcome)
-    }
-    fn event(&self, e: &Event<'_>) {
-        if let (Event::Pass(p), Some(own)) = (e, &self.events) {
-            own.event(&libfreemkv::Event::Pass(p));
-        }
-        self.sink.event(e)
-    }
-    fn should_cancel(&self) -> bool {
-        self.sink.should_cancel()
-    }
-}
-
 // A null read test reads the whole disc each time, so an earlier one's map goes first. Its folder
 // is the library's, one per process, and a front end may have removed it: made again, private.
 fn fresh_null_map(map: &std::path::Path) -> crate::Result<()> {
@@ -674,8 +631,16 @@ fn image(
         events,
         ..
     } = with;
-    let tee = Tee { sink, events };
-    let sink: &dyn Sink = &tee;
+    // Each pass report also goes to the front end's own listener.
+    let own = |e: &Event<'_>| {
+        if let (Event::Pass(p), Some(own)) = (e, &events) {
+            own.event(&libfreemkv::Event::Pass(p));
+        }
+    };
+    let sink: &dyn Sink = &Tap {
+        event: Some(&own),
+        ..Tap::over(sink)
+    };
     let ring = keys.as_ref().filter(|_| !plan.raw);
     let mut source = whole_source(plan, held, scope, ring, sources, halt, sink)?;
     // The image and its mapfile are held under `<image>.lock` for the whole write (stop
@@ -789,37 +754,26 @@ fn scoped_pass(
         let image = crate::recovery::image_state(path, m.total_size());
         tried(m) && image.is_ok_and(|i| !i.is_short())
     };
-    if multipass && crate::Mapfile::load(&map_path).is_ok_and(|m| patchable(&m)) {
+    let mut copy = if multipass && crate::Mapfile::load(&map_path).is_ok_and(|m| patchable(&m)) {
         let opts = crate::PatchOptions {
             keys: job.keys.clone(),
             ..crate::PatchOptions::for_patch_pass(decrypt, Some(&bridge), None)
         };
         let p =
             crate::recovery::patch_titled(disc, reader, path, &opts, eh, main_title, Some(&scope))?;
-        let mut copy = CopyResult::new(
-            p.bytes_total,
-            p.bytes_good,
-            p.bytes_unreadable,
-            p.bytes_pending,
-            p.bytes_recovered_this_pass,
-            p.halted,
-        );
-        copy.complete = copy.complete
-            && eh.blanked() == 0
-            && crate::multipass::titles_missing(disc, job, &map_path, sink) == Some(0);
-        return Ok(copy);
-    }
-    let opts = crate::SweepOptions {
-        decrypt,
-        resume: map_path.try_exists().map_err(libfreemkv::Error::from)?,
-        batch_sectors: None,
-        skip_on_error: multipass,
-        progress: Some(&bridge),
-        halt: None,
-        keys: job.keys.clone(),
+        CopyResult::of_patch(&p, eh)
+    } else {
+        let opts = crate::SweepOptions {
+            decrypt,
+            resume: map_path.try_exists().map_err(libfreemkv::Error::from)?,
+            batch_sectors: None,
+            skip_on_error: multipass,
+            progress: Some(&bridge),
+            halt: None,
+            keys: job.keys.clone(),
+        };
+        crate::recovery::sweep_titled(disc, reader, path, &opts, Some(scope), eh, main_title)?
     };
-    let mut copy =
-        crate::recovery::sweep_titled(disc, reader, path, &opts, Some(scope), eh, main_title)?;
     copy.complete =
         copy.complete && crate::multipass::titles_missing(disc, job, &map_path, sink) == Some(0);
     Ok(copy)

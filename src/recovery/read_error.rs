@@ -29,6 +29,7 @@ pub(crate) fn medium_changed(err: &Error) -> bool {
 
 /// In-flight bookkeeping a read loop must keep across iterations. The
 /// handler reads and mutates this. Caller owns the storage.
+#[derive(Default)]
 pub(crate) struct ReadCtx {
     /// Number of sectors per read attempt. Scales the damage-jump
     /// distance, so a jump clears a whole multiple of the read size.
@@ -109,23 +110,8 @@ impl ReadCtx {
     pub(crate) fn for_sweep(batch: u16) -> Self {
         Self {
             batch,
-            consecutive_good: 0,
-            consecutive_failures: 0,
             jump_multiplier: 1,
-            not_ready_retries: 0,
-            absent_run: 0,
-            bridge_degradation_count: 0,
-            wedge_count: 0,
-            last_success_at: None,
-            last_error_at: None,
-            last_error_family: None,
-            total_errors: 0,
-            total_reads_ok: 0,
-            zones_entered: 0,
-            jumps_taken: 0,
-            in_damage_zone: false,
-            long_pause_escalations: 0,
-            marginal_recovered: 0,
+            ..Default::default()
         }
     }
 
@@ -156,35 +142,6 @@ impl ReadCtx {
             self.jump_multiplier = 1;
         }
     }
-
-    /// Final per-pass summary suitable for an INFO log at the end of a
-    /// Pass 1 `sweep`. Caller renders this to a single structured log line.
-    pub(crate) fn pass_summary(&self) -> PassSummary {
-        PassSummary {
-            total_reads_ok: self.total_reads_ok,
-            total_errors: self.total_errors,
-            zones_entered: self.zones_entered,
-            jumps_taken: self.jumps_taken,
-            long_pause_escalations: self.long_pause_escalations,
-            marginal_recovered: self.marginal_recovered,
-        }
-    }
-}
-
-/// End-of-pass stats logged at INFO for post-mortem analysis. Lets
-/// an operator answer "how damaged is this disc?" from a single log
-/// line per pass.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PassSummary {
-    pub(crate) total_reads_ok: u64,
-    pub(crate) total_errors: u64,
-    pub(crate) zones_entered: u64,
-    pub(crate) jumps_taken: u64,
-    /// Long-streak pause escalations taken — see
-    /// [`ReadCtx::long_pause_escalations`].
-    pub(crate) long_pause_escalations: u64,
-    /// RECOVERED ERROR (marginal) reads distrusted and re-queued for Pass N.
-    pub(crate) marginal_recovered: u64,
 }
 
 /// What the caller should do after a read failure. The caller owns the

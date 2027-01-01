@@ -165,7 +165,7 @@ fn a_failed_sync_all_is_exempt_when_the_output_is_not_regular() {
     // A cancelled token makes the sync fail on every platform.
     let halt = libfreemkv::halt::Halt::new();
     halt.cancel();
-    sink.file.set_halt(halt);
+    sink.out.file.set_halt(halt);
     let summary = sink
         .close()
         .expect("a device that cannot sync is not a rip failure");
@@ -187,7 +187,7 @@ fn a_typed_sync_failure_surfaces_typed_not_as_io_error() {
     let (mut sink, _iso) = sink_over(&dir, 8192);
     let halt = libfreemkv::halt::Halt::new();
     halt.cancel();
-    sink.file.set_halt(halt);
+    sink.out.file.set_halt(halt);
     let err = sink.close().err().expect("a halted fsync must fail");
     assert!(matches!(err, Error::Halted), "got {err:?}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -200,7 +200,7 @@ fn a_failed_close_does_not_persist_finished_for_unsynced_data() {
     for _ in 0..ATTEMPTS {
         let dir = scratch("syncfail-drop");
         let (mut sink, _iso) = sink_over(&dir, 8192);
-        let fresh = freshly_flushed(&mut sink.map);
+        let fresh = freshly_flushed(&mut sink.out.map);
         sink.apply(WorkItem::Good {
             pos: 0,
             buf: vec![0x5Au8; 2048],
@@ -218,7 +218,7 @@ fn a_failed_close_does_not_persist_finished_for_unsynced_data() {
 fn failed_close_case(mut sink: SweepSink, dir: &std::path::Path) {
     let halt = libfreemkv::halt::Halt::new();
     halt.cancel();
-    sink.file.set_halt(halt);
+    sink.out.file.set_halt(halt);
     assert!(sink.close().is_err(), "a halted fsync must fail");
     let reloaded = Mapfile::load(&dir.join("out.map")).unwrap();
     assert!(
@@ -238,7 +238,7 @@ fn a_disowned_sink_writes_nothing_more_to_the_image() {
     let dir = scratch("disowned");
     let total = 4 * ZERO_CHUNK as u64;
     let (mut sink, iso) = sink_over(&dir, total);
-    sink.map.disown_handle().disown();
+    sink.out.map.disown_handle().disown();
     let _ = sink.apply(WorkItem::SkipFill { pos: 0, len: total });
     let _ = sink.apply(WorkItem::Good {
         pos: 0,
@@ -272,9 +272,12 @@ fn a_failed_write_does_not_persist_earlier_finished_records() {
         let dir = scratch("writefail-drop");
         let (mut sink, iso) = sink_over(&dir, 8192);
         let read_only = std::fs::File::open(&iso).unwrap();
-        sink.file = libfreemkv::io::WritebackFile::new(read_only).unwrap();
-        let fresh = freshly_flushed(&mut sink.map);
-        sink.map.record(0, 2048, SectorStatus::Finished).unwrap();
+        sink.out.file = libfreemkv::io::WritebackFile::new(read_only).unwrap();
+        let fresh = freshly_flushed(&mut sink.out.map);
+        sink.out
+            .map
+            .record(0, 2048, SectorStatus::Finished)
+            .unwrap();
         let r = sink.apply(WorkItem::Good {
             pos: 2048,
             buf: vec![0x5Au8; 2048],
@@ -315,7 +318,7 @@ impl<F: FnOnce() + Send + 'static> std::io::Write for OnFirstWrite<F> {
 }
 
 impl<F: FnOnce() + Send + 'static> std::io::Seek for OnFirstWrite<F> {
-    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
         std::io::Seek::seek(&mut self.img, to)
     }
 }
@@ -372,7 +375,7 @@ fn a_stop_during_a_fill_ends_it() {
     })
     .unwrap();
     assert!(sink.cut_short);
-    assert_eq!(sink.map.stats().bytes_nontried, len as u64);
+    assert_eq!(sink.out.map.stats().bytes_nontried, len as u64);
     let written = img.state().written.clone();
     assert!(written[..ZERO_CHUNK].iter().all(|&b| b == 0));
     assert!(written[ZERO_CHUNK..].iter().all(|&b| b == 0xAA));
@@ -408,7 +411,7 @@ fn a_crash_after_any_item_finds_no_finished_range_without_its_data() {
         let map_path = dir.join("out.map");
         let total = 16 * B;
         let (mut sink, img) = mem_sink(&dir, total);
-        sink.persist_every = every;
+        sink.out.persist_every = every;
         let mut expected = vec![0xAAu8; total as usize];
         for i in 0..16 {
             let (pos, at) = (i * B, (i * B) as usize..((i + 1) * B) as usize);
@@ -448,7 +451,7 @@ fn a_fill_that_persists_the_map_syncs_the_good_data_before_it() {
         0,
         "inside the interval nothing is synced"
     );
-    sink.persist_every = std::time::Duration::ZERO;
+    sink.out.persist_every = std::time::Duration::ZERO;
     sink.apply(WorkItem::SkipFill { pos: B, len: B }).unwrap();
     assert_eq!(img.state().syncs, 1, "the persisting fill synced first");
     let on_disk = Mapfile::load(&map_path).unwrap();
@@ -474,7 +477,7 @@ fn the_consumer_syncs_and_persists_at_most_once_per_interval() {
     }
     if t0.elapsed() < crate::recovery::IMAGE_PERSIST_INTERVAL {
         assert_eq!(img.state().syncs, 0);
-        assert_eq!(sink.map.persists, 0);
+        assert_eq!(sink.out.map.persists, 0);
     }
     sink.close().unwrap();
     assert_eq!(img.state().syncs, 1);
@@ -500,7 +503,7 @@ fn a_partial_write_leaves_no_unsynced_range_finished() {
         buf: batch(1),
     });
     assert!(r.is_err(), "the partial write must fail the item");
-    assert!(sink.map.is_disowned());
+    assert!(sink.out.map.is_disowned());
     drop(sink);
     let on_disk = Mapfile::load(&dir.join("out.map")).unwrap();
     assert!(on_disk.ranges_with(&[SectorStatus::Finished]).is_empty());
@@ -513,7 +516,7 @@ fn a_partial_write_leaves_no_unsynced_range_finished() {
 fn a_failed_sync_at_a_persist_keeps_the_map_off_disk() {
     let dir = scratch("sync-fails-at-persist");
     let (mut sink, img) = mem_sink(&dir, 4 * B);
-    sink.persist_every = std::time::Duration::ZERO;
+    sink.out.persist_every = std::time::Duration::ZERO;
     img.state().fail_sync = true;
     let r = sink.apply(WorkItem::Good {
         pos: 0,
@@ -536,12 +539,12 @@ fn a_sink_dropped_without_close_saves_only_synced_batches() {
         pos: i * B,
         buf: batch(i),
     };
-    sink.persist_every = Duration::ZERO;
+    sink.out.persist_every = Duration::ZERO;
     sink.apply(good(0)).unwrap();
-    sink.persist_every = Duration::from_secs(3600);
+    sink.out.persist_every = Duration::from_secs(3600);
     sink.apply(good(1)).unwrap();
     assert_eq!(img.state().syncs, 1, "the second batch is not synced");
-    assert!(!sink.map.is_disowned());
+    assert!(!sink.out.map.is_disowned());
     drop(sink);
     let on_disk = Mapfile::load(&dir.join("out.map")).unwrap();
     assert_eq!(on_disk.ranges_with(&[SectorStatus::Finished]), vec![(0, B)]);
@@ -553,7 +556,7 @@ fn a_sink_dropped_without_close_saves_only_synced_batches() {
 fn a_failed_map_save_after_a_sync_is_retried_on_drop() {
     let dir = scratch("drop-retries-save");
     let (mut sink, img) = mem_sink(&dir, 4 * B);
-    sink.persist_every = Duration::ZERO;
+    sink.out.persist_every = Duration::ZERO;
     let tmp = dir.join("out.map.tmp");
     std::fs::create_dir(&tmp).unwrap();
     let r = sink.apply(WorkItem::Good {
@@ -609,7 +612,7 @@ fn drive_sweep_sink(
     let map = Mapfile::create(&dir.join("bench.map"), total, "bench").unwrap();
     let (mut sink, _rx) = SweepSink::new(img.clone(), map, true);
     let pool = crate::recovery::BufPool::new(4, BENCH_BATCH as usize);
-    sink.recycle_into(pool.returner());
+    sink.out.recycle = pool.returner();
     let t0 = std::time::Instant::now();
     for i in 0..batches {
         pace(t0, i * BENCH_BATCH, rate);
@@ -617,7 +620,7 @@ fn drive_sweep_sink(
         let pos = i * BENCH_BATCH;
         sink.apply(WorkItem::Good { pos, buf }).unwrap();
     }
-    let persists = sink.map.persists;
+    let persists = sink.out.map.persists;
     let secs = t0.elapsed().as_secs_f64();
     sink.close().unwrap();
     (total as f64 / secs / 1e6, img.counts().1, persists)
@@ -679,7 +682,7 @@ fn bench_sweep_pipeline_producer_stall() {
         let total = batches * BENCH_BATCH;
         let map = Mapfile::create(&dir.join("bench.map"), total, "bench").unwrap();
         let (mut sink, _rx) = SweepSink::new(img.clone(), map, true);
-        sink.persist_every = std::time::Duration::from_secs(1);
+        sink.out.persist_every = std::time::Duration::from_secs(1);
         let pipe = libfreemkv::io::Pipeline::spawn_named("bench-sweep", depth, sink).unwrap();
         let t0 = std::time::Instant::now();
         let mut blocked = std::time::Duration::ZERO;
@@ -728,7 +731,7 @@ fn a_written_batch_buffer_comes_back_for_the_next_read() {
     let dir = scratch("recycle");
     let (mut sink, img) = mem_sink(&dir, 4 * B);
     let pool = BufPool::new(2, B as usize);
-    sink.recycle_into(pool.returner());
+    sink.out.recycle = pool.returner();
     let buf = pool.take();
     let ptr = buf.as_ptr();
     sink.apply(WorkItem::Good { pos: 0, buf }).unwrap();
@@ -919,7 +922,7 @@ impl std::io::Write for SlowImage {
 }
 
 impl std::io::Seek for SlowImage {
-    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
         std::io::Seek::seek(&mut self.img, to)
     }
 }
@@ -1002,7 +1005,11 @@ fn a_stopped_consumer_records_nothing_it_did_not_write() {
     sink.apply(good(0)).unwrap();
     halt.cancel();
     sink.apply(good(1)).unwrap();
-    assert_eq!(sink.map.stats().bytes_good, 2 * B, "inside the drain time");
+    assert_eq!(
+        sink.out.map.stats().bytes_good,
+        2 * B,
+        "inside the drain time"
+    );
     sink.stop_drain = Duration::ZERO;
     sink.apply(WorkItem::StatsRequest).unwrap();
     assert!(!sink.cut_short, "a stats request is not lost work");

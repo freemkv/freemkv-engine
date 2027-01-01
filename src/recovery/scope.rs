@@ -75,3 +75,30 @@ pub(crate) fn progress_title(
         None => disc.titles.first(),
     }
 }
+
+// What a pass reports: `work` is the `(done, total)` of its own bar, `s` the map's counts, and
+// `damage` what [`super::patch::title_damage`] finds in `title`.
+pub(super) fn pass_progress(
+    kind: libfreemkv::progress::PassKind,
+    (work_done, work_total): (u64, u64),
+    s: &mapfile::MapStats,
+    bytes_total_disc: u64,
+    title: Option<&libfreemkv::DiscTitle>,
+    (bytes_bad_in_main_title, located): (u64, libfreemkv::progress::LocatedProgress),
+) -> libfreemkv::progress::PassProgress {
+    libfreemkv::progress::PassProgress {
+        kind,
+        work_done,
+        work_total,
+        bytes_good_total: s.bytes_good,
+        bytes_unreadable_total: s.bytes_unreadable,
+        bytes_pending_total: s.bytes_pending,
+        bytes_retryable_total: s.bytes_retryable,
+        bytes_total_disc,
+        disc_duration_secs: title.map(|t| t.duration_secs),
+        bytes_bad_in_main_title,
+        main_title_duration_secs: title.map(|t| t.duration_secs),
+        main_title_size_bytes: title.map(|t| t.size_bytes),
+        located,
+    }
+}

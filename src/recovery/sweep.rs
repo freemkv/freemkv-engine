@@ -6,7 +6,6 @@
 //! `Sink` impl; the producer-side state machine stays with the producer —
 //! `sweep_linked` in `recovery/sweep_pass.rs`.
 
-use std::io::SeekFrom;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -14,8 +13,8 @@ use libfreemkv::error::Error;
 use libfreemkv::halt::Halt;
 use libfreemkv::io::{Flow, Sink};
 
-use super::ImageFile;
 use super::mapfile::{MapStats, Mapfile, SectorStatus};
+use super::{ImageFile, ImageOut};
 
 /// Size of the zero buffer a SkipFill is written from ([`SweepSink::zero`]), in bytes.
 const ZERO_CHUNK: usize = 64 * 1024;
@@ -94,10 +93,7 @@ pub(super) fn try_recv_progress(rx: &Receiver<ProgressSnapshot>) -> Option<Progr
 // progress back-channel. `apply` does the file-write + mapfile.record
 // per item; `close` drains, fsyncs, and flushes the mapfile.
 pub(super) struct SweepSink<F: ImageFile = libfreemkv::io::WritebackFile> {
-    file: F,
-    map: Mapfile,
-    /// Whether a failed sync is an error ([`super::output_must_sync`]).
-    must_sync: bool,
+    pub(super) out: ImageOut<F>,
     /// Back-channel for `StatsRequest` responses. The producer caches
     /// the latest snapshot and uses it for the progress callback;
     /// dropped sends on a full channel are by design.
@@ -105,17 +101,11 @@ pub(super) struct SweepSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     /// Reusable zero buffer for SkipFill. Held in the sink
     /// so each apply call doesn't reallocate.
     zero: Box<[u8; ZERO_CHUNK]>,
-    /// Sync-and-persist cadence ([`super::IMAGE_PERSIST_INTERVAL`]; tests shorten it).
-    persist_every: Duration,
-    /// Where a written `Good` buffer goes back to the producer for its next read.
-    recycle: super::BufReturn,
     /// This pass created the image empty (truncated, then sized), so a byte no write of
     /// this sink reached reads as zero, and a fill over a NonTried range needs no write.
     fresh_image: bool,
     /// The map's damage epoch when damage ranges last reached the producer.
     sent_epoch: Option<u64>,
-    /// Blanked units of the next `Good`, counted once its data is written.
-    blanked_next: u64,
     /// The pass's stop token, when the consumer first saw it cancelled, how long it then goes
     /// on ([`STOP_DRAIN`]; tests shorten it), and whether it dropped anything after that.
     stop: Halt,
@@ -127,11 +117,6 @@ pub(super) struct SweepSink<F: ImageFile = libfreemkv::io::WritebackFile> {
 }
 
 impl<F: ImageFile> SweepSink<F> {
-    /// Return each written `Good` buffer through `recycle` instead of dropping it.
-    pub(super) fn recycle_into(&mut self, recycle: super::BufReturn) {
-        self.recycle = recycle;
-    }
-
     /// Declare the image newly created empty by this pass (truncated and sized, never
     /// written since): fills over still-NonTried ranges then only record.
     pub(super) fn image_is_fresh(&mut self) {
@@ -153,13 +138,6 @@ impl<F: ImageFile> SweepSink<F> {
         seen.elapsed() >= self.stop_drain
     }
 
-    // Every record goes through here, a fill's included: whichever record persists the map
-    // must sync the image first, or earlier Finished records would outrun their data.
-    fn record(&mut self, run: (u64, u64, SectorStatus)) -> Result<(), Error> {
-        let every = self.persist_every;
-        super::record_durably(&mut self.file, &mut self.map, self.must_sync, every, run)
-    }
-
     /// Construct a new `SweepSink` plus the matching progress
     /// receiver. Channel depth on the back-channel is `1` — the
     /// producer's cache is the source of truth between snapshots.
@@ -171,19 +149,11 @@ impl<F: ImageFile> SweepSink<F> {
         let (prog_tx, prog_rx) = sync_channel::<ProgressSnapshot>(1);
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut sink = SweepSink {
-            file,
-            map,
-            must_sync,
+            out: ImageOut::new(file, map, must_sync),
             prog_tx,
             zero: Box::new([0u8; ZERO_CHUNK]),
-            persist_every: super::IMAGE_PERSIST_INTERVAL,
-            recycle: super::BufReturn::default(),
             fresh_image: false,
             sent_epoch: None,
-            #[cfg(not(test))]
-            blanked_next: 0,
-            #[cfg(test)]
-            blanked_next: super::FIRST_BLANKED.get(),
             stop: Halt::new(),
             stop_seen: None,
             stop_drain: STOP_DRAIN,
@@ -209,7 +179,7 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
         #[cfg(test)]
         std::thread::sleep(self.apply_delay);
         // Abandoned by teardown: a resumed pass owns the image now.
-        if self.map.is_disowned() {
+        if self.out.map.is_disowned() {
             return Ok(Flow::Stop);
         }
         if !matches!(item, WorkItem::StatsRequest) && self.past_stop() {
@@ -217,35 +187,24 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
             return Ok(Flow::Continue);
         }
         match item {
-            WorkItem::Good { pos, buf } => {
-                // Decrypt is on the producer; consumer assumes plaintext.
-                let len = buf.len() as u64;
-                let lost = |e| super::image_write_failed(&self.map, e);
-                self.file.seek(SeekFrom::Start(pos)).map_err(lost)?;
-                self.file.write_all(&buf).map_err(lost)?;
-                self.recycle.give(buf);
-                self.map.add_blanked(std::mem::take(&mut self.blanked_next));
-                self.record((pos, len, SectorStatus::Finished))?;
-            }
-            WorkItem::Blanked { units } => self.blanked_next = units,
+            // Decrypt is on the producer; consumer assumes plaintext.
+            WorkItem::Good { pos, buf } => self.out.recovered(pos, buf)?,
+            WorkItem::Blanked { units } => self.out.blanked_next = units,
             WorkItem::SkipFill { pos, len }
-                if self.fresh_image && self.map.is_all(pos, len, SectorStatus::NonTried) =>
+                if self.fresh_image && self.out.map.is_all(pos, len, SectorStatus::NonTried) =>
             {
                 // Already zero: this pass created the image empty and nothing wrote here
                 // (every write this sink makes is recorded non-NonTried right after).
-                self.record((pos, len, SectorStatus::NonTrimmed))?;
+                self.out.record(pos, len, SectorStatus::NonTrimmed)?;
             }
             WorkItem::SkipFill { pos, len } => {
-                let map = &self.map;
-                self.file
-                    .seek(SeekFrom::Start(pos))
-                    .map_err(|e| super::image_write_failed(map, e))?;
+                self.out.seek(pos)?;
                 // Subsequent writes are sequential; `WritebackFile`'s
                 // seek-elision keeps them on the writeback pipeline path.
                 let mut filled = 0u64;
                 while filled < len {
                     // A fill can run GBs; stop mid-way if teardown abandons us or a Stop is due.
-                    if self.map.is_disowned() {
+                    if self.out.map.is_disowned() {
                         return Ok(Flow::Stop);
                     }
                     if self.past_stop() {
@@ -253,21 +212,20 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
                         return Ok(Flow::Continue);
                     }
                     let chunk = (len - filled).min(self.zero.len() as u64) as usize;
-                    self.file
-                        .write_all(&self.zero[..chunk])
-                        .map_err(|e| super::image_write_failed(&self.map, e))?;
+                    self.out.write(&self.zero[..chunk])?;
                     filled += chunk as u64;
                 }
-                self.record((pos, len, SectorStatus::NonTrimmed))?;
+                self.out.record(pos, len, SectorStatus::NonTrimmed)?;
             }
             WorkItem::StatsRequest => {
-                let stats = self.map.stats();
+                let stats = self.out.map.stats();
                 // DAMAGE only — NOT NonTried (unread remainder ahead of the
                 // sweep head): including it made the live drilldown treat the
                 // whole unread disc as damage at sweep start, melting to 0.
-                let epoch = self.map.damage_epoch();
+                let epoch = self.out.map.damage_epoch();
                 let bad_ranges = (self.sent_epoch != Some(epoch)).then(|| {
-                    self.map
+                    self.out
+                        .map
                         .ranges_with(&crate::recovery::mapfile::damage_sector_statuses())
                 });
                 let carries = bad_ranges.is_some();
@@ -288,10 +246,10 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
         // Drain the writeback pipeline + fsync the ISO, then persist
         // any pending mapfile state. Same finalisation order as the
         // pre-Pipeline consumer loop.
-        if let Err(e) = self.file.sync_all() {
-            if self.must_sync {
+        if let Err(e) = self.out.file.sync_all() {
+            if self.out.must_sync {
                 // The data is not durable: the dropped map must not flush it as Finished.
-                self.map.disown_handle().disown();
+                self.out.map.disown_handle().disown();
                 return Err(Error::from(e));
             }
             tracing::warn!(
@@ -301,10 +259,10 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
                 "sweep: the output could not be synced; it is no file or block device, so the pass goes on"
             );
         }
-        self.map.flush()?;
+        self.out.map.flush()?;
 
         Ok(ConsumerSummary {
-            stats: self.map.stats(),
+            stats: self.out.map.stats(),
             cut_short: self.cut_short,
         })
     }

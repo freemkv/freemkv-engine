@@ -4,7 +4,7 @@ use anyhow::Result;
 use libfreemkv::Drive;
 
 /// Raw data captured from a drive's SCSI responses.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct DriveCapture {
     /// Raw INQUIRY response (96 bytes)
     pub inquiry: Vec<u8>,
@@ -120,61 +120,47 @@ pub fn capture_drive_data(session: &mut Drive) -> Result<DriveCapture> {
     let id = &session.drive_id;
 
     // Already have INQUIRY from drive open
-    let inquiry = id.raw_inquiry.clone();
-    let gc_010c = id.raw_gc_010c.clone();
+    let mut capture = DriveCapture {
+        inquiry: id.raw_inquiry.clone(),
+        gc_010c: id.raw_gc_010c.clone(),
+        ..DriveCapture::default()
+    };
 
     // Capture GET_CONFIG features using Drive's query methods
-    let mut features = Vec::new();
     for &(code, name) in FEATURES {
         if let Some(data) = session.get_config_feature(code) {
-            features.push(CapturedFeature { code, name, data });
+            let feature = CapturedFeature { code, name, data };
+            capture.features.push(feature);
         }
     }
 
     // Vendor-specific READ_BUFFER queries, through `raw`: a fault here also skips the Renesas
     // windows below, so it is logged.
-    let rb_f1 = read_window(session, RB_F1).filter(|b| !b.is_empty()); // Pioneer
+    capture.rb_f1 = read_window(session, RB_F1).filter(|b| !b.is_empty()); // Pioneer
     let mode6 = libfreemkv::scsi::build_read_buffer(0x06, 0x00, 0, 32); // MTK
     let from_device = libfreemkv::scsi::DataDirection::FromDevice;
-    let rb_mode6 = raw(session, &mode6, from_device, 32).filter(|b| !b.is_empty());
+    capture.rb_mode6 = raw(session, &mode6, from_device, 32).filter(|b| !b.is_empty());
 
     // Renesas "SAT" signature (RB 0xF1 [16..19]). --share reads both vendor
     // windows + the 0xF4 window before and after a payload-less knock (WB 0x41
     // @0xA5AAAA); the before/after diff characterizes what the knock unlocks.
-    let (mut rb_b0_04, mut rb_b0_500000) = (None, None);
-    let (mut wb_41, mut rb_b0_04_postknock, mut rb_b0_500000_postknock) = (None, None, None);
-    let mut rb_f4 = None;
-    if rb_f1.as_deref().is_some_and(is_renesas_sat) {
+    if capture.rb_f1.as_deref().is_some_and(is_renesas_sat) {
         // BEFORE: both windows + the F4 firmware window.
-        rb_b0_04 = read_window(session, RB_B0_04);
-        rb_b0_500000 = read_window(session, RB_B0_500000);
-        rb_f4 = read_window(session, RB_F4);
+        capture.rb_b0_04 = read_window(session, RB_B0_04);
+        capture.rb_b0_500000 = read_window(session, RB_B0_500000);
+        capture.rb_f4 = read_window(session, RB_F4);
         // KNOCK: the universal enable (payload-less write). `Some(empty)` = GOOD.
-        wb_41 = raw(session, &KNOCK, libfreemkv::scsi::DataDirection::None, 0);
+        capture.wb_41 = raw(session, &KNOCK, libfreemkv::scsi::DataDirection::None, 0);
         // AFTER: re-read both windows to observe the knock's effect.
-        rb_b0_04_postknock = read_window(session, RB_B0_04);
-        rb_b0_500000_postknock = read_window(session, RB_B0_500000);
+        capture.rb_b0_04_postknock = read_window(session, RB_B0_04);
+        capture.rb_b0_500000_postknock = read_window(session, RB_B0_500000);
     }
 
     // Standard queries
-    let rpc_state = session.report_key_rpc_state();
-    let mode_2a = session.mode_sense_page(0x2A);
+    capture.rpc_state = session.report_key_rpc_state();
+    capture.mode_2a = session.mode_sense_page(0x2A);
 
-    Ok(DriveCapture {
-        inquiry,
-        gc_010c,
-        features,
-        rpc_state,
-        mode_2a,
-        rb_f1,
-        rb_mode6,
-        rb_b0_04,
-        rb_b0_500000,
-        wb_41,
-        rb_b0_04_postknock,
-        rb_b0_500000_postknock,
-        rb_f4,
-    })
+    Ok(capture)
 }
 
 /// A vendor READ_BUFFER (mode 0x02) window: `(buffer id, offset, length)`.

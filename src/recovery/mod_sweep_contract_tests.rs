@@ -1759,7 +1759,7 @@ fn a_full_volume_leaves_no_image_without_its_map() {
         halt.note_other_mode();
         mapfile::CREATE_FULL.set(full);
         let mut r = reader(64, |_| None);
-        let res = sweep_in(&d, &mut r, &iso, &opts(false, true), None, &halt);
+        let res = sweep_titled(&d, &mut r, &iso, &opts(false, true), None, &halt, None);
         mapfile::CREATE_FULL.set(0);
         assert!(res.is_err(), "{full}: {res:?}");
         assert!(
@@ -1791,7 +1791,7 @@ fn a_full_volume_says_an_other_mode_image_is_overwritten() {
         halt.note_other_mode();
         mapfile::CREATE_FULL.set(full);
         let mut r = reader(64, |_| None);
-        let res = sweep_in(&d, &mut r, &iso, &opts(false, true), None, &halt);
+        let res = sweep_titled(&d, &mut r, &iso, &opts(false, true), None, &halt, None);
         mapfile::CREATE_FULL.set(0);
         assert_eq!(res.is_ok(), full == 1, "{full}: {res:?}");
         assert_ne!(
@@ -1817,7 +1817,15 @@ fn a_stop_on_an_abandoned_output_reports_the_blanked_units_it_saved() {
     let halt = EngineHalt::new(&op, None);
     FIRST_BLANKED.set(40);
     TEARDOWN_ERROR.set(Some(|| Error::Halted));
-    let res = sweep_in(&disc(64), &mut r, &iso, &opts(false, true), None, &halt);
+    let res = sweep_titled(
+        &disc(64),
+        &mut r,
+        &iso,
+        &opts(false, true),
+        None,
+        &halt,
+        None,
+    );
     FIRST_BLANKED.set(0);
     TEARDOWN_ERROR.set(None);
     let res = res.expect("a stop is not an error");

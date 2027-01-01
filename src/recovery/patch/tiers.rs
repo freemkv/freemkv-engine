@@ -2,7 +2,7 @@
 
 use super::super::section_recover::{
     Bisect, CachePrime, Direction, Jump, Linear, Oscillate, ReadParams, SectionHandler, SpeedPref,
-    SpeedSweep, TimeoutPref,
+    SpeedSweep,
 };
 use super::PATCH_TIERS;
 #[cfg(test)]
@@ -11,37 +11,22 @@ use super::knob_override;
 // Build the handler chain for one breadth-first tier (0 fast scouts, 1 slow-deep, 2 marginal
 // specialists). The scorecard re-orders WITHIN a tier.
 pub(super) fn build_tier_handlers(tier: usize) -> Vec<Box<dyn SectionHandler>> {
+    use Direction::{Forward, Reverse};
+    let linear =
+        |direction, params| -> Box<dyn SectionHandler> { Box::new(Linear { direction, params }) };
+    let (fast, deep) = (ReadParams::fast(), ReadParams::deep());
     match tier {
         // Tier 0 — fast scouts. Bisect leads by default (probing a range's
         // MIDDLE finds a readable island in one read); Jump blows through large
         // dead runs; the fast linear sweeps mop up. The scorecard re-orders.
         0 => vec![
-            Box::new(Bisect {
-                params: ReadParams::fast(),
-            }),
-            Box::new(Jump {
-                params: ReadParams::fast(),
-            }),
-            Box::new(Linear {
-                direction: Direction::Reverse,
-                params: ReadParams::fast(),
-            }),
-            Box::new(Linear {
-                direction: Direction::Forward,
-                params: ReadParams::fast(),
-            }),
+            Box::new(Bisect { params: fast }),
+            Box::new(Jump { params: fast }),
+            linear(Reverse, fast),
+            linear(Forward, fast),
         ],
         // Tier 1 — slow deep recovery on the small residue tier 0 leaves.
-        1 => vec![
-            Box::new(Linear {
-                direction: Direction::Reverse,
-                params: ReadParams::deep(),
-            }),
-            Box::new(Linear {
-                direction: Direction::Forward,
-                params: ReadParams::deep(),
-            }),
-        ],
+        1 => vec![linear(Reverse, deep), linear(Forward, deep)],
         // Tier 2 — marginal specialists, run only on the hardened residual tiers
         // 0-1 leave; each targets one failure mode and self-deprioritises via the
         // scorecard if it doesn't fit this disc. Reads are wedge-safe; additive.
@@ -49,60 +34,33 @@ pub(super) fn build_tier_handlers(tier: usize) -> Vec<Box<dyn SectionHandler>> {
             // Slower spindle (more servo dwell + ECC integration per sector).
             let min_deep = ReadParams {
                 speed: SpeedPref::Min,
-                fua: false,
-                timeout: TimeoutPref::Deep,
+                ..deep
             };
             // Cache-bypass physical re-read (stochastic marginal sectors).
-            let fua_deep = ReadParams {
-                speed: SpeedPref::Max,
-                fua: true,
-                timeout: TimeoutPref::Deep,
-            };
+            let fua_deep = ReadParams { fua: true, ..deep };
             // Both levers for the hardest sectors (min spindle AND cache-bypass).
             let slow_fua = ReadParams {
-                speed: SpeedPref::Min,
                 fua: true,
-                timeout: TimeoutPref::Deep,
+                ..min_deep
             };
             vec![
                 // Slow spin: Linear fwd + rev at min speed.
-                Box::new(Linear {
-                    direction: Direction::Reverse,
-                    params: min_deep,
-                }),
-                Box::new(Linear {
-                    direction: Direction::Forward,
-                    params: min_deep,
-                }),
+                linear(Reverse, min_deep),
+                linear(Forward, min_deep),
                 // FUA retry: Linear fwd + rev + Bisect under FUA (multiple physical
                 // attempts per marginal sector).
-                Box::new(Linear {
-                    direction: Direction::Forward,
-                    params: fua_deep,
-                }),
-                Box::new(Linear {
-                    direction: Direction::Reverse,
-                    params: fua_deep,
-                }),
+                linear(Forward, fua_deep),
+                linear(Reverse, fua_deep),
                 Box::new(Bisect { params: fua_deep }),
                 // Slow + FUA: the hardest sector — min speed AND FUA.
-                Box::new(Linear {
-                    direction: Direction::Forward,
-                    params: slow_fua,
-                }),
+                linear(Forward, slow_fua),
                 // CachePrime: warm the channel on the preceding good run first.
-                Box::new(CachePrime {
-                    params: ReadParams::deep(),
-                }),
+                Box::new(CachePrime { params: deep }),
                 // Oscillate: alternate approach direction, at max and at min.
-                Box::new(Oscillate {
-                    params: ReadParams::deep(),
-                }),
+                Box::new(Oscillate { params: deep }),
                 Box::new(Oscillate { params: min_deep }),
                 // SpeedSweep: per-sector Max→Min speed search.
-                Box::new(SpeedSweep {
-                    params: ReadParams::deep(),
-                }),
+                Box::new(SpeedSweep { params: deep }),
             ]
         }
     }

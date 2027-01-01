@@ -802,7 +802,7 @@ fn a_typed_sync_failure_surfaces_typed_not_as_io_error() {
     let (mut sink, _shared) = PatchSink::new(&iso, map, true, None).unwrap();
     let halt = libfreemkv::halt::Halt::new();
     halt.cancel();
-    sink.file.set_halt(halt);
+    sink.out.file.set_halt(halt);
     let err = sink.close().err().expect("a halted fsync must fail");
     assert!(matches!(err, Error::Halted), "got {err:?}");
 }
@@ -964,11 +964,14 @@ fn a_failed_write_does_not_persist_earlier_finished_records_case() -> bool {
     mf.flush().unwrap();
     let (mut sink, _shared) = PatchSink::new(&iso, mf, true, None).unwrap();
     let read_only = std::fs::File::open(&iso).unwrap();
-    sink.file = libfreemkv::io::WritebackFile::new(read_only).unwrap();
-    sink.map.set_disc_hash(&"ab".repeat(20));
-    sink.map.flush().unwrap();
+    sink.out.file = libfreemkv::io::WritebackFile::new(read_only).unwrap();
+    sink.out.map.set_disc_hash(&"ab".repeat(20));
+    sink.out.map.flush().unwrap();
     let fresh = std::time::Instant::now();
-    sink.map.record(0, 2048, SectorStatus::Finished).unwrap();
+    sink.out
+        .map
+        .record(0, 2048, SectorStatus::Finished)
+        .unwrap();
     let r = sink.apply(PatchItem::Recovered {
         pos: 2048,
         buf: vec![7u8; 2048],
@@ -1012,8 +1015,8 @@ fn sync_failure_on_close_does_not_persist_finished_case() -> bool {
     mf.flush().unwrap();
 
     let (mut sink, _shared) = PatchSink::new(&iso, mf, true, None).unwrap();
-    sink.map.set_disc_hash(&"ab".repeat(20));
-    sink.map.flush().unwrap();
+    sink.out.map.set_disc_hash(&"ab".repeat(20));
+    sink.out.map.flush().unwrap();
     let fresh = std::time::Instant::now();
     sink.apply(PatchItem::Recovered {
         pos: 0,
@@ -1025,7 +1028,7 @@ fn sync_failure_on_close_does_not_persist_finished_case() -> bool {
     }
     let halt = libfreemkv::halt::Halt::new();
     halt.cancel();
-    sink.file.set_halt(halt);
+    sink.out.file.set_halt(halt);
     assert!(sink.close().is_err(), "sync_all must fail under a halt");
 
     let reloaded = Mapfile::load(&mapfile_path).unwrap();
@@ -1112,7 +1115,10 @@ fn the_snapshot_follows_the_map_when_published() {
     let dir = tempfile::tempdir().unwrap();
     let (mut sink, shared) = sink_over(dir.path());
     assert_eq!(good_bytes(&shared), 0);
-    sink.map.record(0, 2048, SectorStatus::Finished).unwrap();
+    sink.out
+        .map
+        .record(0, 2048, SectorStatus::Finished)
+        .unwrap();
     assert_eq!(good_bytes(&shared), 0, "recording alone does not publish");
     sink.publish_now();
     assert_eq!(good_bytes(&shared), 2048);
@@ -1122,10 +1128,16 @@ fn the_snapshot_follows_the_map_when_published() {
 fn republishing_is_throttled_unless_forced() {
     let dir = tempfile::tempdir().unwrap();
     let (mut sink, shared) = sink_over(dir.path());
-    sink.map.record(0, 2048, SectorStatus::Finished).unwrap();
+    sink.out
+        .map
+        .record(0, 2048, SectorStatus::Finished)
+        .unwrap();
     sink.republish(false);
     assert_eq!(good_bytes(&shared), 2048, "the first one publishes");
-    sink.map.record(2048, 2048, SectorStatus::Finished).unwrap();
+    sink.out
+        .map
+        .record(2048, 2048, SectorStatus::Finished)
+        .unwrap();
     sink.republish(false);
     assert_eq!(good_bytes(&shared), 2048, "the next is inside the cadence");
     sink.republish(true);
@@ -1140,8 +1152,8 @@ fn a_non_regular_output_is_never_synced() {
     let map = Mapfile::create(&dir.path().join("out.map"), 8192, "test").unwrap();
     let (mut sink, _) =
         PatchSink::new(std::path::Path::new("/dev/null"), map, false, None).unwrap();
-    sink.persist_every = std::time::Duration::ZERO;
-    assert!(sink.map.persist_due_after(sink.persist_every));
+    sink.out.persist_every = std::time::Duration::ZERO;
+    assert!(sink.out.map.persist_due_after(sink.out.persist_every));
     let item = PatchItem::Recovered {
         pos: 0,
         buf: vec![0u8; 2048],
@@ -1180,7 +1192,7 @@ fn a_non_trimmed_record_that_persists_the_map_syncs_first() {
         0,
         "inside the interval nothing is synced"
     );
-    sink.persist_every = std::time::Duration::ZERO;
+    sink.out.persist_every = std::time::Duration::ZERO;
     sink.apply(PatchItem::NonTrimmed {
         pos: 2048,
         len: 2048,
@@ -1206,7 +1218,7 @@ fn a_patch_crash_after_any_item_finds_no_finished_range_without_its_data() {
     let mut expected = vec![0u8; 8 * 2048];
     for i in 0..8u64 {
         if i == 3 {
-            sink.persist_every = std::time::Duration::ZERO;
+            sink.out.persist_every = std::time::Duration::ZERO;
         }
         let buf = vec![i as u8 + 1; 2048];
         let at = (i * 2048) as usize..((i + 1) * 2048) as usize;
@@ -1230,19 +1242,22 @@ fn a_publish_rebuilds_the_damage_view_only_when_damage_changed() {
     let (mut sink, _img) = mem_patch_sink(dir.path(), 4 * 2048);
     let shared = Arc::clone(&sink.shared);
     let damage = |s: &Mutex<SharedPatchState>| lock_snapshot(s).damage_in_scope;
-    sink.map
+    sink.out
+        .map
         .record_unpersisted(2048, 2048, SectorStatus::NonTrimmed)
         .unwrap();
     sink.publish_now();
     assert_eq!(damage(&shared), 2048, "new damage rebuilds the view");
     lock_snapshot(&shared).damage_in_scope = 7;
-    sink.map
+    sink.out
+        .map
         .record_unpersisted(0, 2048, SectorStatus::Finished)
         .unwrap();
     sink.publish_now();
     assert_eq!(damage(&shared), 7, "unchanged damage keeps the view");
     assert_eq!(good_bytes(&shared), 2048, "the stats still follow");
-    sink.map
+    sink.out
+        .map
         .record_unpersisted(2048, 2048, SectorStatus::Finished)
         .unwrap();
     sink.publish_now();
@@ -2072,7 +2087,7 @@ fn a_stopped_patch_on_an_abandoned_output_reports_the_blanked_units_it_saved() {
     let opts = PatchOptions::for_patch_pass(false, None, None);
     crate::recovery::FIRST_BLANKED.set(40);
     crate::recovery::TEARDOWN_ERROR.set(Some(|| Error::Halted));
-    let out = patch_in(&disc, &mut reader, &iso, &opts, &halt);
+    let out = patch_titled(&disc, &mut reader, &iso, &opts, &halt, None, None);
     crate::recovery::FIRST_BLANKED.set(0);
     crate::recovery::TEARDOWN_ERROR.set(None);
     let out = out.expect("a stop is not an error");

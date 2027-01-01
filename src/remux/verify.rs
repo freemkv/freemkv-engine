@@ -1,10 +1,10 @@
 //! Checking a muxed MKV (tracks and runtime), with the reads watched for a Stop or a stall.
 
 use super::beats::{Activity, LockBeat};
-use super::copy::{file_speed, rated};
 use super::rio::{RemuxIo, RemuxTiming};
 use crate::engine_halt::EngineHalt;
 use crate::sink::Sink;
+use crate::speed::{file_speed, rated};
 use libfreemkv::RemuxVerifyKind;
 use libfreemkv::halt::{Stall, StallTimer, WAIT_SLICE};
 use std::io::{self, Read, Seek};

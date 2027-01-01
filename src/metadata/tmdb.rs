@@ -69,14 +69,13 @@ impl<'a> Client<'a> {
     /// Whether TMDB accepts the API key.
     pub fn check_key(&self) -> Result<(), Problem> {
         self.problem.set(None);
-        let url = format!(
-            "{}/3/configuration?api_key={}",
-            api_base(),
-            urlencoded(self.api_key)
-        );
+        let url = api_url("configuration", self.api_key);
         let reply = fetch_url_checked(&url, "configuration", self);
         let _ = shaped(reply, self, |json| json["images"].is_object());
         self.problem().map_or(Ok(()), Err)
+    }
+    fn warn(&self, said: &str) {
+        self.sink.log(crate::Level::Warn, said);
     }
     /// Why a request of the last call failed; `None` when TMDB answered them all, so an
     /// empty result really is "no match". With an empty API key only [`Self::check_key`] asks
@@ -171,16 +170,17 @@ fn api_base() -> String {
         .unwrap_or_else(|| "https://api.themoviedb.org".to_string())
 }
 
-// Build the `search/multi` URL. Both `api_key` and `query` are percent-encoded:
-// a stray space/&/#/= in a copy-pasted key would otherwise yield a malformed
-// or silently-wrong URL, and `query` is untrusted disc-label content.
+// The URL of one API method. The key is percent-encoded: a stray space/&/#/= in a copy-pasted
+// one would otherwise yield a malformed or silently-wrong URL.
+fn api_url(method: &str, api_key: &str) -> String {
+    let (base, key) = (api_base(), urlencoded(api_key));
+    format!("{base}/3/{method}?api_key={key}")
+}
+
+// The `search/multi` URL. `query` is untrusted disc-label content, so it is encoded too.
 fn search_multi_url(query: &str, api_key: &str) -> String {
-    format!(
-        "{}/3/search/multi?api_key={}&query={}&page=1",
-        api_base(),
-        urlencoded(api_key),
-        urlencoded(query)
-    )
+    let url = api_url("search/multi", api_key);
+    format!("{url}&query={}&page=1", urlencoded(query))
 }
 
 // Cap on the TMDB response body we'll buffer. A real `search/multi` response
@@ -278,10 +278,7 @@ fn shaped(
         return Ok(json);
     }
     tracing::warn!("tmdb: the response is JSON, but not a TMDB answer");
-    client.sink.log(
-        crate::Level::Warn,
-        "TMDB: the response is not a TMDB answer",
-    );
+    client.warn("TMDB: the response is not a TMDB answer");
     client.problem.set(Some(Problem::Unreadable));
     Err(Failure::Next)
 }
@@ -289,7 +286,6 @@ fn shaped(
 // One request; a failure's cause is kept on `client` for [`Client::problem`].
 fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
     let query = crate::mux::log_safe(query);
-    let sink = client.sink;
     let failed = |problem, failure| {
         client.problem.set(Some(problem));
         Err(failure)
@@ -300,10 +296,7 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
     let offline = |e: &ureq::Error, what: &str| {
         let error_kind = super::transport_error_kind(e);
         tracing::warn!(query = %query, error_kind = %error_kind, "tmdb: {what} (network/transport)");
-        sink.log(
-            crate::Level::Warn,
-            &format!("TMDB: {what} (network/transport: {error_kind})"),
-        );
+        client.warn(&format!("TMDB: {what} (network/transport: {error_kind})"));
         failed(Problem::Offline, Failure::Stop)
     };
     match AGENT.get(url).call() {
@@ -312,10 +305,7 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
             Err(e) if !is_unreadable(&e) => offline(&e.into(), "response could not be read"),
             Err(e) => {
                 tracing::warn!(query = %query, error = %e, "tmdb: response was not valid JSON");
-                sink.log(
-                    crate::Level::Warn,
-                    "TMDB: response could not be read or parsed",
-                );
+                client.warn("TMDB: response could not be read or parsed");
                 failed(Problem::Unreadable, Failure::Next)
             }
         },
@@ -325,10 +315,7 @@ fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
         }
         Err(ureq::Error::StatusCode(code)) => {
             tracing::warn!(query = %query, status = code, "tmdb: HTTP error status");
-            sink.log(
-                crate::Level::Warn,
-                &format!("TMDB: HTTP error status {code}"),
-            );
+            client.warn(&format!("TMDB: HTTP error status {code}"));
             let problem = match code {
                 429 => Problem::Busy,
                 code => Problem::Http(code),
@@ -348,9 +335,7 @@ fn warn_bad_key_throttled(client: &Client) {
     }
     client.bad_key_warned.set(Some(now));
     tracing::warn!("tmdb: API key rejected (HTTP 401)");
-    client
-        .sink
-        .log(crate::Level::Warn, "TMDB API key rejected (HTTP 401)");
+    client.warn("TMDB API key rejected (HTTP 401)");
 }
 
 /// Resolve a RAW disc volume `label` to a TMDB movie/TV entry. Cleaning and fallback
@@ -617,21 +602,12 @@ fn parse_result(v: &serde_json::Value) -> Option<(TmdbResult, f64)> {
         return None;
     }
     let kind = MediaKind::parse(media_type);
-    let title = v
-        .get(if kind.is_tv() { "name" } else { "title" })?
-        .as_str()?
-        .to_string();
-    if title.is_empty() {
-        return None;
-    }
-    let date = v
-        .get(if kind.is_tv() {
-            "first_air_date"
-        } else {
-            "release_date"
-        })
-        .and_then(|d| d.as_str())
-        .unwrap_or("");
+    let (name, dated) = match kind.is_tv() {
+        true => ("name", "first_air_date"),
+        false => ("title", "release_date"),
+    };
+    let title = v[name].as_str().filter(|t| !t.is_empty())?.to_string();
+    let date = v[dated].as_str().unwrap_or("");
     let year: u16 = date.get(..4).and_then(|y| y.parse().ok()).unwrap_or(0);
     // TMDB poster_path is always a host-absolute path ("/abc.jpg"). Guard
     // the leading slash so a slashless or unexpected value can't produce a
@@ -657,30 +633,25 @@ fn parse_result(v: &serde_json::Value) -> Option<(TmdbResult, f64)> {
 }
 
 // Strip and retain all parenthesized four-digit years; bare title numbers stay.
-// Char-based so a multibyte label never panics.
 fn strip_paren_year(s: &str) -> (String, Vec<u16>) {
-    let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut years = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        // Match "(dddd)" exactly: '(' then 4 ASCII digits then ')'.
-        if chars[i] == '('
-            && i + 5 < chars.len()
-            && chars[i + 5] == ')'
-            && chars[i + 1..i + 5].iter().all(|c| c.is_ascii_digit())
-        {
-            years.push(
-                chars[i + 1..i + 5]
-                    .iter()
-                    .fold(0, |year, c| year * 10 + (*c as u16 - u16::from(b'0'))),
-            );
-            i += 6; // skip the whole "(dddd)" group
+    let mut rest = s;
+    while let Some((before, group)) = rest.split_once('(') {
+        out.push_str(before);
+        // "(dddd)" exactly: 4 ASCII digits, then ')'.
+        let year = group
+            .get(..4)
+            .filter(|y| y.bytes().all(|b| b.is_ascii_digit()) && group[4..].starts_with(')'));
+        if let Some(year) = year {
+            years.extend(year.parse::<u16>());
+            rest = &group[5..];
         } else {
-            out.push(chars[i]);
-            i += 1;
+            out.push('(');
+            rest = group;
         }
     }
+    out.push_str(rest);
     (out, years)
 }
 
@@ -711,40 +682,24 @@ fn clean_label(label: &str, peel_season: bool) -> String {
     // Strip only END-anchored suffixes, never embedded; repeat to peel groups.
     let lower = s.to_lowercase();
     let mut clipped = lower.as_str();
-    loop {
+    let title = loop {
         // Trim trailing whitespace AND non-alphanumeric junk (™/®, punctuation)
         // before testing the END-anchor: retail labels carry such trailing
         // chars ("Ultra HD™"), and whitespace-only trimming left it un-anchored.
         let trimmed = clipped.trim_end_matches(|c: char| !c.is_alphanumeric());
-        let mut next: Option<&str> = None;
-        for suffix in &suffixes {
-            if let Some(pos) = trimmed.rfind(suffix)
-                && pos + suffix.len() == trimmed.len()
-            {
-                next = Some(&trimmed[..pos]);
-                break;
-            }
-        }
         // Also peel a trailing season marker ("Season 5") so a series disc
         // resolves to the base show title, only when no format suffix
         // matched this round — the two peels interleave across the loop.
-        if next.is_none() {
-            next = peel_season
-                .then(|| strip_trailing_season(trimmed))
-                .flatten()
-                .or_else(|| strip_trailing_disc(trimmed));
-        }
+        let next = (suffixes.iter().find_map(|s| trimmed.strip_suffix(*s)))
+            .or_else(|| strip_trailing_season(trimmed).filter(|_| peel_season))
+            .or_else(|| strip_trailing_disc(trimmed));
         match next {
             Some(rest) => clipped = rest,
-            None => {
-                clipped = trimmed;
-                break;
-            }
+            None => break trimmed,
         }
-    }
-    let trimmed = clipped.trim();
+    };
 
-    trimmed
+    title
         .split_whitespace()
         .map(|w| {
             let mut chars = w.chars();
@@ -774,27 +729,32 @@ fn strip_trailing_disc(s: &str) -> Option<&str> {
     strip_trailing_word_number(s, DISC_WORDS)
 }
 
+// What separates the words of a label.
+const SEPARATORS: [char; 5] = [' ', '_', '-', '.', ':'];
+
+// The leading run of `s` whose characters are all `of`, and the rest.
+fn leading(s: &str, of: impl Fn(char) -> bool) -> (&str, &str) {
+    s.split_at(s.find(|c: char| !of(c)).unwrap_or(s.len()))
+}
+
+fn leading_digits(s: &str) -> (&str, &str) {
+    leading(s, |c| c.is_ascii_digit())
+}
+
 // A season or disc number: 1 to 99.
 fn in_range(digits: &str) -> Option<u16> {
     digits.parse().ok().filter(|n| (1..=99).contains(n))
 }
 
 fn strip_trailing_word_number<'a>(s: &'a str, words: &[&str]) -> Option<&'a str> {
-    let digits_start = s.trim_end_matches(|c: char| c.is_ascii_digit());
-    if digits_start.len() == s.len() || in_range(&s[digits_start.len()..]).is_none() {
-        return None; // no trailing digits, or out of range
-    }
-    let head = digits_start.trim_end(); // strip the space(s) before the number
-    for word in words {
-        if let Some(pos) = head.rfind(word)
-            && pos + word.len() == head.len()
-            // Must be a whole word: start of string or a non-alphanumeric before it.
-            && (pos == 0 || !head[..pos].ends_with(|c: char| c.is_alphanumeric()))
-        {
-            return Some(head[..pos].trim_end());
-        }
-    }
-    None
+    let head = s.trim_end_matches(|c: char| c.is_ascii_digit());
+    in_range(&s[head.len()..])?; // no trailing digits, or out of range
+    let head = head.trim_end(); // strip the space(s) before the number
+    words.iter().find_map(|word| {
+        let rest = head.strip_suffix(*word)?;
+        // Must be a whole word: start of string or a non-alphanumeric before it.
+        (!rest.ends_with(char::is_alphanumeric)).then(|| rest.trim_end())
+    })
 }
 
 /// Parse a TV season number from a disc `label`: "Longacre Season 5 Disc 2"
@@ -818,7 +778,7 @@ pub fn disc_from_label(label: &str) -> Option<u16> {
         .or_else(|| joined_season_disc(label).and_then(|(_, disc)| disc))
         .or_else(|| {
             label
-                .split([' ', '_', '-', '.', ':'])
+                .split(SEPARATORS)
                 .filter(|tok| !CAPACITY_CODES.contains(&tok.to_lowercase().as_str()))
                 .find_map(|tok| compact_token_number(tok, DISC_PREFIXES))
         })
@@ -831,12 +791,12 @@ const CAPACITY_CODES: &[&str] = &["bd25", "bd50", "bd66"];
 
 // The season and disc that one token joins: "S2D3", "S01D02", "SEASON2DISC3". "S2BD50" has no disc.
 fn joined_season_disc(label: &str) -> Option<(u16, Option<u16>)> {
-    label.split([' ', '_', '-', '.', ':']).find_map(|tok| {
+    label.split(SEPARATORS).find_map(|tok| {
         let low = tok.to_lowercase();
         let rest = (SEASON_WORDS.iter().find_map(|word| low.strip_prefix(word)))
             .or_else(|| low.strip_prefix('s'))?;
-        let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-        let season = in_range(&rest[..rest.len() - tail.len()])?;
+        let (season, tail) = leading_digits(rest);
+        let season = in_range(season)?;
         let disc = compact_token_number(tail, DISC_PREFIXES)?;
         Some((season, (!CAPACITY_CODES.contains(&tail)).then_some(disc)))
     })
@@ -854,12 +814,8 @@ fn number_after_word(s: &str, words: &[&str]) -> Option<u16> {
             let head = &low[..pos];
             let joined = &head[head.trim_end_matches(char::is_alphanumeric).len()..];
             let compound = matches!(joined, "off" | "post" | "pre" | "mid");
-            let digits: String = low[pos + word.len()..]
-                .trim_start_matches([' ', '_', '-', '.', ':'])
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if !compound && let Some(n) = in_range(&digits) {
+            let after = low[pos + word.len()..].trim_start_matches(SEPARATORS);
+            if !compound && let Some(n) = in_range(leading_digits(after).0) {
                 return Some(n);
             }
             from = pos + word.len();
@@ -870,19 +826,14 @@ fn number_after_word(s: &str, words: &[&str]) -> Option<u16> {
 
 /// A compact standalone token `<prefix><digits>` — "S3", "D2", "BD1", "DISC1".
 fn compact_token_number(s: &str, prefixes: &[&str]) -> Option<u16> {
-    for tok in s.split([' ', '_', '-', '.', ':']) {
+    s.split(SEPARATORS).find_map(|tok| {
         let low = tok.to_lowercase();
-        for pfx in prefixes {
-            if let Some(rest) = low.strip_prefix(pfx)
-                && !rest.is_empty()
-                && rest.chars().all(|c| c.is_ascii_digit())
-                && let Some(n) = in_range(rest)
-            {
-                return Some(n);
-            }
-        }
-    }
-    None
+        let number = |pfx: &&str| {
+            let rest = low.strip_prefix(*pfx)?;
+            in_range(rest).filter(|_| rest.bytes().all(|b| b.is_ascii_digit()))
+        };
+        prefixes.iter().find_map(number)
+    })
 }
 
 // Edition / release qualifiers that annotate a cut but are not part of the
@@ -955,8 +906,7 @@ fn is_part_word(word: &str) -> bool {
 // Whether digits run onto a title word are its number, by what follows them: nothing,
 // punctuation, a packaging code or a disc number. In "4K" and "3D" they belong to a format.
 fn ends_number(number: &str, after: &str) -> bool {
-    let rest = after.trim_start_matches(char::is_alphabetic);
-    let letters = &after[..after.len() - rest.len()];
+    let (letters, rest) = leading(after, char::is_alphabetic);
     letters.is_empty()
         || is_code_word(letters)
         // The first half of "Blu-ray" and "Ultra HD".
@@ -970,11 +920,8 @@ fn ends_number(number: &str, after: &str) -> bool {
 // and whether the number is certain: in "STORY4K" it is not.
 fn joined_number(tok: &str) -> Option<(&str, &str, bool)> {
     let tok = tok.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let rest = tok.trim_start_matches(char::is_alphabetic);
-    let word = &tok[..tok.len() - rest.len()];
-    let digits = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let after = digits.trim_start_matches(|c: char| c.is_ascii_digit());
-    let number = &digits[..digits.len() - after.len()];
+    let (word, rest) = leading(tok, char::is_alphabetic);
+    let (number, after) = leading_digits(rest.trim_start_matches(|c: char| !c.is_alphanumeric()));
     let certain = is_part_word(word)
         || SEASON_WORDS.contains(&word.to_lowercase().as_str())
         || ends_number(number, after);
@@ -990,8 +937,7 @@ fn starts_with_title_number(tok: &str) -> bool {
         return false;
     }
     let word = tok.trim_start_matches(|c: char| !c.is_alphabetic());
-    let after = word.trim_start_matches(char::is_alphabetic);
-    let letters = &word[..word.len() - after.len()];
+    let (letters, after) = leading(word, char::is_alphabetic);
     let digit_next = after.starts_with(|c: char| c.is_ascii_digit());
     let packaging = match letters.to_lowercase().as_str() {
         "" | "bit" | "ch" | "fps" | "gb" | "hz" => true,
@@ -1009,19 +955,13 @@ fn starts_with_title_number(tok: &str) -> bool {
 
 // "50TH ANNIVERSARY", "2ND EDITION", or a bare round "75TH": the number is the edition's.
 fn is_edition_number(tok: &str, next: Option<&&str>) -> bool {
-    let low = tok
-        .trim_matches(|c: char| !c.is_alphanumeric())
-        .to_lowercase();
-    let suffix = low.trim_start_matches(|c: char| c.is_ascii_digit());
-    let Ok(n) = low[..low.len() - suffix.len()].parse::<u32>() else {
+    let low = bare(tok).to_lowercase();
+    let (number, suffix) = leading_digits(&low);
+    let Ok(n) = number.parse::<u32>() else {
         return false;
     };
-    let named = next.is_some_and(|w| {
-        let w = w
-            .trim_matches(|c: char| !c.is_alphanumeric())
-            .to_lowercase();
-        matches!(w.as_str(), "anniversary" | "edition")
-    });
+    let named =
+        next.is_some_and(|w| ["anniversary", "edition"].contains(&bare(w).to_lowercase().as_str()));
     match suffix {
         "th" => named || (n >= 10 && n % 5 == 0),
         "st" | "nd" | "rd" => named,
@@ -1033,15 +973,9 @@ fn is_edition_number(tok: &str, next: Option<&&str>) -> bool {
 // obvious codes — but NEVER a bare number or roman numeral, which are sequel markers ("Alien
 // 3", "Rocky II").
 fn is_known_junk(tok: &str) -> bool {
-    if tok.is_empty() {
-        return false;
-    }
-    // Sequel markers are meaningful — never peel.
-    if tok.chars().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
     let low = tok.to_lowercase();
-    if is_roman_numeral(&low) {
+    // Sequel markers are meaningful — never peel. (An empty token is none of the words either.)
+    if tok.chars().all(|c| c.is_ascii_digit()) || is_roman_numeral(&low) {
         return false;
     }
     if EDITION_WORDS.contains(&low.replace(APOSTROPHES, "").as_str())
@@ -1237,11 +1171,7 @@ fn season_episodes_with(tv_id: u64, season: u16, client: &Client) -> Vec<Episode
     if client.api_key.is_empty() || tv_id == 0 {
         return Vec::new();
     }
-    let url = format!(
-        "{}/3/tv/{tv_id}/season/{season}?api_key={}",
-        api_base(),
-        urlencoded(client.api_key)
-    );
+    let url = api_url(&format!("tv/{tv_id}/season/{season}"), client.api_key);
     let reply = fetch_url_checked(&url, &format!("TV {tv_id} season {season}"), client);
     shaped(reply, client, |json| json["episodes"].is_array())
         .map(|json| parse_episodes(&json))

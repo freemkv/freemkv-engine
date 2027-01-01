@@ -1678,11 +1678,16 @@ fn a_real_mux_reports_its_output_opening_to_the_watch() {
     let opened = crate::open_image_with(&iso, OpenImageOptions::known(set.unwrap())).unwrap();
     let out = dir.path().join("t.mkv");
     let dest = format!("mkv://{}", out.display());
-    let watch = OpenedWatch::new(&crate::NoopSink, &dest);
+    let watch = OpenedWatch::new(&dest);
+    let note = |e: &Event<'_>| watch.note(e);
+    let sink = Tap {
+        event: Some(&note),
+        ..Tap::over(&crate::NoopSink)
+    };
     assert!(watch.opened.get().is_none());
     let selection = libfreemkv::StreamSelection::default();
     let mux = mux_options(false);
-    let r = mux_opened_title(&opened, &opened.keys, 0, selection, &dest, &mux, &watch);
+    let r = mux_opened_title(&opened, &opened.keys, 0, selection, &dest, &mux, &sink);
     assert!(r.unwrap().completed);
     let file = file_id(&out);
     assert!(file.is_some());
