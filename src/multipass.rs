@@ -969,6 +969,65 @@ fn wedged_result(
     }
 }
 
+// A pass's reader that notes whether its last read failed with an OS error: the image and the
+// mapfile fail with `IoError` too, and only this tells the drive's apart.
+struct DriveReads<'a> {
+    inner: &'a mut dyn libfreemkv::SectorSource,
+    io_failed: bool,
+}
+
+impl DriveReads<'_> {
+    fn noted(&mut self, r: crate::Result<usize>) -> crate::Result<usize> {
+        self.io_failed = matches!(r, Err(libfreemkv::Error::IoError { .. }));
+        r
+    }
+}
+
+impl libfreemkv::SectorSource for DriveReads<'_> {
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity_sectors()
+    }
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::Result<usize> {
+        let r = self.inner.read_sectors(lba, count, buf, recovery);
+        self.noted(r)
+    }
+    fn read_sectors_fua(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+        fua: bool,
+    ) -> crate::Result<usize> {
+        let r = self.inner.read_sectors_fua(lba, count, buf, recovery, fua);
+        self.noted(r)
+    }
+    fn set_speed(&mut self, kbs: u16) {
+        self.inner.set_speed(kbs)
+    }
+    fn set_unit_base(&mut self, lba: u32) {
+        self.inner.set_unit_base(lba)
+    }
+    fn unmapped_stream_files(&self) -> &[libfreemkv::sector::bus_removal::UnmappedStreamFile] {
+        self.inner.unmapped_stream_files()
+    }
+    fn random_access(&self) -> bool {
+        self.inner.random_access()
+    }
+}
+
+// Whether `e` is a transport fault of the drive. `io_failed`: its last read failed with an OS
+// error; otherwise an `IoError` is the image's or the mapfile's.
+fn is_drive_fault(e: &libfreemkv::Error, io_failed: bool) -> bool {
+    e.is_scsi_transport_failure() && (io_failed || !matches!(e, libfreemkv::Error::IoError { .. }))
+}
+
 // Whether `e` says the output stopped taking data: its mapfile is not read or written again.
 fn output_hung(e: &libfreemkv::Error) -> bool {
     use libfreemkv::Error as E;
@@ -1069,10 +1128,17 @@ pub(crate) fn recover(
         let before = map_file();
         let mut attempt = 0u32;
         let mut last_err = None;
+        // A Stop while the host was recovering the drive ends the run as a Stop.
+        let failed = |e: libfreemkv::Error| match halt.is_cancelled() {
+            true => libfreemkv::Error::Halted,
+            false => e,
+        };
         let sr = loop {
             attempt += 1;
             if attempt > opts.max_sweep_attempts.max(1) {
-                return Err(last_err.unwrap_or(libfreemkv::Error::SourceTerminated));
+                return Err(failed(
+                    last_err.unwrap_or(libfreemkv::Error::SourceTerminated),
+                ));
             }
             let bridge = ProgressBridge::new(sink);
             let sweep_opts = SweepOptions {
@@ -1084,19 +1150,25 @@ pub(crate) fn recover(
                 halt: None,
                 keys: job.keys.clone(),
             };
-            match crate::recovery::sweep_titled(
+            let mut reads = DriveReads {
+                inner: host.reader(),
+                io_failed: false,
+            };
+            let swept = crate::recovery::sweep_titled(
                 disc,
-                host.reader(),
+                &mut reads,
                 iso_path,
                 &sweep_opts,
                 scope.clone(),
                 halt,
                 main_title,
-            ) {
+            );
+            let io_failed = reads.io_failed;
+            match swept {
                 Ok(sr) => break sr,
-                Err(e) if e.is_scsi_transport_failure() && !halt.is_cancelled() => {
+                Err(e) if is_drive_fault(&e, io_failed) && !halt.is_cancelled() => {
                     if !host.recover_transport(attempt, &e) {
-                        return Err(e);
+                        return Err(failed(e));
                     }
                     last_err = Some(e);
                 }
@@ -1186,15 +1258,21 @@ pub(crate) fn recover(
                 keys: job.keys.clone(),
                 ..PatchOptions::for_patch_pass(pass_should_decrypt(job.raw), Some(&bridge), None)
             };
-            let pr = match crate::recovery::patch_titled(
+            let mut reads = DriveReads {
+                inner: host.reader(),
+                io_failed: false,
+            };
+            let patched = crate::recovery::patch_titled(
                 disc,
-                host.reader(),
+                &mut reads,
                 iso_path,
                 &patch_opts,
                 halt,
                 main_title,
                 scope.as_deref(),
-            ) {
+            );
+            let io_failed = reads.io_failed;
+            let pr = match patched {
                 Ok(pr) => pr,
                 // A Stop while the pass was being set up: it read nothing, the image resumes.
                 Err(libfreemkv::Error::Halted) if halt.is_cancelled() => {
@@ -1203,13 +1281,11 @@ pub(crate) fn recover(
                     break;
                 }
                 // No bus or no disc as the pass was set up: the drive's fault, not damage.
-                // `IoError` is left out: it is the image's or the map's, not the drive's.
                 Err(e)
                     if opts.on_patch_failure == OnPatchFailure::Finish
                         && opts.after_wedge == AfterWedge::Stop
                         && !halt.is_cancelled()
-                        && !matches!(e, libfreemkv::Error::IoError { .. })
-                        && (e.is_scsi_transport_failure()
+                        && (is_drive_fault(&e, io_failed)
                             || crate::recovery::medium_absent(&e)) =>
                 {
                     milestone(sink, RecoveryEvent::PatchFailed { pass, error: &e });
@@ -1559,7 +1635,9 @@ fn single_pass(
     // the aggregate `bad_sector_count` forbids): every un-halted route has read all it
     // covers (the disc, or its scope), so what is pending is retryable damage.
     let missing = match scope {
-        Some(_) => titles_missing(disc, job, &disc.mapfile_for(iso_path)),
+        // A stopped pass is not complete whatever its map says, and its output may hang.
+        Some(_) if !cr.halted => titles_missing(disc, job, &disc.mapfile_for(iso_path)),
+        Some(_) => None,
         None => Some(0),
     };
     let bad_sectors = match bad_sector_count(cr.bytes_unreadable, cr.bytes_pending) {

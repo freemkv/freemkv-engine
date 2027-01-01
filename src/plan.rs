@@ -746,7 +746,8 @@ fn scoped_pass(
             p.bytes_recovered_this_pass,
             p.halted,
         );
-        copy.complete &= crate::multipass::titles_missing(disc, job, &map_path) == Some(0);
+        copy.complete =
+            copy.complete && crate::multipass::titles_missing(disc, job, &map_path) == Some(0);
         return Ok(copy);
     }
     let opts = crate::SweepOptions {
@@ -760,7 +761,8 @@ fn scoped_pass(
     };
     let mut copy =
         crate::recovery::sweep_titled(disc, reader, path, &opts, Some(scope), eh, main_title)?;
-    copy.complete &= crate::multipass::titles_missing(disc, job, &map_path) == Some(0);
+    copy.complete =
+        copy.complete && crate::multipass::titles_missing(disc, job, &map_path) == Some(0);
     Ok(copy)
 }
 
