@@ -123,7 +123,7 @@ impl Sink for UiSink {
     fn progress(&self, p: &Progress) {
         // Called frequently. Marshal to the UI thread; keep cheap.
         // p.pass: "sweep" | "patch-scrape" | "patch-trim" | "mux" | "sync"
-        //        | "verify" | "copy" (remux)  — stable keys you localize,
+        //        | "verify" | "copy" (remux) | "extract" (a folder)  — stable keys you localize,
         // p.bytes_done/bytes_total, p.sectors_bad,
         // p.speed_bps, p.eta_secs  ← all DERIVED BY THE ENGINE.
     }
@@ -196,7 +196,7 @@ let mut job = Job::new("iso:///path/to/disc.iso", "/output/dir")
     .with_mode(RipMode::Multi)      // Single = one pass; Multi = sweep+patch+abort-gate
     .with_selection(Selection::MainMovie);
     // MainMovie | All | Longest | Titles(vec![0,2]) | Episodes (a TV disc's episode set)
-job.raw = true;                     // Multi requires raw (see preflight below)
+job.raw = true;                     // keep the image as ciphertext; the mux decrypts it. false decrypts it here
 // Also: .with_audio / .with_subtitles / .with_streams (StreamChoice) and .with_keys.
 // The loss tolerance lives on MultipassOpts, not the Job.
 ```
@@ -219,11 +219,11 @@ match preflight(&disc, &job) {
     Preflight::Blocked(reasons) => {
         for r in &reasons {
             // r.key is a STABLE identifier you localize (never English).
-            // The COMPLETE set the engine emits — map all seven, or a
+            // The COMPLETE set the engine emits — map all eight, or a
             // blocked Start renders with no explanation:
             //   "no-titles" | "empty-selection" | "title-out-of-range"
             //   | "language-unmatched" | "unknown-language" | "encrypted-no-key"
-            //   | "selection-review-required"
+            //   | "selection-review-required" | "stream-index-out-of-range"
             // "stream-index-out-of-range": detail is one-based title:class:requested:count;
             // "unknown-language": a requested tag names no language;
             // r.detail is the tag as given.
@@ -259,7 +259,7 @@ Two entry points, matching the two rip modes:
 // Single pass (RipMode::Single): one read, no retries.
 let copy_result = recover_to_iso(&disc, &mut *reader, iso_path, &job, &sink)?;
 
-// Multipass (RipMode::Multi, job.raw): sweep -> N patch passes -> abort-on-loss gate.
+// Multipass (RipMode::Multi): sweep -> N patch passes -> abort-on-loss gate.
 let mp: MultipassResult = multipass_rip(
     &disc, &mut *reader, iso_path, &job,
     &MultipassOpts {
@@ -328,6 +328,7 @@ E6022 for a staged image. Before muxing titles from an image, call
 `ensure_titles_staged(path, &disc, &indices)`: it returns E6022 when the image
 does not hold every sector of those titles: outside a staged image's scope, or
 never read (a stopped rip).
+A title run of `run()`/`run_with()` and `remux_iso*` make this check themselves.
 
 `reader` is a `&mut dyn libfreemkv::SectorSource`; the scan hands back a
 `Box<dyn SectorSource>`, so reborrow it through the box: `&mut *reader`.

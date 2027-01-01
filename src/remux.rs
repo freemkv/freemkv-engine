@@ -35,8 +35,9 @@ pub fn mux_options(raw: bool) -> libfreemkv::MuxOptions {
     mux_options_batched(raw, DEFAULT_MUX_BATCH_SECTORS)
 }
 
-/// [`mux_options`] reading an image `batch_sectors` at a time (rounded down to whole AACS
-/// units, at least one): the knob for a front end trading read-buffer RAM for batch size.
+/// [`mux_options`] reading an ISO `batch_sectors` at a time (rounded down to whole AACS
+/// units, at least one), to trade read-buffer RAM for batch size. A `dir://` folder always
+/// reads libfreemkv's own batch.
 pub fn mux_options_batched(raw: bool, batch_sectors: u16) -> libfreemkv::MuxOptions {
     libfreemkv::MuxOptions {
         skip_errors: false,

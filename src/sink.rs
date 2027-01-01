@@ -44,10 +44,10 @@ pub struct Progress {
     /// Throughput in bytes/sec, engine-smoothed (not an instant raw delta —
     /// see the struct doc). 0 until measurable.
     pub speed_bps: u64,
-    /// Estimated seconds remaining for the current operation, engine-computed.
-    /// `None` until a rate is measurable (the first tick), on a stall, and when
-    /// nothing is left. For the first 10 s of a pass it follows `speed_bps`,
-    /// then the pass's running average.
+    /// Estimated seconds remaining for the current operation, engine-computed. `None` until
+    /// a rate is measurable (the first tick) and when nothing is left. For the first 10 s it
+    /// follows `speed_bps`, then the pass's running average, so it stays `Some` through a
+    /// later stall: show a stall from `speed_bps == 0`.
     pub eta_secs: Option<u64>,
 }
 
@@ -62,8 +62,8 @@ pub enum Event<'a> {
     Phase { name: &'static str },
     /// Title `idx` (0-based) starts muxing into `dest` (a sink URL).
     TitleStart { idx: usize, dest: &'a str },
-    /// Title `idx` finished muxing: the outcome (`completed = false` on a stop)
-    /// or the error it failed with.
+    /// Title `idx` ended: the outcome of a completed mux, or the error it failed with. A
+    /// Stop is an error too (`Halted`), never an outcome with `completed = false`.
     TitleDone {
         idx: usize,
         dest: &'a str,
@@ -171,16 +171,16 @@ pub enum RecoveryEvent<'a> {
 
 /// The engine→front-end seam. One trait, implemented once per front-end.
 ///
-/// Every method has a default no-op so a front-end can implement only what it
-/// renders. The engine calls these from the rip thread; a UI-thread front-end
-/// is responsible for marshalling.
+/// Every method has a default no-op so a front-end can implement only what it renders. The
+/// engine calls these from the rip thread and from its own watcher threads, sometimes at
+/// once: keep no per-thread state, and marshal to a UI thread yourself.
 pub trait Sink: Send + Sync {
     /// A diagnostic line. Replaces every `eprintln!`/log call the orchestration
     /// used to make directly.
     fn log(&self, _level: Level, _msg: &str) {}
 
-    /// A title's structure became known (during scan). Lets a UI populate its
-    /// tree incrementally rather than waiting for the whole scan.
+    /// The title a remux is about to mux. No scan calls this: fill a title tree from
+    /// `disc.titles`.
     fn title_opened(&self, _title: &libfreemkv::DiscTitle) {}
 
     /// A progress tick. Called frequently; keep the impl cheap.

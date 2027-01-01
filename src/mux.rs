@@ -175,8 +175,8 @@ pub(crate) fn error_data(e: &std::io::Error) -> String {
 
 /// Drive the multi-title rip loop. `mux_one(idx) -> io::Result<()>` muxes a
 /// single title; injecting it keeps the loop's control flow unit-testable
-/// without a real ISO. Production passes [`mux_title`] (or the consumer's
-/// own single-title mux). Self-contained — no `Disc` needed.
+/// without a real ISO. A consumer passes [`mux_title`] or its own; [`crate::mux_image_titles`]
+/// passes one that muxes an ISO title without a rescan.
 ///
 /// Fails fast on a disc-level key error, treats cancel as a full stop, and skips skippable
 /// stubs only on a non-feature title in a multi-title, non-explicit rip (fatal otherwise).
@@ -374,14 +374,13 @@ where
     RipOutcome::Ok { titles_written }
 }
 
-/// Mux a single title from a source URL to `dest`, driving
-/// `libfreemkv::mux_url` and reporting through the engine [`Sink`].
+/// Mux a single title from a source URL to `dest`, driving `libfreemkv::mux_url` and
+/// reporting through the engine [`Sink`]: its write progress is [`Sink::progress`], and
+/// [`Sink::should_cancel`] stops the mux.
 ///
-/// Bridges the run's [`libfreemkv::Ctx`] onto the Sink:
-/// - its events' write progress → `Sink::progress` (via a channel + a scoped watcher
-///   thread, because the `Ctx` holds an `Arc<dyn Events>` that cannot borrow the Sink).
-/// - `Sink::should_cancel()` → the `Ctx`'s halt (the watcher cancels it), so a UI
-///   Cancel / Ctrl-C stops the pump exactly as today.
+/// `input_opts` decides what is read: its `selection` always (`mux_opts.selection` is not
+/// used) and its `title_index` when set, else `mux_opts.title_index`. The title is raw when
+/// either asks for it.
 pub fn mux_title(
     source_url: &str,
     dest: &str,

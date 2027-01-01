@@ -11,8 +11,8 @@ use crate::streams::SubtitleFilter;
 /// Which recovery strategy the rip uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RipMode {
-    /// One pass, disc→MKV, no retries. Fast; accepts whatever the first read
-    /// returns. (Maps to autorip/CLI `rip_mode = "single"`.)
+    /// One pass, no retries. [`crate::recover_to_iso`] stops at the first read error. (Maps
+    /// to autorip/CLI `rip_mode = "single"`.)
     #[default]
     Single,
     /// Sweep + targeted patch passes over an ISO intermediate, with an

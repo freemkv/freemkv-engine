@@ -10,7 +10,7 @@ pub struct DriveCapture {
     pub inquiry: Vec<u8>,
     /// Raw GET_CONFIG 010C response
     pub gc_010c: Vec<u8>,
-    /// GET_CONFIG feature responses: (feature_code, feature_name, data)
+    /// GET_CONFIG feature responses, one per feature the drive reported.
     pub features: Vec<CapturedFeature>,
     /// REPORT_KEY RPC state
     pub rpc_state: Option<Vec<u8>>,
