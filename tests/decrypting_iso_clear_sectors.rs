@@ -1097,3 +1097,89 @@ fn a_recovery_reports_its_blanked_units_once() {
     assert!(!r.complete && !r.aborted_for_loss && !r.halted, "{r:?}");
     assert!(r.severity != freemkv_engine::DamageSeverity::Clean, "{r:?}");
 }
+
+/// A swept image of `fx` with one unit blanked, and one good clear sector marked damaged again.
+fn blanked_with_a_bad_sector(
+    tmp: &tempfile::TempDir,
+    fx: &Fixture,
+    d: &Disc,
+) -> std::path::PathBuf {
+    let (iso, r) = sweep_to(tmp, d, &mut MemDisc::new(&fx.source));
+    r.expect("an unopenable unit is blanked, never a stop");
+    let mut map = Mapfile::load(&freemkv_engine::mapfile_path_for(&iso)).unwrap();
+    let at = POISONED_BLOCK_LBA as u64 * SECTOR as u64;
+    map.record(at, SECTOR as u64, SectorStatus::NonTrimmed)
+        .unwrap();
+    map.flush().unwrap();
+    iso
+}
+
+/// A patch pass that reads no blanked unit still leaves the copy incomplete.
+#[test]
+fn a_copy_that_patches_an_image_with_a_blanked_unit_is_not_complete() {
+    let mut fx = bd(None);
+    fx.encrypt_units(ORPHAN, &FOREIGN_KEY, false, 0..1);
+    let d = multi_cps_disc(&fx);
+    let tmp = tempfile::tempdir().unwrap();
+    let iso = blanked_with_a_bad_sector(&tmp, &fx, &d);
+    let r = copy_again(&fx, &d, &iso, true).expect("a finished image");
+    assert_eq!(r.recovered_this_pass, SECTOR as u64, "{r:?}");
+    assert_eq!(r.bytes_pending, 0, "{r:?}");
+    assert_eq!(r.bytes_unreadable, 0, "{r:?}");
+    assert!(!r.complete, "{r:?}");
+}
+
+#[test]
+fn a_recovery_with_a_retry_pass_reports_its_blanked_units_once() {
+    let mut fx = bd(None);
+    fx.encrypt_units(ORPHAN, &FOREIGN_KEY, false, 0..1);
+    let d = multi_cps_disc(&fx);
+    let tmp = tempfile::tempdir().unwrap();
+    let iso = blanked_with_a_bad_sector(&tmp, &fx, &d);
+    let mut job = Job::new("disc:///dev/null", iso.to_string_lossy());
+    job.keys = Some(keyed(&d, &mut MemDisc::new(&fx.source)).expect("the set resolves"));
+    let opts = MultipassOpts {
+        max_passes: 2,
+        is_iso_output: true,
+        ..Default::default()
+    };
+    let sink = Lines::default();
+    let mut reader = MemDisc::new(&fx.source);
+    let r =
+        freemkv_engine::multipass_rip(&d, &mut reader, &iso, &job, &opts, &sink).expect("a rip");
+    assert_eq!(r.passes, 2, "{r:?}");
+    let lines = sink.0.lock().unwrap();
+    let said = lines
+        .iter()
+        .filter(|(level, line)| *level == Level::Warn && line.contains("could not be decrypted"))
+        .count();
+    assert_eq!(said, 1, "{lines:?}");
+}
+
+#[test]
+fn a_single_pass_scores_its_blanked_units() {
+    let mut fx = bd(None);
+    fx.encrypt_units(ORPHAN, &FOREIGN_KEY, false, 0..1);
+    let d = multi_cps_disc(&fx);
+    let tmp = tempfile::tempdir().unwrap();
+    let iso = tmp.path().join("single.iso");
+    let mut job = Job::new("disc:///dev/null", iso.to_string_lossy());
+    job.keys = Some(keyed(&d, &mut MemDisc::new(&fx.source)).expect("the set resolves"));
+    let opts = MultipassOpts {
+        max_passes: 0,
+        is_iso_output: true,
+        ..Default::default()
+    };
+    let sink = Lines::default();
+    let mut reader = MemDisc::new(&fx.source);
+    let r =
+        freemkv_engine::multipass_rip(&d, &mut reader, &iso, &job, &opts, &sink).expect("a rip");
+    assert_eq!(
+        r.severity,
+        freemkv_engine::DamageSeverity::Cosmetic,
+        "{r:?}"
+    );
+    assert!(r.main_lost_ms.is_nan(), "{r:?}");
+    assert!(!r.complete && !r.halted, "{r:?}");
+    assert!(r.unreadable_bytes == 0 && r.pending_bytes == 0, "{r:?}");
+}
