@@ -26,7 +26,7 @@ const MAX_WINDOW_SECS: f64 = 60.0;
 const ETA_WARMUP_SECS: f64 = 10.0;
 
 // Sanity cap in MiB/s: real optical drives top out at ~70-140 MB/s, so >=1 GiB/s is a
-// measurement artefact (clock jitter, mapfile replay) to drop rather than display.
+// measurement artefact (clock jitter, mapfile replay); such a rate is shown as the cap.
 const MAX_PLAUSIBLE_MBS: f64 = 1024.0;
 
 // The same cap for a pass between files: above any one NVMe drive (PCIe 5.0 x4 carries under

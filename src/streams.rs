@@ -453,7 +453,7 @@ impl Wanted {
     }
 
     /// Does this side keep a stream tagged `lang`? An untagged stream is `und`; an
-    /// unresolvable tag can only be kept by `All`.
+    /// unresolvable tag matches no language, so only `All` or the stream's index keeps it.
     fn keeps(&self, lang: &str, index: usize) -> bool {
         match self {
             Wanted::All => true,

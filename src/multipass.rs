@@ -420,7 +420,7 @@ pub fn classify_damage(bad_sectors: u64, lost_ms: f64) -> crate::DamageSeverity 
     Cosmetic
 }
 
-// The damage tiers' thresholds (documented on `DamageSeverity`).
+// The damage tiers' thresholds. `DamageSeverity`'s docs state them too: change both.
 const SERIOUS_SECTORS: u64 = 500;
 const SERIOUS_LOST_MS: f64 = 30_000.0;
 const MODERATE_SECTORS: u64 = 51;
@@ -703,8 +703,9 @@ pub struct MultipassResult {
     /// their own extents, even on an ISO rip. A title missing its size or duration is timed at an
     /// estimated rate ([`title_bytes_per_sec`]). NaN when the loss cannot be timed: a damaged
     /// title with no extents (see [`Self::lost_bytes`]), an unreadable damage record, a run that
-    /// stopped before the verdict, or no loss but units that could not be decrypted (their places
-    /// are not recorded). Beside other loss those units are not in this figure.
+    /// stopped before the verdict, a single pass (`max_passes` 0) with damage anywhere in what it
+    /// covers, or no loss but units that could not be decrypted (their places are not recorded).
+    /// Beside other loss those units are not in this figure.
     pub main_lost_ms: f64,
     /// Damaged bytes the loss verdict counted ([`LossVerdict::lost_bytes`]): the whole
     /// disc for an ISO, the ripped titles' otherwise. The loss when `main_lost_ms` is NaN, but

@@ -79,7 +79,8 @@ impl<'a> Client<'a> {
         self.problem().map_or(Ok(()), Err)
     }
     /// Why a request of the last call failed; `None` when TMDB answered them all, so an
-    /// empty result really is "no match".
+    /// empty result really is "no match". With an empty API key only [`Self::check_key`] asks
+    /// TMDB: the other calls return nothing found and leave this `None`.
     pub fn problem(&self) -> Option<Problem> {
         self.problem.get()
     }
@@ -117,14 +118,17 @@ fn fetch_poster(url: &str) -> Option<Vec<u8>> {
 }
 
 /// Identify a disc label without a front-end diagnostic sink.
+/// With an empty `api_key` nothing is asked and nothing is found.
 pub fn lookup(label: &str, api_key: &str) -> Result<Option<TmdbResult>, LookupFailed> {
     Client::new(api_key, &crate::NoopSink).lookup(label)
 }
 /// Search naming candidates without a front-end diagnostic sink.
+/// With an empty `api_key` nothing is asked and nothing is found.
 pub fn search(query: &str, api_key: &str, limit: usize) -> Vec<TmdbResult> {
     Client::new(api_key, &crate::NoopSink).search(query, limit)
 }
 /// Fetch episode names and numbers without a front-end diagnostic sink.
+/// With an empty `api_key` nothing is asked and nothing is found.
 pub fn season_episodes(tv_id: u64, season: u16, api_key: &str) -> Vec<Episode> {
     Client::new(api_key, &crate::NoopSink).season_episodes(tv_id, season)
 }

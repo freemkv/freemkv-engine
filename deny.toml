@@ -37,6 +37,6 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 # The freemkv siblings are first-party git-tag deps; allow git sources from
-# our own org only (CI resolves them as git, not the local path override).
+# our own org only. (CI patches them to sibling paths, see [bans].)
 [sources.allow-org]
 github = ["freemkv"]

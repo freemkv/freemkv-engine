@@ -204,9 +204,9 @@ fn settle(
     Err(super::pass_failure(e, finish_result, consumer_failed))
 }
 
-// Final summary from [`Sink::close`] on a clean drain: the final mapfile
-// stats. A `sync_all` failure on a regular file short-circuits `close` with
-// an `Err` before this is built, so it never carries a fsync-error field.
+// Final summary from [`Sink::close`] on a clean drain: the final mapfile stats. A failed
+// sync of an output that must sync ([`super::output_must_sync`]) ends `close` with an `Err`
+// before this is built, so it never carries a fsync-error field.
 pub(super) struct PatchSummary {
     pub stats: MapStats,
 }
@@ -448,9 +448,9 @@ pub(super) fn compute_initial_state(
         bad_ranges = mapfile::intersect(&bad_ranges, scope);
     }
     let work_total: u64 = bad_ranges.iter().map(|(_, sz)| *sz).sum();
-    // Fail safe when metadata is indeterminate: assume a regular file so a real
-    // `sync_all` failure surfaces rather than gets swallowed. `/dev/null` and
-    // pipes still map to `false`; only a genuine metadata error hits the default.
+    // Fail safe when metadata is indeterminate: assume a regular file, so a short image is
+    // still refused. `/dev/null` and pipes map to `false`; only a genuine metadata error
+    // hits the default.
     let is_regular = super::output_is_regular(std::fs::metadata(path));
     Ok(InitialState {
         map,
@@ -1560,12 +1560,13 @@ pub(super) fn report_patch_progress(
     halt.is_cancelled()
 }
 
-/// Bytes of bad/unreadable data in a title's extents, from a mapfile.
+/// Bytes of a title that are damaged or were never read, from a mapfile.
 ///
 /// Front ends call this after a rip pass to determine
 /// how much damage affects a particular title — useful for showing
-/// "42s lost (12s in main movie)" in the UI. A map that cannot be read gives the
-/// whole title; `u64::MAX` when its size is not known either.
+/// "42s lost (12s in main movie)" in the UI. No map at the path gives 0: nothing was
+/// recorded. A map that cannot be read gives the whole title; `u64::MAX` when its size is
+/// not known either.
 pub fn bytes_bad_in_title_from_mapfile(
     mapfile_path: &std::path::Path,
     title: &libfreemkv::DiscTitle,

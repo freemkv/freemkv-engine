@@ -248,9 +248,9 @@ pub(crate) fn report_wedge(sink: &dyn Sink, c: &CopyResult, halt: &crate::Engine
 /// The [`RipMode`] on `job` selects one pass (it stops at the first read error) or multipass
 /// (a sweep, then a patch pass on each re-run). Decryption is on unless `job.raw`.
 ///
-/// Returns the byte accounting and completion flags; the caller maps them into an
-/// [`crate::Outcome`] once the mux has run. A pass ended by a transport fault reports
-/// `wedged` in [`crate::RecoveryEvent::PassDone`].
+/// Returns the byte counts and completion flags; the caller maps them into an
+/// [`crate::Outcome`] after the mux. A transport fault ends a sweep with its error; a patch
+/// pass it ends returns `Ok` and reports `wedged` in [`crate::RecoveryEvent::PassDone`].
 pub fn recover_to_iso(
     disc: &libfreemkv::Disc,
     reader: &mut dyn libfreemkv::SectorSource,
