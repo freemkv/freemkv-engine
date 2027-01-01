@@ -1141,6 +1141,8 @@ fn sweep_linked(
     // the tail, one too large reads past capacity. With no map there is nothing to resume: an
     // image there is replaced, not written over.
     let mut resume = opts.resume && mapfile_path.try_exists().map_err(Error::from)?;
+    // Whether the drive's disc may be recorded as the image's.
+    let mut proven = true;
     if resume {
         match mapfile::Mapfile::load(&mapfile_path) {
             Ok(mut existing) => {
@@ -1180,7 +1182,7 @@ fn sweep_linked(
                         let outside = outside_scope(&existing, scope.as_deref());
                         let unread = existing.stats().less(&outside).bytes_nontried;
                         let reads = image.is_short() || unread > 0;
-                        patch::refuse_another_disc(path, &existing, reader, halt, reads)?;
+                        proven = patch::refuse_another_disc(path, &existing, reader, halt, reads)?;
                     }
                     if image.is_short() && claims_progress {
                         let kept = image.len / 2048 * 2048;
@@ -1190,6 +1192,7 @@ fn sweep_linked(
                                 image.len,
                             );
                             resume = false;
+                            proven = true;
                         } else {
                             tracing::warn!(
                                 kept,
@@ -1293,7 +1296,10 @@ fn sweep_linked(
 
     // The disc's identity for a later resume (KU §4.1): its hash and VID fingerprint only,
     // never a key byte or a raw VID (J6).
-    mapfile::stamp_identity(&mut map, disc, opts.keys.as_ref());
+    // Only a disc proven the image's, or one starting it: a later resume stamps the rest.
+    if proven {
+        mapfile::stamp_identity(&mut map, disc, opts.keys.as_ref());
+    }
     map.set_raw(!opts.decrypt);
 
     // Asked before the image is emptied: a writer an earlier run abandoned that is gone by now

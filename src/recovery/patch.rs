@@ -448,14 +448,24 @@ pub(super) struct DiscWitness {
 }
 
 impl DiscWitness {
-    // `None`: no whole sector was read, the image cannot be read, or those sectors are blank.
-    pub(super) fn of_image(path: &std::path::Path, map: &Mapfile) -> Option<Self> {
-        use std::io::{Read as _, Seek as _};
+    // `None`: no whole sector was read, there is no such image, or those sectors are blank.
+    pub(super) fn of_image(path: &std::path::Path, map: &Mapfile) -> std::io::Result<Option<Self>> {
+        Self::read(path, map).inspect_err(|e| {
+            tracing::warn!(target: "freemkv::scan", error = %e, "the image's volume descriptors could not be read; the disc in the drive is not checked against it");
+        })
+    }
+
+    fn read(path: &std::path::Path, map: &Mapfile) -> std::io::Result<Option<Self>> {
+        use std::io::{ErrorKind, Read as _, Seek as _};
         let base = WITNESS_LBA as u64 * SECTOR;
         let want = (base, WITNESS_SECTORS * SECTOR);
         let mut image = vec![0u8; want.1 as usize];
         let mut held = Vec::new();
-        let mut f = std::fs::File::open(path).ok()?;
+        let mut f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let read = map.ranges_with(&[SectorStatus::Finished]);
         for (pos, len) in mapfile::intersect(&[want], &read) {
             let first = (pos - base).div_ceil(SECTOR) as usize;
@@ -463,16 +473,19 @@ impl DiscWitness {
             if first >= end {
                 continue;
             }
-            f.seek(SeekFrom::Start(base + first as u64 * SECTOR)).ok()?;
+            f.seek(SeekFrom::Start(base + first as u64 * SECTOR))?;
             let run = first * SECTOR as usize..end * SECTOR as usize;
-            f.read_exact(&mut image[run]).ok()?;
+            match f.read_exact(&mut image[run]) {
+                Ok(()) => {}
+                // A cut image.
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(e),
+            }
             held.push((first, end - first));
         }
         // Sectors not held stay zero, so this asks about the held ones only.
-        image
-            .iter()
-            .any(|&b| b != 0)
-            .then_some(Self { image, held })
+        let found = image.iter().any(|&b| b != 0);
+        Ok(found.then_some(Self { image, held }))
     }
 
     // Reads each held run into its place; a dead sector between two runs is not read.
@@ -506,11 +519,14 @@ impl DiscWitness {
 
     // Whether a descriptor that names the volume is held in the image and differs on the disc.
     // Read one by one: a sector that does not read proves nothing and hides no other.
-    fn is_another_disc<R: SectorSource + ?Sized>(&self, reader: &mut R) -> Result<bool> {
+    // `None`: no descriptor could be compared.
+    fn is_another_disc<R: SectorSource + ?Sized>(&self, reader: &mut R) -> Result<Option<bool>> {
+        let (mut same, mut open) = (false, false);
         let mut got = [0u8; SECTOR as usize];
         for (lba, held) in self.sectors().filter(|&(lba, s)| names_volume(lba, s)) {
             match recovery_read(reader, lba, 1, &mut got, false, false) {
-                Ok(_) if *held != got && names_volume(lba, &got) => return Ok(true),
+                Ok(_) if *held == got => same = true,
+                Ok(_) if names_volume(lba, &got) => return Ok(Some(true)),
                 Err(e)
                     if e.is_scsi_transport_failure()
                         || matches!(e, Error::Halted)
@@ -518,10 +534,10 @@ impl DiscWitness {
                 {
                     return Err(e);
                 }
-                _ => {}
+                _ => open = true,
             }
         }
-        Ok(false)
+        Ok((same || !open).then_some(false))
     }
 }
 
@@ -538,26 +554,29 @@ fn names_volume(lba: u32, s: &[u8]) -> bool {
 }
 
 // Refuses to add to an image the sectors of a disc proven another than the image's (E6011).
-// Descriptors that do not read prove nothing; a 06/28 met here is told only once, so it is
-// settled here as it is inside a pass. A sweep that reads ends on any UNIT ATTENTION.
+// `false`: the check got no answer, so the disc is not proven the image's. A 06/28 is told only
+// once, so it is settled here; a sweep that reads ends on any UNIT ATTENTION.
 pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
     path: &std::path::Path,
     map: &Mapfile,
     reader: &mut R,
     halt: &EngineHalt<'_>,
     in_sweep: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if halt.is_cancelled() {
-        return Ok(());
+        return Ok(false);
     }
-    let Some(witness) = DiscWitness::of_image(path, map) else {
-        return Ok(());
+    let witness = match DiscWitness::of_image(path, map) {
+        Ok(Some(w)) => w,
+        // Nothing to compare.
+        Ok(None) => return Ok(true),
+        Err(_) => return Ok(false),
     };
     let mut resets = 0;
     let found = loop {
         let found = witness.is_another_disc(reader);
         if halt.is_cancelled() {
-            return Ok(());
+            return Ok(false);
         }
         match found {
             // A reset is told once and says nothing of the disc: ask again.
@@ -573,8 +592,9 @@ pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
         }
     };
     let e = match found {
-        Ok(false) => return Ok(()),
-        Ok(true) => {
+        Ok(Some(false)) => return Ok(true),
+        Ok(None) => return Ok(false),
+        Ok(Some(true)) => {
             tracing::warn!(target: "freemkv::scan", "refusing: the disc's volume descriptors are not the image's");
             return Err(Error::MapfileInvalid {
                 kind: "disc-mismatch",
@@ -584,11 +604,13 @@ pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
             return Err(super::classify_pass_abort(e, WITNESS_LBA));
         }
         Err(e) if super::read_error::medium_changed(&e) => e,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(false),
     };
     match disc_after_change(reader, Some(&witness), &mut || halt.is_cancelled()) {
         AfterChange::OtherDisc => Err(super::classify_pass_abort(e, WITNESS_LBA)),
-        AfterChange::SameDisc | AfterChange::DeadBus => Ok(()),
+        // A Stop is answered as the same disc.
+        AfterChange::SameDisc => Ok(!halt.is_cancelled()),
+        AfterChange::DeadBus => Ok(false),
     }
 }
 
@@ -1688,7 +1710,7 @@ fn patch_linked(
     // Logged from the live map before it moves into the sink (no entry copy).
     log_patch_start_snapshot(map.entries(), &initial_stats, bytes_good_before);
 
-    let witness = DiscWitness::of_image(path, &map);
+    let witness = DiscWitness::of_image(path, &map).ok().flatten();
     // Spawn the consumer: `WritebackFile`/`Mapfile` move into the sink; the shared
     // snapshot lets producer callbacks read consumer effects. Disown taken
     // BEFORE the move so abandoned teardown can still stop a stale mapfile write.
