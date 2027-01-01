@@ -3,7 +3,7 @@
 //! The loop runs the sweep and patch passes itself (`recovery::sweep_titled`,
 //! `patch_titled`) until the disc is clean or progress stalls, then applies the
 //! abort-on-loss gate ([`loss_aborts`], hard rule #6): `abort_on_lost_secs == 0`
-//! requires a perfect rip, a positive value tolerates that many seconds of loss, and
+//! tolerates no damaged byte, a positive value tolerates that many seconds of loss, and
 //! an untimeable loss never exceeds it. [`crate::recovery::copy`], ONE dispatch step
 //! chosen from mapfile state, serves only the single-pass paths.
 
@@ -682,17 +682,18 @@ pub struct MultipassResult {
     pub pending_bytes: u64,
     /// Good bytes recovered across all passes.
     pub good_bytes: u64,
-    /// Playback milliseconds lost in the ripped titles: those
-    /// [`Job::selection`] resolves to, summed per title (the default `MainMovie`: the cut the audio filter picks).
-    ///
-    /// Always scoped to those titles' own extents, even on an ISO rip (an unreadable menu is
-    /// not lost feature playback). A title missing its size or duration is timed at an
+    /// Playback milliseconds lost in the ripped titles: those [`Job::selection`] resolves to,
+    /// summed per title (the default `MainMovie`: the cut the audio filter picks), and only inside
+    /// their own extents, even on an ISO rip. A title missing its size or duration is timed at an
     /// estimated rate ([`title_bytes_per_sec`]). NaN when the loss cannot be timed: a damaged
-    /// title with no extents (see [`Self::lost_bytes`]), an unreadable damage record, or a
-    /// run that stopped before the verdict.
+    /// title with no extents (see [`Self::lost_bytes`]), an unreadable damage record, a run that
+    /// stopped before the verdict, or no loss but units that could not be decrypted (their places
+    /// are not recorded). Beside other loss those units are not in this figure.
     pub main_lost_ms: f64,
     /// Damaged bytes the loss verdict counted ([`LossVerdict::lost_bytes`]): the whole
-    /// disc for an ISO, the ripped titles' otherwise. The loss when `main_lost_ms` is NaN.
+    /// disc for an ISO, the ripped titles' otherwise. The loss when `main_lost_ms` is NaN, but
+    /// never units that could not be decrypted: those count in [`Self::severity`] and
+    /// [`Self::complete`] only.
     /// A run with no verdict (halted, wedged, single pass) counts the whole image's, or a staged
     /// image's scope, and never bytes merely unread.
     pub lost_bytes: u64,
@@ -730,12 +731,12 @@ pub struct MultipassOpts {
     /// split, no convergence loop, no abort-on-loss gate.
     pub max_passes: u32,
     /// Seconds of playback loss in the ripped titles ([`Job::selection`]) tolerated once
-    /// patch retries are exhausted, summed per title: a clip two selected titles share (a
-    /// "play all" and its episodes) counts once for each, as each muxed file loses it.
-    /// `0` requires a perfect rip (any residual loss aborts).
+    /// patch retries are exhausted, summed per title: a clip two selected titles share counts
+    /// once for each, as each muxed file loses it. `0` aborts on any damaged byte. Units that
+    /// could not be decrypted never abort: no pass can recover them.
     /// Forced to `0` when `is_iso_output` regardless of the configured value
-    /// (see [`effective_abort_secs`]) — an ISO deliverable is a whole-disc
-    /// backup and always requires 100%.
+    /// (see [`effective_abort_secs`]): an ISO deliverable is a whole-disc
+    /// backup and tolerates no damaged byte.
     pub abort_on_lost_secs: u64,
     /// True when the deliverable is a whole-disc ISO image. Scopes both the
     /// per-pass convergence check ([`scope_bad_bytes`]) and the end-of-
@@ -1600,7 +1601,12 @@ pub(crate) fn recover(
         (true, false) => classify_damage(bad_sectors, 0.0),
         (false, _) => classify_damage(bad_sectors, verdict.lost_ms),
     };
-    let main_lost_ms = verdict.lost_ms;
+    // Where undecryptable units lie is not recorded: beside them "0 ms lost" is not known.
+    let main_lost_ms = if verdict.lost_ms == 0.0 && halt.blanked() > 0 {
+        f64::NAN
+    } else {
+        verdict.lost_ms
+    };
     let complete = recovery_is_complete(aborted_for_loss, unreadable_bytes, pending_bytes)
         && titles_read
         && halt.blanked() == 0;

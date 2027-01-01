@@ -267,7 +267,7 @@ let mp: MultipassResult = multipass_rip(
     &disc, &mut *reader, iso_path, &job,
     &MultipassOpts {
         max_passes: 5,
-        abort_on_lost_secs: 0,   // 0 = require a perfect rip
+        abort_on_lost_secs: 0,   // 0 = abort on any damaged byte
         is_iso_output: false,    // true forces 100% (an ISO backup ignores the tolerance)
         ..Default::default()
     },
@@ -279,7 +279,8 @@ let mp: MultipassResult = multipass_rip(
 //                  a selection that needs review), summed per title, even when
 //                  is_iso_output widens the abort gate to the whole disc; a title
 //                  missing its size/duration is timed at an estimated rate;
-//                  NaN = cannot be timed, the loss is then mp.lost_bytes),
+//                  NaN = cannot be timed: the loss is then mp.lost_bytes, or units that
+//                  could not be decrypted),
 // mp.lost_bytes (the bytes the loss verdict counted), mp.severity (DamageSeverity),
 // mp.passes, mp.aborted_for_loss, mp.halted,
 // mp.wedged, mp.complete
@@ -295,9 +296,13 @@ interchangeable:
   warning with their number, another pass does not read them again, and only a
   fresh copy can change it. For an MKV deliverable it also counts damage outside
   the ripped titles, which stays retryable when no patch pass tried it. The
-  titles themselves are whole when `mp.lost_bytes == 0`, the
-  run was not halted, wedged or aborted, and
-  `ensure_titles_staged(path, &disc, &titles)` passes.
+  titles themselves are known to be whole when `mp.lost_bytes == 0` and
+  `mp.main_lost_ms == 0.0`, the run was not halted, wedged or aborted, and
+  `ensure_titles_staged(path, &disc, &titles)` passes. Units that could not be
+  decrypted are not in `mp.lost_bytes`: with no other loss they make
+  `mp.main_lost_ms` NaN, as their places are not recorded. Take the abort from
+  `mp.aborted_for_loss`; do not run `loss_aborts` again on these figures, as it
+  aborts on NaN at 0.
 * `mp.halted` — the user pressed Stop. Resume from the mapfile whenever they
   ask.
 * `mp.wedged` — a pass ended on a TRANSPORT FAULT (the USB-bridge / firmware
