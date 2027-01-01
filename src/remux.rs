@@ -456,18 +456,20 @@ pub struct RemuxReport {
 }
 
 /// Remux one title of `job.iso` to `job.target`: take `<target>.lock`, mux into
-/// `<target>.partial`, fsync, [`verify_mkv`], then rename over the target and fsync its
-/// folder. On any failure or cancel the partial file and the lock are removed and an
-/// existing target is left exactly as it was; a filesystem that cannot publish without
-/// replacing keeps the verified output beside the target ([`RemuxUnpublished`]). The
-/// chosen title goes to [`Sink::title_opened`]; phases and the mux are reported as [`Event`]s.
+/// `<target>.partial`, fsync, [`verify_mkv`], rename over the target and fsync its folder. On
+/// failure or cancel the partial file and the lock are removed and an existing target is left
+/// as it was; a filesystem that cannot publish without replacing keeps the verified output
+/// beside it ([`RemuxUnpublished`]). The chosen title goes to [`Sink::title_opened`]; phases
+/// and the mux are reported as [`Event`]s. If the folder does not answer, the removal goes on
+/// in the background after 5 s, and a process exit then leaves them.
 pub fn remux_iso(job: &RemuxJob, keys: &KeyParams, sink: &dyn Sink) -> io::Result<RemuxReport> {
     remux_iso_with(job, keys, sink, &Halt::new())
 }
 
 /// [`remux_iso`] with an op token: stop design v5 §4.4, "additive `remux_iso_with(job,
 /// keys, sink, &Halt)`; either input cancels". A cancel is an `Err` whose
-/// [`libfreemkv::error_code`] is `Halted`, with `.partial` removed and the target untouched.
+/// [`libfreemkv::error_code`] is `Halted`, with `.partial` removed and the target untouched
+/// (for a folder that does not answer, see [`remux_iso`]).
 pub fn remux_iso_with(
     job: &RemuxJob,
     keys: &KeyParams,
@@ -481,6 +483,7 @@ pub fn remux_iso_with(
 /// beside the target before the atomic replacement. The caller owns the
 /// staging location; the engine removes both partial files on every exit but the
 /// unsupported publish [`remux_iso`] describes, which keeps the verified one beside the target.
+/// A folder that does not answer is also as [`remux_iso`] describes.
 pub fn remux_iso_staged(
     job: &RemuxJob,
     keys: &KeyParams,

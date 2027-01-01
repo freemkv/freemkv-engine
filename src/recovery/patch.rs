@@ -275,7 +275,7 @@ fn lock_snapshot(m: &Mutex<SharedPatchState>) -> std::sync::MutexGuard<'_, Share
 
 // No `close_stopped` override (the default `close`): this sink renames nothing, and a
 // data-less mapfile flush would claim sectors not yet durable. T8: "halted: **Stopped**
-// (not a failure)" after one 5 s grace; the disowned mapfile keeps the resumable record.
+// (not a failure)" once the teardown's wait ends; the disowned mapfile keeps the resumable record.
 impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
     type Output = PatchSummary;
 

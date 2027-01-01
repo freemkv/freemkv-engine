@@ -21,7 +21,7 @@ use super::mapfile::{MapStats, Mapfile, SectorStatus};
 const ZERO_CHUNK: usize = 64 * 1024;
 
 /// How long the consumer goes on with queued work after a Stop. A normal output takes all of
-/// it; a slow one still reaches `close` inside the teardown's 5 s grace, and what is left over
+/// it; a slow one still reaches `close` inside the teardown's grace, and what is left over
 /// stays NonTried for the resume.
 const STOP_DRAIN: Duration = Duration::from_secs(1);
 
@@ -200,7 +200,7 @@ impl<F: ImageFile> SweepSink<F> {
 
 // No `close_stopped` override (the default `close`): this sink renames nothing, and a
 // data-less mapfile flush would claim sectors not yet durable. T8: "halted: **Stopped**
-// (not a failure)" after one 5 s grace; the disowned mapfile keeps the resumable record.
+// (not a failure)" once the teardown's wait ends; the disowned mapfile keeps the resumable record.
 impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
     type Output = ConsumerSummary;
 
