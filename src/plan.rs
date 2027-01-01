@@ -247,9 +247,41 @@ pub fn run_with(plan: &Plan, with: RunWith<'_>, sink: &dyn Sink) -> crate::Resul
     })
 }
 
-// Whether writing `dest` would change what `src` reads: the image itself, or a folder
-// source's own root or disc structure. A new or unrelated file beside that structure is fine.
+// Whether writing `dest` would change what `src` reads: the image itself, or a folder source's
+// own root or disc structure, links followed. A file beside that structure is fine.
 pub(crate) fn writes_over(src: &std::path::Path, dest: &std::path::Path) -> bool {
+    use std::path::Path;
+    let id = |p: &Path| libfreemkv::io::artifact_lock::file_identity(p).ok();
+    if id(dest).is_some_and(|d| id(src) == Some(d)) {
+        return true;
+    }
+    let (Ok(root), Ok(file)) = (std::fs::canonicalize(src), std::fs::canonicalize(dest)) else {
+        return false;
+    };
+    if !root.is_dir() {
+        return false;
+    }
+    if file == root {
+        return true;
+    }
+    // `dest` as named, its folder resolved: a file in the structure that is itself a link.
+    let named = dest.parent().zip(dest.file_name()).and_then(|(up, name)| {
+        let up = match up.as_os_str().is_empty() {
+            true => Path::new("."),
+            false => up,
+        };
+        std::fs::canonicalize(up).ok().map(|up| up.join(name))
+    });
+    let linked = disc_folders(&root);
+    let inside = |f: &Path| {
+        let rest = f.strip_prefix(&root).ok();
+        let first = rest.and_then(|rest| rest.components().next());
+        first.is_some_and(|c| is_disc_dir(c.as_os_str())) || linked.iter().any(|d| f.starts_with(d))
+    };
+    inside(&file) || named.is_some_and(|f| inside(&f))
+}
+
+fn is_disc_dir(name: &std::ffi::OsStr) -> bool {
     const DISC_DIRS: [&str; 7] = [
         "BDMV",
         "VIDEO_TS",
@@ -259,22 +291,28 @@ pub(crate) fn writes_over(src: &std::path::Path, dest: &std::path::Path) -> bool
         "SCAA",
         "CERTIFICATE",
     ];
-    let id = |p: &std::path::Path| libfreemkv::io::artifact_lock::file_identity(p).ok();
-    if id(dest).is_some_and(|d| id(src) == Some(d)) {
-        return true;
+    DISC_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d))
+}
+
+// Where `root`'s disc folders, and the `STREAM` folder inside them, really are.
+fn disc_folders(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fn real(
+        dir: &std::path::Path,
+        wanted: impl Fn(&std::ffi::OsStr) -> bool,
+    ) -> Vec<std::path::PathBuf> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let named = entries.filter(|e| wanted(&e.file_name()));
+        named
+            .filter_map(|e| std::fs::canonicalize(e.path()).ok())
+            .collect()
     }
-    let (Ok(root), Ok(file)) = (std::fs::canonicalize(src), std::fs::canonicalize(dest)) else {
-        return false;
-    };
-    let rest = file.strip_prefix(&root).ok();
-    let inside = rest.and_then(|rest| rest.components().next());
-    root.is_dir()
-        && (file == root
-            || inside.is_some_and(|c| {
-                DISC_DIRS
-                    .iter()
-                    .any(|d| c.as_os_str().eq_ignore_ascii_case(d))
-            }))
+    let mut out = real(root, is_disc_dir);
+    let streams: Vec<_> = out
+        .iter()
+        .flat_map(|d| real(d, |name| name.eq_ignore_ascii_case("STREAM")))
+        .collect();
+    out.extend(streams);
+    out
 }
 
 // E9002 when the run would write over what it reads: opening the output truncates it.
@@ -297,7 +335,7 @@ fn refuse_own_source(plan: &Plan, sink: &dyn Sink) -> crate::Result<()> {
     if !dest.is_some_and(|d| writes_over(&source, &d)) {
         return Ok(());
     }
-    let line = "the output is the source file itself; nothing was written";
+    let line = "the output would overwrite the source; nothing was written";
     sink.log(crate::Level::Error, line);
     Err(libfreemkv::Error::StreamUrlInvalid {
         url: plan.dest.clone(),
