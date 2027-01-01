@@ -1753,6 +1753,7 @@ pub struct CopyResult {
     /// Nothing pending AND nothing permanently lost AND not interrupted.
     /// Derived by [`CopyResult::new`] — never set independently, so it can
     /// never contradict the byte counts it ships beside.
+    /// A recovery's copy is also incomplete when the recovery is.
     pub complete: bool,
     pub halted: bool,
 }

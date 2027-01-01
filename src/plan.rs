@@ -677,10 +677,12 @@ fn scoped_pass(
     crate::recovery::sweep_titled(disc, reader, path, &opts, Some(scope), eh, main_title)
 }
 
-// The recovery's bytes as a copy's.
+// The recovery's bytes as a copy's, no more complete than its own verdict.
 fn recovered_copy(total: u64, r: &MultipassResult) -> CopyResult {
     let (good, bad, left) = (r.good_bytes, r.unreadable_bytes, r.pending_bytes);
-    CopyResult::new(total, good, bad, left, 0, r.halted)
+    let mut copy = CopyResult::new(total, good, bad, left, 0, r.halted);
+    copy.complete &= r.complete;
+    copy
 }
 
 // The disc's decrypted file tree into `path` (every AACS file read through the whole-disc
