@@ -140,9 +140,9 @@ fn build_agent(recv_body: std::time::Duration) -> ureq::Agent {
         .timeout_connect(Some(std::time::Duration::from_secs(5)))
         .timeout_recv_response(Some(std::time::Duration::from_secs(10)))
         .timeout_recv_body(Some(recv_body))
-        // Follow NO redirects: the URL carries the operator's api_key in its
-        // query string, so a 3xx (TMDB compromised/tampered on-path) would
-        // hand that key to an arbitrary host; `fetch_multi` reports it as "no result".
+        // Follow NO redirects: the URL carries the operator's api_key, which a 3xx (TMDB tampered
+        // on-path) would hand to an arbitrary host. The 3xx comes back as the reply and is no TMDB
+        // answer: `Problem::Unreadable`, a failed lookup.
         .max_redirects(0)
         .build();
     ureq::Agent::new_with_config(config)

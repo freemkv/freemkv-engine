@@ -291,7 +291,8 @@ pub enum StreamSelError {
     },
 }
 
-/// The coded form (E9083) for callers that surface a selection error as an I/O error.
+/// The coded form, for callers that surface a selection error as an I/O error: E9083 for an
+/// unknown language, E9087 for an index out of range.
 impl From<StreamSelError> for libfreemkv::Error {
     fn from(e: StreamSelError) -> Self {
         match e {

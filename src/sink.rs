@@ -2,9 +2,8 @@
 //!
 //! `Sink` is how the engine talks to the outside world without printing. The
 //! CLI's impl prints; a server's updates its job state; a desktop UI marshals
-//! to its UI thread. It mirrors
-//! `libfreemkv::progress::Progress` — a `should_cancel()` bool is the same
-//! cooperative-cancellation mechanism Ctrl-C already uses in the CLI.
+//! to its UI thread. It also carries cancellation: the engine polls
+//! [`Sink::should_cancel`] and passes a Stop on to libfreemkv as its `Halt` token.
 
 /// Severity of a diagnostic line. Front-ends map this to colour / log level;
 /// the engine never decides presentation.
@@ -73,8 +72,9 @@ pub enum Event<'a> {
     /// [`crate::run_titles`] skipped title `idx`: an incidental stub in a multi-title rip
     /// (`empty` when it held no streams, else it could not be decrypted).
     TitleSkipped { idx: usize, empty: bool },
-    /// [`crate::run_titles`] stopped on title `idx`, or [`crate::mux_image_titles`] was refused
-    /// its keys before its first title `idx`: the error, as the title failed with it.
+    /// Title `idx` failed, with the error it failed with. [`crate::run_titles`] stops there;
+    /// [`crate::run_episodes`] goes on with the rest, except after a Stop or a missing disc key.
+    /// From [`crate::mux_image_titles`]: refused its keys before its first title `idx`.
     TitleFailed {
         idx: usize,
         error: &'a std::io::Error,

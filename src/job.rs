@@ -1,10 +1,9 @@
 //! What to rip, and how — the front-end's request to the engine.
 //!
 //! A [`Job`] is pure data: a front-end builds one from CLI args, a web POST, or
-//! GUI selections, hands it to [`crate::preflight()`] to check it, then to an
-//! entry point ([`crate::multipass_rip`], [`crate::recover_to_iso`],
-//! [`crate::mux_title`]) to execute it. It carries no I/O handles and no
-//! callbacks — those arrive separately as the [`crate::Sink`].
+//! GUI selections, hands it to [`crate::preflight()`] to check it, then to
+//! [`crate::multipass_rip`] or [`crate::recover_to_iso`] to execute it. It carries no I/O
+//! handles and no callbacks — those arrive separately as the [`crate::Sink`].
 
 use crate::streams::SubtitleFilter;
 
@@ -15,8 +14,10 @@ pub enum RipMode {
     /// to autorip/CLI `rip_mode = "single"`.)
     #[default]
     Single,
-    /// Sweep + targeted patch passes over an ISO intermediate, with an
-    /// abort-on-loss check after retries are exhausted. (`rip_mode = "multi"`.)
+    /// Sweep, then patch passes, over an ISO intermediate (`rip_mode = "multi"`).
+    /// [`crate::recover_to_iso`] runs one step a call (the sweep, or a patch pass on a re-run)
+    /// with no loss check. [`crate::multipass_rip`] runs them all and the abort-on-loss check,
+    /// by `MultipassOpts::max_passes`, whatever this mode says.
     Multi,
 }
 
