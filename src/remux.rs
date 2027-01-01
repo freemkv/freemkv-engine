@@ -583,7 +583,7 @@ fn remux_opening(
         };
         let probed = probe_image(&job.iso, opts)?;
         let idx = pick_title(probed.disc(), job.title, &job.streams.audio)?;
-        crate::plan::refuse_unstaged(&job.iso, Some(probed.disc()), idx, h)?;
+        crate::plan::refuse_unstaged_opened(&job.iso, &probed, idx, h, sink)?;
         let opened = probed.key_traced(KeyScope::Titles(vec![idx])).0?;
         let keys = opened.keys_for(&[idx], Some(h))?;
         Ok((opened, idx, keys))

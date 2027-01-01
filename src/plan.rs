@@ -1164,7 +1164,7 @@ fn url_source(
             _ => libfreemkv::Error::DiscTitleRange { index: idx, count },
         });
     }
-    refuse_unstaged(&src, Some(probed.disc()), idx, &halt).inspect_err(|_| {
+    refuse_unstaged_opened(&src, &probed, idx, &halt, watch.sink).inspect_err(|_| {
         keys_event(&Default::default(), None);
     })?;
     let scope = match need_keys {
@@ -1180,8 +1180,8 @@ fn url_source(
 
 // E6022 when `src` is an image that does not hold all of title `idx`. Only an image whose
 // mapfile leaves room for that is scanned for it (`disc`: the scan in hand); a sidecar that
-// does not load is handed back: the open refuses it, or the run reports it.
-pub(crate) fn refuse_unstaged(
+// does not load is handed back for the caller to judge or report.
+fn refuse_unstaged(
     src: &crate::ImageSource,
     disc: Option<&libfreemkv::Disc>,
     idx: usize,
@@ -1205,8 +1205,32 @@ pub(crate) fn refuse_unstaged(
     Ok(None)
 }
 
-// A run that opens nothing is not refused for a mapfile that does not load: say that sectors
-// the copy never read cannot be told from good ones.
+// [`refuse_unstaged`] after the open: a mapfile that stopped loading since is judged by the
+// copy the open holds. What still cannot be judged refuses nothing, and is reported.
+pub(crate) fn refuse_unstaged_opened(
+    src: &crate::ImageSource,
+    probed: &crate::image::Probed,
+    idx: usize,
+    halt: &libfreemkv::Halt,
+    sink: &dyn Sink,
+) -> crate::Result<()> {
+    let Some(unread) = refuse_unstaged(src, Some(probed.disc()), idx, halt)? else {
+        return Ok(());
+    };
+    if let Some(map) = probed.sidecar() {
+        match crate::recovery::titles_staged_in(map, src.path(), probed.disc(), &[idx]) {
+            Err(e @ libfreemkv::Error::ImageScoped { .. }) => return Err(e),
+            Ok(()) => return Ok(()),
+            // The image's length cannot be read either.
+            Err(_) => {}
+        }
+    }
+    warn_unreadable_map(unread, sink);
+    Ok(())
+}
+
+// A mapfile that does not load after the open, or in a run that opens nothing, refuses
+// nothing: say that sectors the copy never read cannot be told from good ones.
 fn warn_unreadable_map(e: std::io::Error, sink: &dyn Sink) {
     let e = crate::image::sidecar_error(e);
     let line = format!(

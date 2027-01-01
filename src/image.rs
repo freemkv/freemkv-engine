@@ -335,6 +335,11 @@ pub(crate) struct Probed {
 }
 
 impl Probed {
+    /// The sidecar mapfile as the open read it, if the image has one.
+    pub(crate) fn sidecar(&self) -> Option<&Mapfile> {
+        self.sidecar.as_ref()
+    }
+
     /// The disc the open scanned (or was given).
     pub(crate) fn disc(&self) -> &libfreemkv::Disc {
         &self.disc

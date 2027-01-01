@@ -942,11 +942,21 @@ pub fn ensure_titles_staged(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::from(e)),
     };
+    titles_staged_in(&map, path, disc, titles)
+}
+
+// [`ensure_titles_staged`] by a mapfile already read.
+pub(crate) fn titles_staged_in(
+    map: &mapfile::Mapfile,
+    path: &std::path::Path,
+    disc: &libfreemkv::Disc,
+    titles: &[usize],
+) -> Result<()> {
     // In scope is not enough: a sweep stopped part-way leaves NonTried there too, in a
     // whole-disc map as in a staged one.
     let mut unread = map.ranges_with(&[mapfile::SectorStatus::NonTried]);
     // Past every entry, so the list stays in order.
-    unread.extend(unrecorded_tail(path, &map)?);
+    unread.extend(unrecorded_tail(path, map)?);
     // A whole image with nothing left unread holds every title.
     if map.scope().is_none() && unread.is_empty() {
         return Ok(());
