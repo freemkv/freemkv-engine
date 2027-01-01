@@ -835,7 +835,7 @@ fn everyday_name(name: &str) -> Option<&'static str> {
         "oirat" => "xal",
         "bliss" | "blissymbolics" => "zbl",
         "chuang" => "zha",
-        "dimili" | "kirdki" | "zazaki" => "zza",
+        "dimili" | "dimli" | "kirdki" | "kirmanjki" | "zazaki" => "zza",
         _ => return None,
     })
 }
