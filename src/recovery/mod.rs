@@ -430,6 +430,22 @@ pub(crate) fn image_state(path: &std::path::Path, want: u64) -> Result<ImageStat
     Ok(ImageState { len, want })
 }
 
+// Cut a regular image to the `want` bytes its mapfile describes: anything past them is another
+// image's. A shorter one is the caller's to refuse or read again.
+pub(crate) fn cut_long_image(file: &std::fs::File, want: u64) -> Result<()> {
+    let meta = file.metadata().map_err(Error::from)?;
+    if meta.is_file() && meta.len() > want {
+        tracing::warn!(
+            target: "freemkv::disc",
+            have = meta.len(),
+            want,
+            "the image is longer than the disc; cutting the excess"
+        );
+        file.set_len(want).map_err(Error::from)?;
+    }
+    Ok(())
+}
+
 // No recovered data at `path`: missing, or an EMPTY REGULAR file. A device reports length 0
 // whatever it holds, so it never counts as empty. A stat error other than "not found" is an error.
 pub(crate) fn no_image(path: &std::path::Path) -> Result<bool> {
@@ -1172,13 +1188,35 @@ fn sweep_linked(
     let late_writer = abandoned_writer_alive(&mapfile_path);
     // `fresh`: a regular image this pass truncated and sized, so it reads zero until written.
     let (file, is_regular, fresh) = if resume && existing_len.is_some_and(|len| len > 0) {
+        if late_writer {
+            tracing::warn!(
+                target: "freemkv::disc",
+                phase = "late_writer",
+                "an abandoned writer still holds this image; a late write from it could overwrite recovered data"
+            );
+        }
         let f = std::fs::OpenOptions::new()
             .write(true)
             .open(path)
             .map_err(Error::from)?;
         let reg = output_is_regular(f.metadata());
+        cut_long_image(&f, total_bytes)?;
         (f, reg, false)
     } else {
+        // Leave the abandoned writer its old file: this pass gets a new one that its open
+        // handle cannot reach. (Windows cannot unlink an open file.)
+        if late_writer
+            && cfg!(unix)
+            && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            && let Err(e) = std::fs::remove_file(path)
+        {
+            tracing::warn!(
+                target: "freemkv::disc",
+                phase = "late_writer",
+                error = %e,
+                "could not replace the image an abandoned writer still holds"
+            );
+        }
         let f = std::fs::File::create(path).map_err(Error::from)?;
         let reg = output_is_regular(f.metadata());
         if reg {

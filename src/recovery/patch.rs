@@ -1376,6 +1376,13 @@ fn patch_linked(
     // describes THIS disc, and `patch` must not skip that — otherwise a leftover
     // mapfile from disc B patches its ranges into disc A's ISO as "Finished".
     mapfile::check_mapfile_identity(&map, disc, opts.keys.as_ref()).map_err(Error::from)?;
+    if mapfile::abandoned_writer_alive(&mapfile_path) {
+        tracing::warn!(
+            target: "freemkv::disc",
+            phase = "late_writer",
+            "an abandoned writer still holds this image; a late write from it could overwrite recovered data"
+        );
+    }
     // COVERAGE. `total_bytes` (the denominator every reported figure derives
     // from) comes wholly from the untrusted mapfile, never checked against the
     // drive. `copy` forces a fresh sweep on mismatch; `patch` refuses instead.
@@ -1405,6 +1412,13 @@ fn patch_linked(
             have: image.len,
             want: image.want,
         });
+    }
+    if is_regular && image.len > image.want {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(Error::from)?;
+        super::cut_long_image(&f, total_bytes)?;
     }
     tracing::info!(
         target: "freemkv::scan",
