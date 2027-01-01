@@ -2472,3 +2472,51 @@ fn a_null_map_is_never_kept_in_a_folder_others_can_change() {
     fresh_null_map(&missing.join("x.mapfile")).unwrap();
     assert_eq!(mode(&missing), 0o700);
 }
+
+// Only a main audio track that is kept can be the asked default.
+#[test]
+fn a_default_language_only_a_side_track_has_is_reported() {
+    use crate::test_fixtures::{AUDIO_PID, add_german_audio};
+    use libfreemkv::{LabelPurpose, PidFilter, Stream, StreamSelection};
+    let fx = bd_image(&[Some(K1)], 1);
+    let mut plain = fx.disc.titles[0].clone();
+    add_german_audio(&mut plain);
+    let german = |change: &dyn Fn(&mut libfreemkv::AudioStream)| {
+        let mut title = plain.clone();
+        for stream in &mut title.streams {
+            if let Stream::Audio(a) = stream
+                && a.pid == AUDIO_PID + 1
+            {
+                change(a);
+            }
+        }
+        title
+    };
+    let warnings = |asked: Option<&str>, title: &libfreemkv::DiscTitle, kept: &StreamSelection| {
+        let sink = Recorder::default();
+        warn_default_language(asked, title, kept, &sink);
+        sink.lines(crate::Level::Warn)
+    };
+    let all = StreamSelection::default();
+    let english = StreamSelection {
+        audio: PidFilter::Only(vec![AUDIO_PID]),
+        ..StreamSelection::default()
+    };
+
+    assert!(warnings(Some("German"), &plain, &all).is_empty());
+    for (title, kept) in [
+        (german(&|a| a.secondary = true), &all),
+        (german(&|a| a.purpose = LabelPurpose::Commentary), &all),
+        (plain.clone(), &english),
+    ] {
+        let said = warnings(Some("German"), &title, kept);
+        assert!(said.len() == 1 && said[0].contains("German"), "{said:?}");
+    }
+    let private = german(&|a| a.language = "qaa".into());
+    assert!(warnings(Some("QAA"), &private, &all).is_empty());
+    let silent = libfreemkv::DiscTitle::empty();
+    assert!(warnings(Some("German"), &silent, &all).is_empty());
+    for asked in [None, Some(""), Some("und")] {
+        assert!(warnings(asked, &plain, &all).is_empty(), "{asked:?}");
+    }
+}

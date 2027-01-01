@@ -1645,3 +1645,58 @@ fn a_query_is_logged_with_its_control_characters_escaped() {
     assert!(out.contains(r"a\u{1b}[31mb\nc"), "logged: {out}");
     assert!(!out.contains('\u{1b}'), "raw escape: {out}");
 }
+
+#[test]
+fn a_number_of_the_packaging_is_still_peeled() {
+    for suffix in [
+        "3D",
+        "4K",
+        "4KUHD",
+        "3DBD",
+        "1080P",
+        "10BIT",
+        "2DISC",
+        "1OF2",
+        "50TH_ANNIVERSARY_EDITION",
+        "2ND_EDITION",
+    ] {
+        let label = format!("HEAT_{suffix}");
+        assert!(is_confident_match(&label, "Heat", 1995), "{label}");
+    }
+    for (label, title, year) in [
+        ("FRIDAY_THE_13TH", "Friday the 13th", 1980),
+        ("THE_WIZARD_OF_OZ_75TH", "The Wizard of Oz", 1939),
+        ("APOLLO_13_20TH_UPB1", "Apollo 13", 1995),
+        ("BLADE_RUNNER_30TH_CE", "Blade Runner", 1982),
+        ("PARANORMAN_3D2D_G72", "ParaNorman", 2012),
+    ] {
+        assert!(is_confident_match(label, title, year), "{label}: {title}");
+    }
+}
+
+// Each read is quick, but the body as a whole still has its deadline.
+#[test]
+fn a_trickled_body_still_times_out() {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut c, _) = listener.accept().unwrap();
+        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n");
+        for _ in 0..80 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if c.write_all(b" ").is_err() {
+                break;
+            }
+        }
+    });
+    let agent = build_agent(std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let resp = agent
+        .get(format!("http://127.0.0.1:{port}/"))
+        .call()
+        .unwrap();
+    assert!(read_capped_json(resp).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    server.join().unwrap();
+}

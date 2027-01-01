@@ -1586,3 +1586,24 @@ fn a_remux_holder_stays_observable_during_the_muxs_final_flush() {
     });
     assert!(stamps.windows(2).any(|w| w[0] != w[1]), "{stamps:?}");
 }
+
+// The stage's lock goes with the stage, although removing the file on the share then hangs.
+#[test]
+fn a_hung_share_does_not_keep_the_stages_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, _) = old_target(dir.path());
+    let stage = dir.path().join("7.mkv.partial");
+    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    rio.write.short = true;
+    rio.timing.cleanup_wait = Duration::from_millis(200);
+    rio.remover = |path| {
+        if path.ends_with("Movie.mkv.partial") {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        std::fs::remove_file(path)
+    };
+    let mux = writes(good(), true);
+    let sink = Events::default();
+    run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux).unwrap_err();
+    assert!(!sidecar_for(&stage).exists(), "the stage's lock is held");
+}
