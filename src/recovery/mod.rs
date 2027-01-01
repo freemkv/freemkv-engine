@@ -1669,7 +1669,7 @@ fn sweep_linked(
     // Request the drive's max read speed up front — removes riplock. BD/UHD get
     // speed from drive unlock/init, but DVD skips that path, so without this SET CD
     // SPEED a DVD sweeps riplocked. The damage branch below also re-asserts it later.
-    reader.set_speed(0xFFFF);
+    reader.set_speed(section_recover::SPEED_MAX_KBS);
 
     // The reader's running count of units it could not decrypt, as last sent on.
     let mut blanked_seen = reader.blanked_units();
@@ -1728,7 +1728,7 @@ fn sweep_linked(
                     let was_in_zone = read_ctx.in_damage_zone;
                     read_ctx.on_success();
                     if was_in_zone && !read_ctx.in_damage_zone {
-                        reader.set_speed(0xFFFF);
+                        reader.set_speed(section_recover::SPEED_MAX_KBS);
                         tracing::debug!(
                             target: "freemkv::disc",
                             phase = "damage_exit",
@@ -1952,7 +1952,7 @@ fn sweep_linked(
             .as_ref()
             .is_some_and(|e| e.is_scsi_transport_failure())
     {
-        reader.set_speed(0xFFFF);
+        reader.set_speed(section_recover::SPEED_MAX_KBS);
     }
 
     // A Stop during a read that then fails ends the pass as a Stop, as in the patch loop: the block
