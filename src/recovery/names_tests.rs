@@ -1078,6 +1078,37 @@ mod unit {
     }
 
     #[test]
+    fn a_failed_settle_says_why() {
+        let (_dir, iso) = image_with_undo(0xBB, 0xAA);
+        super::super::FAIL_RESTORE.with(|f| f.set(true));
+        let mut settled = Settled::Done;
+        let text = crate::recovery::sweep_contract_tests::logged(|| {
+            settled = settle_names_undo(&iso);
+        });
+        super::super::FAIL_RESTORE.with(|f| f.set(false));
+        assert_eq!(settled, Settled::Unrestored(vec![1]));
+        assert!(text.contains("restore"), "{text}");
+    }
+
+    // No real rename writes anything near this many records: a file that large is not read.
+    #[test]
+    fn an_oversized_undo_is_kept_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("x.iso");
+        let bytes = vec![0xBBu8; 4100 * SECTOR as usize];
+        std::fs::write(&iso, &bytes).unwrap();
+        let records: Vec<Record> = (0..4100)
+            .map(|lba| rec(lba, false, SectorStatus::Finished, 0xBB, 0xAA))
+            .collect();
+        write_undo(&names_undo_path(&iso), bytes.len() as u64, &records).unwrap();
+        assert_eq!(settle_names_undo(&iso), Settled::Unknown);
+        assert!(
+            std::fs::read(&iso).unwrap() == bytes,
+            "the image was written"
+        );
+    }
+
+    #[test]
     fn settling_distinguishes_a_missing_undo_from_an_unreadable_one() {
         let dir = tempfile::tempdir().unwrap();
         let iso = dir.path().join("x.iso");
@@ -1126,4 +1157,35 @@ mod unit {
         let a = rec(1, true, SectorStatus::NonTried, 0, 0);
         assert!(reset_fills(&iso, &[&a]).is_ok());
     }
+}
+
+#[test]
+fn an_unreadable_mapfile_keeps_the_names_as_unexpected() {
+    let (fx, _, keys) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("d.iso");
+    recovered(&fx, &keys, &iso, Damage::None);
+    let _aside = break_mapfile(&iso);
+    assert_eq!(finish_image_names(&iso, true), UNEXPECTED);
+    std::fs::remove_dir(mapfile_path_for(&iso)).unwrap();
+    assert_eq!(finish_image_names(&iso, true), None);
+}
+
+#[test]
+fn a_failed_rollback_does_not_hide_the_rename_s_error() {
+    let (fx, layout, keys) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("d.iso");
+    recovered(&fx, &keys, &iso, Damage::None);
+    let mirror = layout.mirror_of(layout.root_dir);
+    super::FAIL_RESTORE.with(|f| f.set(true));
+    let text = crate::recovery::sweep_contract_tests::logged(|| {
+        finish_with(&iso, true, &mut |at| match at {
+            At::Write(lba) if lba == mirror => Err(std::io::Error::other("write EIO")),
+            _ => Ok(true),
+        });
+    });
+    super::FAIL_RESTORE.with(|f| f.set(false));
+    assert!(text.contains("write EIO"), "{text}");
+    assert!(names_undo_path(&iso).exists(), "the undo is kept");
 }

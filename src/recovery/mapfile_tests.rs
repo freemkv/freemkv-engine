@@ -1193,15 +1193,15 @@ fn load_treats_leading_data_line_without_0x_prefix_as_entry() {
     std::fs::write(
         &p,
         "# Rescue Logfile. Created by test\n\
-             000000000  200    +\n\
-             000000200  100    ?\n",
+             0  200    +\n\
+             200  100    ?\n",
     )
     .unwrap();
     let mf = Mapfile::load(&p).unwrap();
     // The old `0x`-prefix heuristic would have skipped the first line as a
     // "current line" and lost a valid `+` entry. Both lines are entries.
     assert_eq!(mf.entries().len(), 2);
-    assert_eq!(mf.entries()[0].size, 0x200);
+    assert_eq!(mf.entries()[0].size, 200);
     assert_eq!(mf.entries()[0].status, SectorStatus::Finished);
     assert_eq!(mf.entries()[1].status, SectorStatus::NonTried);
     let _ = std::fs::remove_file(&p);
@@ -1866,4 +1866,50 @@ fn the_scope_header_keeps_its_exact_text() {
     assert!(text.contains("\n# freemkv-scope: 0x1000+0x10\n"), "{text}");
     let back = Mapfile::load(&p).unwrap();
     assert_eq!(back.scope(), Some(&[(0x1000, 0x10)][..]));
+}
+
+// A number without `0x` is decimal, as C reads it: as hex it claims sectors never read.
+#[test]
+fn an_unprefixed_size_is_decimal() {
+    let map = load_text("dec", "0x0 4096 +\n0x5000 0x1000 ?\n").unwrap();
+    assert_eq!(map.stats().bytes_good, 4096);
+}
+
+// Short lines fit tens of millions of runs under the byte cap, so the runs are capped too.
+#[test]
+fn a_mapfile_with_too_many_entries_is_refused() {
+    let four = "0x0 0x800 +\n0x800 0x800 -\n0x1000 0x800 +\n0x1800 0x800 -\n";
+    ENTRY_CAP.with(|c| c.set(Some(4)));
+    let over = load_text("cap5", &format!("{four}0x2000 0x800 +\n"));
+    let at = load_text("cap4", four);
+    ENTRY_CAP.with(|c| c.set(None));
+    let e = over.err().expect("five runs are over a cap of four");
+    assert_eq!(invalid_kind(&e), Some("too_large"));
+    at.expect("four runs are not");
+}
+
+#[test]
+fn many_legacy_key_lines_load_in_linear_time() {
+    let mut text = String::new();
+    for i in 0..60_000u32 {
+        text.push_str(&format!("# freemkv-uk: 1:{i:032x}\n"));
+    }
+    text.push_str("0x0 0x800 +\n");
+    let started = std::time::Instant::now();
+    let map = load_text("manykeys", &text).unwrap();
+    let took = started.elapsed();
+    assert_eq!(map.legacy_key_fingerprints().len(), 60_000);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+#[test]
+fn a_repeated_legacy_key_is_kept_once_in_order() {
+    let (a, b) = ("0a".repeat(16), "0b".repeat(16));
+    let text =
+        format!("# freemkv-uk: 1:{a}\n# freemkv-uk: 1:{b}\n# freemkv-uk: 1:{a}\n0x0 0x800 +\n");
+    let map = load_text("repkeys", &text).unwrap();
+    assert_eq!(
+        map.legacy_key_fingerprints(),
+        &[key_fingerprint(&[0x0a; 16]), key_fingerprint(&[0x0b; 16])]
+    );
 }

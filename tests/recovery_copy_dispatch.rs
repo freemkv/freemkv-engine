@@ -2573,3 +2573,71 @@ fn a_short_read_is_a_failed_read_and_never_reaches_the_image() {
          corruption the guard exists to stop"
     );
 }
+
+// Records the LBA of every sector read, each stamped with its own data.
+struct RecordingReader {
+    lbas: Vec<u32>,
+}
+
+impl libfreemkv::sector::SectorSource for RecordingReader {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> libfreemkv::error::Result<usize> {
+        for i in 0..count as usize {
+            let at = lba + i as u32;
+            self.lbas.push(at);
+            buf[i * 2048..(i + 1) * 2048].fill(lba_byte(at));
+        }
+        Ok(count as usize * 2048)
+    }
+
+    fn capacity_sectors(&self) -> u32 {
+        200
+    }
+}
+
+// Damage recorded and the image gone or cut: the lost part is read again, and what the image
+// still holds is kept.
+#[test]
+fn a_fully_attempted_map_without_its_image_is_read_again() {
+    for status in [SectorStatus::Unreadable, SectorStatus::NonTrimmed] {
+        for multipass in [true, false] {
+            for cut in [false, true] {
+                let case = format!("{status:?} multipass={multipass} cut={cut}");
+                let tmp = tempfile::tempdir().unwrap();
+                let iso = tmp.path().join("gone.iso");
+                let disc = make_test_disc(200, "GONE");
+                let mut map = Mapfile::create(&disc.mapfile_for(&iso), 200 * SEC, "test").unwrap();
+                map.record(0, 150 * SEC, SectorStatus::Finished).unwrap();
+                map.record(150 * SEC, 50 * SEC, status).unwrap();
+                map.flush().unwrap();
+                drop(map);
+                if cut {
+                    std::fs::write(&iso, vec![0x5Au8; 100 * 2048]).unwrap();
+                }
+                let mut reader = RecordingReader { lbas: Vec::new() };
+                let opts = CopyOptions {
+                    decrypt: false,
+                    multipass,
+                    ..Default::default()
+                };
+                let res = freemkv_engine::copy(&disc, &mut reader, &iso, &opts)
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert_eq!(res.bytes_good, 200 * SEC, "{case}");
+                let img = std::fs::read(&iso).unwrap();
+                assert_eq!(img.len() as u64, 200 * SEC, "{case}");
+                if cut {
+                    assert!(reader.lbas.iter().all(|&l| l >= 100), "{case}");
+                    assert!(img[..100 * 2048].iter().all(|&b| b == 0x5A), "{case}");
+                    assert_lba_stamped(&img, 100..200);
+                } else {
+                    assert_lba_stamped(&img, 0..200);
+                }
+            }
+        }
+    }
+}

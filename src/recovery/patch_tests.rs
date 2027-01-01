@@ -1312,3 +1312,268 @@ fn a_partial_patch_write_leaves_no_unsynced_range_finished() {
     let on_disk = Mapfile::load(&dir.path().join("out.map")).unwrap();
     assert!(on_disk.ranges_with(&[SectorStatus::Finished]).is_empty());
 }
+
+// A fresh directory holding an image of `image` and a map built by `mark` over all-Finished.
+fn scratch_patch(
+    disc: &libfreemkv::Disc,
+    image: &[u8],
+    mark: impl FnOnce(&mut mapfile::Mapfile),
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("disc.iso");
+    let full = disc.capacity_bytes;
+    let mut map = mapfile::Mapfile::create(&disc.mapfile_for(&iso), full, "vTEST").unwrap();
+    map.record(0, full, mapfile::SectorStatus::Finished)
+        .unwrap();
+    mark(&mut map);
+    map.flush().unwrap();
+    std::fs::write(&iso, image).unwrap();
+    (dir, iso)
+}
+
+fn bad_at(map: &mut mapfile::Mapfile, lbas: &[u32]) {
+    for &lba in lbas {
+        map.record(lba as u64 * 2048, 2048, mapfile::SectorStatus::NonTrimmed)
+            .unwrap();
+    }
+}
+
+// A reader that answers every read with `fill`, after `before`, which may fail it.
+struct Scripted<F: FnMut(u32, u16) -> Option<Error>> {
+    fill: u8,
+    before: F,
+}
+
+impl<F: FnMut(u32, u16) -> Option<Error> + Send> libfreemkv::sector::SectorSource for Scripted<F> {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> std::result::Result<usize, libfreemkv::Error> {
+        if let Some(e) = (self.before)(lba, count) {
+            return Err(e);
+        }
+        let n = count as usize * 2048;
+        buf[..n].fill(self.fill);
+        Ok(n)
+    }
+}
+
+fn sense_error(lba: u32, sense_key: u8, asc: u8) -> Error {
+    Error::DiscRead {
+        sector: lba as u64,
+        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+        sense: Some(libfreemkv::scsi::ScsiSense {
+            sense_key,
+            asc,
+            ascq: 0x00,
+        }),
+    }
+}
+
+#[test]
+fn a_patch_cuts_an_image_longer_than_the_disc() {
+    let disc = guard_disc(8);
+    let (_dir, iso) = scratch_patch(&disc, &[0u8; 12 * 2048], |_| {});
+    let opts = PatchOptions::for_patch_pass(true, None, None);
+    patch(&disc, &mut NoReader, &iso, &opts).expect("nothing to read");
+    assert_eq!(std::fs::metadata(&iso).unwrap().len(), 8 * 2048);
+}
+
+#[test]
+fn patch_refuses_an_image_of_the_other_mode() {
+    let run = |encrypted: bool, recorded: Option<bool>| {
+        let mut disc = guard_disc(8);
+        disc.encrypted = encrypted;
+        let (_dir, iso) = scratch_patch(&disc, &[0x11u8; 8 * 2048], |map| {
+            if let Some(raw) = recorded {
+                map.set_raw(raw);
+            }
+            bad_at(map, &[3]);
+        });
+        let mut reader = Scripted {
+            fill: 0x5A,
+            before: |_: u32, _: u16| None,
+        };
+        // A raw pass (`decrypt: false`).
+        let opts = PatchOptions::for_patch_pass(false, None, None);
+        let r = patch(&disc, &mut reader, &iso, &opts);
+        (r, std::fs::read(&iso).unwrap())
+    };
+    let (r, image) = run(true, Some(false));
+    assert!(
+        matches!(r, Err(Error::MapfileInvalid { kind: "mode" })),
+        "{r:?}"
+    );
+    assert!(image == [0x11u8; 8 * 2048], "the image was written");
+    run(false, Some(false)).0.expect("no cipher, no difference");
+    run(true, None).0.expect("no recorded mode");
+}
+
+#[test]
+fn a_stop_during_the_last_read_is_a_stop_without_a_reporter() {
+    let disc = guard_disc(2000);
+    let (_dir, iso) = scratch_patch(&disc, &vec![0u8; 2000 * 2048], |map| bad_at(map, &[100]));
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raise = flag.clone();
+    let mut reader = Scripted {
+        fill: 0x5A,
+        before: move |_: u32, _: u16| {
+            raise.store(true, std::sync::atomic::Ordering::SeqCst);
+            None
+        },
+    };
+    let opts = PatchOptions::for_patch_pass(false, None, Some(flag));
+    let out = patch(&disc, &mut reader, &iso, &opts).expect("a stop is not an error");
+    assert!(out.halted);
+}
+
+// Once the image cannot be written the pass ends at the next read, not at the next recovery.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_write_ends_the_pass_at_the_next_read() {
+    let disc = guard_disc(2000);
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("full.iso");
+    std::os::unix::fs::symlink("/dev/full", &iso).unwrap();
+    let full = disc.capacity_bytes;
+    let mut map = mapfile::Mapfile::create(&disc.mapfile_for(&iso), full, "vTEST").unwrap();
+    map.record(0, full, mapfile::SectorStatus::Finished)
+        .unwrap();
+    let dead: Vec<u32> = (0..20).map(|i| 200 + i * 20).collect();
+    bad_at(&mut map, &[100]);
+    bad_at(&mut map, &dead);
+    map.flush().unwrap();
+    drop(map);
+    let mut failed = 0u32;
+    let mut reader = Scripted {
+        fill: 0x5A,
+        before: |lba: u32, _: u16| {
+            (lba != 100).then(|| {
+                failed += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                sense_error(lba, 0x03, 0x11)
+            })
+        },
+    };
+    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let r = patch(&disc, &mut reader, &iso, &opts);
+    assert!(matches!(r, Err(Error::IoError { .. })), "{r:?}");
+    assert!(failed < 20, "{failed} reads after the write failed");
+}
+
+// One pass over single bad sectors, returning every `work_done` it reported.
+fn reported_work(bad: &[u32], before: impl FnMut(u32, u16) -> Option<Error> + Send) -> Vec<u64> {
+    let disc = guard_disc(2000);
+    let (_dir, iso) = scratch_patch(&disc, &vec![0u8; 2000 * 2048], |map| bad_at(map, bad));
+    let done = std::sync::Mutex::new(Vec::new());
+    let reporter = |e: &libfreemkv::Event<'_>| {
+        if let libfreemkv::Event::Pass(p) = e {
+            done.lock().unwrap().push(p.work_done);
+        }
+    };
+    let mut reader = Scripted { fill: 0x5A, before };
+    let opts = PatchOptions::for_patch_pass(false, Some(&reporter), None);
+    patch(&disc, &mut reader, &iso, &opts).expect("the pass completes");
+    let seen = done.lock().unwrap().clone();
+    seen
+}
+
+#[test]
+fn a_patch_pass_ends_its_bar_on_the_final_state() {
+    let done = reported_work(&[100, 200], |_, _| None);
+    assert_eq!(done.last(), Some(&(2 * 2048)), "{done:?}");
+}
+
+#[test]
+fn progress_follows_records_held_back_by_the_cadence() {
+    let done = reported_work(&[100, 200, 300], |lba, count| {
+        (lba..lba + count as u32).contains(&300).then(|| {
+            std::thread::sleep(std::time::Duration::from_millis(260));
+            sense_error(lba, 0x03, 0x11)
+        })
+    });
+    let seen = done.iter().filter(|&&d| d == 2 * 2048).count();
+    assert!(seen >= 4, "{done:?}");
+}
+
+#[test]
+fn a_patch_pass_with_no_disc_ends_wedged_not_as_damage() {
+    let mut reader = FixedErrReader {
+        err: |lba| sense_error(lba, 0x02, 0x3A),
+        reads: 0,
+    };
+    let out = patch_bad_sectors("nodisc", &[100], &mut reader);
+    assert!(out.wedged_exit, "a missing disc must end the pass wedged");
+    assert_eq!(reader.reads, 4);
+}
+
+// One 06/28 on the first read, over a disc whose volume descriptors are `witness` and whose
+// other sectors are `rest`. Returns the result, the reads of the bad sectors and the map.
+fn patch_after_unit_attention(
+    witness: u8,
+    rest: u8,
+) -> (Result<PatchOutcome>, u32, Vec<(u64, u64)>) {
+    struct Changed {
+        witness: u8,
+        rest: u8,
+        reported: bool,
+        bad_reads: u32,
+    }
+    impl libfreemkv::sector::SectorSource for Changed {
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            _recovery: bool,
+        ) -> std::result::Result<usize, libfreemkv::Error> {
+            if lba == 100 || lba == 150 {
+                self.bad_reads += 1;
+            }
+            if !std::mem::replace(&mut self.reported, true) {
+                return Err(sense_error(lba, 0x06, 0x28));
+            }
+            for (i, sector) in buf[..count as usize * 2048].chunks_mut(2048).enumerate() {
+                let held = (16..48).contains(&(lba + i as u32));
+                sector.fill(if held { self.witness } else { self.rest });
+            }
+            Ok(count as usize * 2048)
+        }
+    }
+    let disc = guard_disc(200);
+    let mut image = vec![0u8; 200 * 2048];
+    image[16 * 2048..48 * 2048].fill(0x33);
+    let (_dir, iso) = scratch_patch(&disc, &image, |map| bad_at(map, &[100, 150]));
+    let mut reader = Changed {
+        witness,
+        rest,
+        reported: false,
+        bad_reads: 0,
+    };
+    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let r = patch(&disc, &mut reader, &iso, &opts);
+    let map = mapfile::Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
+    let bad = map.ranges_with(&[mapfile::SectorStatus::NonTrimmed]);
+    (r, reader.bad_reads, bad)
+}
+
+// 06/28 with another disc in the drive: nothing read from there on belongs to this image.
+#[test]
+fn a_changed_disc_aborts_the_patch_pass() {
+    let (r, reads, bad) = patch_after_unit_attention(0x77, 0x77);
+    let e = r.expect_err("another disc");
+    assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{e:?}");
+    assert_eq!(reads, 1);
+    assert_eq!(bad, vec![(100 * 2048, 2048), (150 * 2048, 2048)]);
+}
+
+// A reset drive reports 06/28 too: with the same disc the pass goes on.
+#[test]
+fn a_unit_attention_with_the_same_disc_does_not_end_the_pass() {
+    let (r, _, bad) = patch_after_unit_attention(0x33, 0x5A);
+    r.expect("the same disc");
+    assert!(bad.is_empty(), "{bad:?}");
+}

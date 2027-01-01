@@ -39,6 +39,13 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(1000);
 // past any real damage map, so a wrong or planted file fails fast instead of filling memory.
 const MAX_MAPFILE_BYTES: u64 = 256 << 20;
 
+#[cfg(test)]
+thread_local! {
+    // A smaller entry cap for this thread's loads.
+    #[allow(dead_code)]
+    static ENTRY_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Mapfile path for a regular output file: appends `.mapfile` to the output
 /// path.
 ///

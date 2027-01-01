@@ -109,3 +109,15 @@ fn a_fully_read_title_is_zero() {
         "a fully-Finished mapfile must report no loss"
     );
 }
+
+// A title whose clips could not be mapped has no extents: an unreadable map still means its
+// whole size may be lost, not none of it.
+#[test]
+fn a_corrupt_mapfile_reports_an_extentless_title_s_whole_size() {
+    let d = tmpdir("corrupt-extentless");
+    let p = d.join("broken.mapfile");
+    std::fs::write(&p, b"this is not a rescue logfile\n\x00\xff garbage").unwrap();
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.size_bytes = 123 * SECTOR;
+    assert_eq!(bytes_bad_in_title_from_mapfile(&p, &title), 123 * SECTOR);
+}

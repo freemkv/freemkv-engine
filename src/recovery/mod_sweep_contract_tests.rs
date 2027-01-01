@@ -57,6 +57,33 @@ pub(super) fn disc(sectors: u32) -> Disc {
     }
 }
 
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// The text `f` logs on this thread.
+pub(super) fn logged(f: impl FnOnce()) -> String {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    // A second live dispatcher keeps callsite interest from being cached as `never`.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let buf = LogBuf::default();
+    let sink = buf.clone();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(move || sink.clone())
+        .with_ansi(false);
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), f);
+    let bytes = buf.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
 fn opts(resume: bool, skip_on_error: bool) -> SweepOptions<'static> {
     SweepOptions {
         resume,
@@ -533,4 +560,274 @@ fn a_fresh_sweep_does_not_trust_an_image_a_writer_left_after_it_was_emptied() {
         tracing::subscriber::with_default(subscriber, || image_past_the_damage(&iso, false, || {}));
     assert!(left.load(std::sync::atomic::Ordering::SeqCst));
     assert!(past.iter().all(|&b| b == 0), "the old disc's bytes stayed");
+}
+
+// The stall limit sees progress only between items, so one jump's zero-fill goes in pieces.
+#[test]
+fn a_long_gap_fill_is_sent_in_bounded_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("fill.iso");
+    let sectors = 64 + 70_000u32;
+    let d = disc(sectors);
+    let (mut r, flag) = stops_on_damage(sectors, 0, || {});
+    let mut o = opts(false, true);
+    o.batch_sectors = Some(64);
+    o.halt = Some(flag);
+    LONGEST_FILL.with(|m| m.set(0));
+    sweep(&d, &mut r, &iso, &o).expect("a stop is not an error");
+    let longest = LONGEST_FILL.with(|m| m.get());
+    assert!(0 < longest && longest <= 64 << 20, "{longest}");
+    let map = mapfile::Mapfile::load(&d.mapfile_for(&iso)).unwrap();
+    assert_eq!(
+        map.ranges_with(&[mapfile::SectorStatus::NonTrimmed]),
+        vec![(0, (64 + 65_536) * 2048)]
+    );
+}
+
+// Runs `then` once, at the first log event of the UDF (names) target.
+struct OnNamesLog<F>(std::sync::Mutex<Option<F>>);
+
+impl<S, F> tracing_subscriber::Layer<S> for OnNamesLog<F>
+where
+    S: tracing::Subscriber,
+    F: FnOnce() + Send + 'static,
+{
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "freemkv::udf" {
+            let then = self.0.lock().unwrap().take();
+            if let Some(then) = then {
+                then();
+            }
+        }
+    }
+}
+
+// An abandoned writer can rename its old map back after a fresh sweep removed it.
+#[test]
+fn a_fresh_sweep_ignores_a_map_put_back_after_it_removed_the_old_one() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("put-back.iso");
+    let total = 64 * 2048u64;
+    let d = disc(64);
+    let stale = dir.path().join("stale.map");
+    let mut m = mapfile::Mapfile::create(&stale, total, "t").unwrap();
+    m.record(0, total, mapfile::SectorStatus::Finished).unwrap();
+    m.flush().unwrap();
+    drop(m);
+    // A non-empty directory cannot be removed: the warning fires between removal and load.
+    let undo = dir.path().join("put-back.iso.names-undo");
+    std::fs::create_dir(&undo).unwrap();
+    std::fs::write(undo.join("keep"), b"x").unwrap();
+    let map = d.mapfile_for(&iso);
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = ran.clone();
+    let layer = OnNamesLog(std::sync::Mutex::new(Some(move || {
+        std::fs::rename(&stale, &map).unwrap();
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+    })));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        sweep(&d, &mut reader(64, |_| None), &iso, &opts(false, true)).unwrap();
+    });
+    assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    let img = std::fs::read(&iso).unwrap();
+    assert!(img.iter().all(|&b| b == 0xAA), "nothing was read");
+}
+
+#[test]
+fn another_disc_s_map_without_an_image_warns_once_and_starts_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("other.iso");
+    let total = 64 * 2048u64;
+    let mut d = disc(64);
+    let mut aacs = libfreemkv::test_util::aacs_state().version(2).build();
+    aacs.disc_hash = "b".repeat(40);
+    d.aacs = Some(aacs);
+    let other_map = || {
+        let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), total, "t").unwrap();
+        m.set_disc_hash(&"a".repeat(40));
+        m.flush().unwrap();
+    };
+    let o = CopyOptions {
+        decrypt: false,
+        multipass: true,
+        ..Default::default()
+    };
+
+    other_map();
+    let text = logged(|| {
+        copy(&d, &mut reader(64, |_| None), &iso, &o).unwrap();
+    });
+    assert_eq!(text.matches("identity does not match").count(), 1, "{text}");
+    assert!(!text.contains("refusing"), "{text}");
+
+    other_map();
+    std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
+    let text = logged(|| {
+        assert!(copy(&d, &mut reader(64, |_| None), &iso, &o).is_err());
+    });
+    assert_eq!(text.matches("identity does not match").count(), 1, "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_write_from_an_abandoned_writer_misses_the_new_image() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("held.iso");
+    let d = disc(64);
+    std::fs::write(&iso, vec![0u8; 64 * 2048]).unwrap();
+    let mut old = std::fs::OpenOptions::new().write(true).open(&iso).unwrap();
+    let writer = mapfile::Mapfile::create(&d.mapfile_for(&iso), 64 * 2048, "earlier run").unwrap();
+    writer.disown_handle().disown();
+    sweep(&d, &mut reader(64, |_| None), &iso, &opts(false, true)).unwrap();
+    old.write_all(&[0x77u8; 64 * 2048]).unwrap();
+    drop(writer);
+    let img = std::fs::read(&iso).unwrap();
+    assert!(img.iter().all(|&b| b == 0xAA), "the late write landed");
+}
+
+// Bytes past the disc's size are another image's: a resume cuts them, with a map or without.
+#[test]
+fn a_resumed_sweep_cuts_an_image_longer_than_the_disc() {
+    for mapped in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("long.iso");
+        let d = disc(64);
+        std::fs::write(&iso, vec![0x77u8; 100 * 2048]).unwrap();
+        if mapped {
+            let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), 64 * 2048, "t").unwrap();
+            m.record(0, 32 * 2048, mapfile::SectorStatus::Finished)
+                .unwrap();
+            m.flush().unwrap();
+        }
+        sweep(&d, &mut reader(64, |_| None), &iso, &opts(true, true)).unwrap();
+        let len = std::fs::metadata(&iso).unwrap().len();
+        assert_eq!(len, 64 * 2048, "mapped={mapped}");
+    }
+}
+
+// With no map there is nothing to resume: the image's old content must not survive.
+#[test]
+fn a_resume_with_no_mapfile_does_not_keep_the_old_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("no-map.iso");
+    let d = disc(64);
+    std::fs::write(&iso, vec![0x77u8; 64 * 2048]).unwrap();
+    let mut r = reader(64, |lba| (lba >= 32).then_some(Error::Halted));
+    let mut o = opts(true, true);
+    o.batch_sectors = Some(32);
+    let res = sweep(&d, &mut r, &iso, &o).expect("a stop is not an error");
+    assert!(res.halted);
+    let img = std::fs::read(&iso).unwrap();
+    assert_eq!(img.len(), 64 * 2048);
+    assert!(
+        img[32 * 2048..].iter().all(|&b| b == 0),
+        "old bytes survived"
+    );
+}
+
+// A stat that fails says nothing about the map: neither it nor the image may be replaced.
+#[cfg(unix)]
+#[test]
+fn a_copy_whose_mapfile_cannot_be_examined_fails_and_keeps_the_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("loop.iso");
+    let d = disc(64);
+    let mf = d.mapfile_for(&iso);
+    std::fs::write(&iso, vec![0x5Au8; 64 * 2048]).unwrap();
+    // A link to itself: stat answers ELOOP, even to root.
+    std::os::unix::fs::symlink(&mf, &mf).unwrap();
+
+    let o = CopyOptions::default();
+    let r = copy(&d, &mut reader(64, |_| None), &iso, &o);
+    assert!(r.is_err(), "{r:?}");
+    let r = sweep(&d, &mut reader(64, |_| None), &iso, &opts(true, true));
+    assert!(r.is_err(), "{r:?}");
+    assert!(std::fs::read(&iso).unwrap() == vec![0x5Au8; 64 * 2048]);
+    assert!(
+        std::fs::symlink_metadata(&mf).is_ok(),
+        "the map was removed"
+    );
+}
+
+// A stopped whole-disc sweep leaves unread sectors exactly as a stopped staging does.
+#[test]
+fn a_whole_disc_map_with_unread_title_sectors_is_refused_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("whole.iso");
+    let mut d = disc(8192);
+    let mut title = libfreemkv::DiscTitle::empty();
+    title.extents = vec![libfreemkv::disc::Extent {
+        start_lba: 4096,
+        sector_count: 1024,
+    }];
+    d.titles = vec![title];
+    let total = 8192u64 * 2048;
+    let (start, len) = (4096u64 * 2048, 1024u64 * 2048);
+    let stage = |status: Option<mapfile::SectorStatus>| {
+        let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), total, "t").unwrap();
+        m.record(start, len / 2, mapfile::SectorStatus::Finished)
+            .unwrap();
+        if let Some(st) = status {
+            m.record(start + len / 2, len / 2, st).unwrap();
+        }
+        m.flush().unwrap();
+    };
+    stage(None);
+    assert!(matches!(
+        ensure_titles_staged(&iso, &d, &[0]),
+        Err(Error::ImageScoped { .. })
+    ));
+    stage(Some(mapfile::SectorStatus::NonTrimmed));
+    ensure_titles_staged(&iso, &d, &[0]).expect("read-but-damaged sectors are not unread");
+    stage(Some(mapfile::SectorStatus::Finished));
+    ensure_titles_staged(&iso, &d, &[0]).expect("a fully read title passes");
+
+    let mut m = mapfile::Mapfile::create(&d.mapfile_for(&iso), total, "t").unwrap();
+    m.record(0, total, mapfile::SectorStatus::Finished).unwrap();
+    m.flush().unwrap();
+    drop(m);
+    ensure_titles_staged(&iso, &d, &[7]).expect("a whole image with nothing unread");
+}
+
+#[test]
+fn a_sweep_that_ends_in_damage_restores_the_drive_speed() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("speed.iso");
+    let d = disc(64);
+    let (mut r, flag) = stops_on_damage(64, 32, || {});
+    let mut o = opts(false, true);
+    o.batch_sectors = Some(32);
+    o.halt = Some(flag);
+    sweep(&d, &mut r, &iso, &o).expect("a stop is not an error");
+    assert!(r.speeds.contains(&0), "{:?}", r.speeds);
+    assert_eq!(r.speeds.last(), Some(&0xFFFF), "{:?}", r.speeds);
+}
+
+// Before the consumer's first snapshot, this pass's damage must stay in the pending bytes.
+#[test]
+fn damage_before_the_first_snapshot_stays_pending() {
+    let t = 1u64 << 30;
+    let bar = SweepBar {
+        base: mapfile::MapStats {
+            bytes_total: t,
+            bytes_pending: t,
+            bytes_nontried: t,
+            ..Default::default()
+        },
+        done_before: 0,
+        domain: t,
+        total_bytes: t,
+    };
+    let located = libfreemkv::progress::LocatedProgress::default();
+    let p = bar.tick(None, None, 0, &located, 64 << 20, 0);
+    assert_eq!(p.bytes_pending_total, t);
+    let p = bar.tick(None, None, 0, &located, 64 << 20, 16 << 20);
+    assert_eq!(
+        p.bytes_good_total + p.bytes_pending_total + p.bytes_unreadable_total,
+        t
+    );
 }
