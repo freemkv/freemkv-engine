@@ -2101,7 +2101,8 @@ impl SectorSource for OnGrid {
 // unread and shows nothing.
 #[test]
 fn a_refused_warm_up_resets_the_wedge_streak_only_if_it_was_read() {
-    let rows: [(fn() -> Error, u64, u32); 3] = [
+    type Refusal = fn() -> Error;
+    let rows: [(Refusal, u64, u32); 3] = [
         (|| Error::WholeDiscKeyMissing, 1, 0),
         (|| Error::DecryptFailed, 3, 0),
         (|| Error::DecryptFailed, 1, 15),
