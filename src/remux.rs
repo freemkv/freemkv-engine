@@ -1391,34 +1391,65 @@ impl Activity {
     }
 }
 
-// T10 (§2.5): a waiter on `<target>.lock` sees the holder live only while the `.partial`
-// changes size or mtime. Sync and verify change neither, so their real progress bumps the
-// mtime of the file they work on, at most once per `every` (best effort).
+// T10 (§2.5): a waiter on `<target>.lock` sees the holder live only while the `.partial` changes
+// size or mtime. Sync and verify change neither, so their progress bumps its mtime, at most once
+// per `every` and on a thread of its own: a share may write back first, or hang.
 struct LockBeat {
-    file: Option<std::fs::File>,
+    tick: Option<std::sync::mpsc::SyncSender<()>>,
+    ended: std::sync::mpsc::Receiver<()>,
     every: Duration,
     last: Option<Instant>,
-    touch: fn(&std::fs::File),
 }
 
 impl LockBeat {
+    // No file, or no thread for it: no beats (best effort).
     fn new(file: Option<std::fs::File>, every: Duration, touch: fn(&std::fs::File)) -> Self {
+        let (tick, ticks) = std::sync::mpsc::sync_channel::<()>(1);
+        let (over, ended) = std::sync::mpsc::channel::<()>();
+        let started = file.and_then(|file| {
+            let beats = move || {
+                // Dropped in reverse: `ended` closes only once the file is closed.
+                let (_over, file) = (over, file);
+                while ticks.recv().is_ok() {
+                    touch(&file);
+                }
+            };
+            std::thread::Builder::new()
+                .name("freemkv-remux-beat".into())
+                .stack_size(crate::run::SMALL_STACK)
+                .spawn(beats)
+                .ok()
+        });
         Self {
-            file,
+            tick: started.map(|_| tick),
+            ended,
             every,
-            touch,
             last: None,
         }
     }
 
+    // Never blocks: a beat still under way stands for this one.
     fn progressed(&mut self) {
         if self.last.is_some_and(|t| t.elapsed() < self.every) {
             return;
         }
-        if let Some(f) = &self.file {
-            (self.touch)(f);
+        if let Some(tick) = &self.tick {
+            let _ = tick.try_send(());
         }
         self.last = Some(Instant::now());
+    }
+
+    // Ends it once its file is closed, so a rename finds no open handle; one that hangs is left
+    // behind after 2 s or at a Stop.
+    fn stop(self, halt: &EngineHalt<'_>) {
+        use std::sync::mpsc::RecvTimeoutError::Timeout;
+        drop(self.tick);
+        let start = Instant::now();
+        while let Err(Timeout) = self.ended.recv_timeout(WAIT_SLICE) {
+            if halt.is_cancelled() || start.elapsed() >= Duration::from_secs(2) {
+                return;
+            }
+        }
     }
 }
 
@@ -1447,9 +1478,11 @@ fn durable_sync(
             }
         })
     });
-    if synced.is_err() {
+    if synced.is_ok() {
+        beat.stop(halt);
+    } else {
         // Closing may flush to the mount that just stalled (detached, best effort).
-        let _ = std::thread::Builder::new().spawn(move || drop((file, beat)));
+        let _ = std::thread::Builder::new().spawn(move || drop(file));
     }
     synced
 }
@@ -1536,11 +1569,6 @@ fn verify_watched(
     check_probe(path, title, probe?)
 }
 
-// Closing a beat's file may flush to the mount that just stalled: off the caller (best effort).
-fn detach(beat: LockBeat) {
-    let _ = std::thread::Builder::new().spawn(move || drop(beat));
-}
-
 // Waits halt-aware on a worker whose forward progress is the byte count `moved`, reported
 // through `report` and `beat`: `Halted` on a cancel, `TimedOut { op }` after `stall` with no
 // progress. Either return leaks the worker.
@@ -1571,18 +1599,19 @@ fn watch_worker<T>(
             sink.progress(&report(now));
         }
         match done {
-            Ok(result) => return Ok(result),
+            Ok(result) => {
+                beat.stop(halt);
+                return Ok(result);
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(libfreemkv::Error::WorkerLost { op }.into());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if halt.is_cancelled() {
-            detach(beat);
             return Err(libfreemkv::Error::Halted.into());
         }
         if timer.poll(&progress) == Stall::Expired {
-            detach(beat);
             return Err(libfreemkv::Error::TimedOut { op }.into());
         }
     }
