@@ -499,7 +499,8 @@ fn swept_whole(
     iso
 }
 
-// A staged MKV rip of the title at `extent`, resuming the image at `iso`.
+// A staged MKV rip of the title at `extent` (no sectors: a title with no extents), resuming the
+// image at `iso`.
 fn stage_over(
     iso: &std::path::Path,
     extent: (u32, u32),
@@ -508,7 +509,10 @@ fn stage_over(
     abort_on_lost_secs: u64,
 ) -> Result<freemkv_engine::MultipassResult> {
     let mut d = disc();
-    d.titles = vec![title(&[extent])];
+    d.titles = vec![match extent.1 {
+        0 => title(&[]),
+        _ => title(&[extent]),
+    }];
     freemkv_engine::multipass_rip_staged(
         &d,
         reader,
@@ -621,5 +625,23 @@ fn a_staging_narrower_than_its_title_is_not_complete_over_its_damage() {
         assert_eq!(res.unreadable_bytes, 0, "{case}");
         assert_eq!(res.pending_bytes, 0, "{case}");
         assert!(reads.lock().unwrap().iter().all(|&l| in_scope(l)), "{case}");
+    }
+}
+
+// Damage that cannot be placed may be the title's own, in the scope or not.
+#[test]
+fn a_staging_of_a_title_with_no_extents_is_not_complete_over_recorded_damage() {
+    for max_passes in [2, 0] {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = swept_whole(&tmp, &[(0, 4)], &[(20, SectorStatus::NonTrimmed)]);
+        let (mut r, _) = reader(false);
+        let res = stage_over(&iso, (0, 0), &mut r, max_passes, 3600).expect("a scoped staging");
+        let case = format!("{max_passes}: {res:?}");
+        assert!(!res.complete, "{case}");
+        assert_ne!(
+            res.severity,
+            freemkv_engine::DamageSeverity::Clean,
+            "{case}"
+        );
     }
 }

@@ -592,9 +592,15 @@ pub(crate) fn titles_missing(
     let bad = map.ranges_with(&bad_sector_statuses());
     let empty = libfreemkv::DiscTitle::empty();
     let titles = measured_titles(disc, job, &empty);
-    let missing = titles
-        .iter()
-        .map(|t| libfreemkv::disc::bytes_bad_in_title(t, &bad));
+    // A title with no extents cannot be placed: any recorded damage may be its own.
+    let recorded = || {
+        let damage = map.ranges_with(&crate::recovery::mapfile::damage_sector_statuses());
+        damage.iter().map(|r| r.1).fold(0, u64::saturating_add)
+    };
+    let missing = titles.iter().map(|t| match t.extents.is_empty() {
+        true => recorded(),
+        false => libfreemkv::disc::bytes_bad_in_title(t, &bad),
+    });
     Some(missing.fold(0, u64::saturating_add))
 }
 
@@ -1353,13 +1359,14 @@ pub(crate) fn recover(
                 }
                 // A scope narrower than its titles must not hide what they miss.
                 let damage = map.ranges_with(&bad_sector_statuses());
-                let titles_read = verdict.lost_bytes == 0
-                    && titles
-                        .iter()
-                        .all(|t| libfreemkv::disc::bytes_bad_in_title(t, &damage) == 0);
-                // Loss outside the scope is not in `stats`, but the verdict counts it.
+                let missing = titles
+                    .iter()
+                    .map(|t| libfreemkv::disc::bytes_bad_in_title(t, &damage))
+                    .fold(verdict.lost_bytes, u64::max);
+                let titles_read = missing == 0;
+                // What the titles miss outside the scope is not in `stats`.
                 let bad_sectors = match end_of_recovery_bad_sectors(&stats) {
-                    0 => verdict.lost_bytes / SECTOR_BYTES,
+                    0 if scope.is_some() => missing / SECTOR_BYTES,
                     n => n,
                 };
                 (
