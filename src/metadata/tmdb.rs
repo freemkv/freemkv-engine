@@ -879,7 +879,7 @@ const FORMAT_WORDS: &[&str] = &[
 
 // Edition and format codes that are junk in an all-caps label too, where any short word looks
 // like a code. Capitals only: "se" is a word.
-const PACKAGING_CODES: &[&str] = &["ue", "se", "ee", "ce", "edc", "ntsc"];
+const PACKAGING_CODES: &[&str] = &["ue", "se", "ee", "ce", "edc", "ws", "fs", "ntsc", "pal"];
 
 /// Is `s` (lowercased) composed only of roman-numeral letters? Used only to
 /// PREVENT trimming a trailing roman numeral ("Rocky II"): a false positive on
