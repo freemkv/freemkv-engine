@@ -74,7 +74,7 @@ project follows semantic versioning.
 - A staged rip is no longer complete, or rated Clean, over damage in a ripped title that lies outside what was staged.
 - Under `OnPatchFailure::Finish` and `AfterWedge::Stop`, a drive that is gone or empty when a retry pass starts ends the run as wedged and resumable. Its damage was written off as unreadable.
 - When the disc may have been changed during a retry pass and cannot be checked, the pass ends (E4000) instead of writing what may be another disc's data. A drive that is not ready yet is waited for.
-- `bytes_bad_in_title_from_mapfile` reports the recorded damage, up to the title's size, for a title with unknown extents. It said 0.
+- `bytes_bad_in_title_from_mapfile` reports the recorded damage, up to the title's size, for a title with unknown extents. It said 0. It reports `u64::MAX` when neither the map nor the title's size can be read.
 - A recovery resuming a mapfile that does not name its raw/decrypted mode reports the progress it starts from, not zeros.
 - A mapfile with too many gaps or scope ranges is refused, and the largest one accepted can be saved and loaded again.
 - Retry passes no longer read a sector again that the sector before it already brought back.
@@ -90,6 +90,17 @@ project follows semantic versioning.
 - The language names Konkani, Dogri, Marwari, Ainu and Fang match the codes discs carry.
 - Language names are accepted in any case, accented letters included ("BOKMÅL").
 - The episode suggestion no longer runs for hours on a disc with a huge number of titles or segments: the disc is held for review without one.
+- A retry pass, or a resumed copy, with another disc in the drive is refused (E6011 `disc-mismatch`) when the image's volume descriptors show it, also for DVDs and unencrypted Blu-rays. It wrote the other disc's sectors into the image.
+- A disc changed during a retry pass is also noticed when some of its volume descriptors were damaged.
+- A Stop while the drive is checked for a changed disc ends the rip as stopped, not as a drive error.
+- Retry passes on encrypted Blu-rays read along the disc's encryption units: a bad sector costs fewer failed reads, and less good data around it is left behind.
+- A mapfile with comments at the end of its lines (ddrescue's annotated maps), with a file name in another encoding, or saved by ddrescue 1.30 while sweeping is resumed. It was taken for damaged and the image was started over.
+- A mapfile from a current ddrescue keeps its "Created by" line.
+- Damage is no longer reported as outside the main movie when the movie's place on the disc is not known.
+- The damage list of an MKV staging shows only the damage in the part it reads.
+- Retry passes over many small damaged areas report progress about four times a second, not twice per area.
+- A resumed rip waits for a stuck earlier write to the same mapfile also when the path is spelled another way.
+- A failed rename of the decrypted folder no longer leaves a `.names-undo` file beside the image.
 
 ## [1.8.15] — 2026-12-30
 
