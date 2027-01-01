@@ -1476,7 +1476,9 @@ fn a_sequel_is_looked_up_under_its_own_number() {
 
 #[test]
 fn packaging_codes_are_still_peeled() {
-    for code in ["BD3", "UPT1", "G51", "D2", "3D", "4K", "BDROM1"] {
+    for code in [
+        "BD3", "UPT1", "G51", "D2", "3D", "4K", "BDROM1", "DVD5", "DVD9",
+    ] {
         let label = format!("HEAT_{code}");
         assert!(is_confident_match(&label, "Heat", 1995), "{label}");
     }

@@ -169,7 +169,8 @@ fn patch_no_work_on_large_media_never_reads_source() {
             "scoped" => {
                 map.record(2048, 2048, Unreadable).unwrap();
                 map.set_scope(vec![(0, 2048)]);
-                (full - 2048, 0, 2048)
+                // Damage outside the scope is not this pass's to report.
+                (full - 2048, 0, 0)
             }
             "nontried" => {
                 map.record(0, full, NonTried).unwrap();

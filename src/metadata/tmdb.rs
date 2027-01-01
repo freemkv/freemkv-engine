@@ -866,9 +866,10 @@ fn is_roman_numeral(s: &str) -> bool {
 }
 
 // Letters that start a packaging code ("UPT1", "HDR10"), beside the format, region and edition
-// words. Any other word of two letters or more is the title's, so an unknown one is reviewed.
+// words; "dvd" is here because it reads as a roman numeral there. Any other word of two letters
+// or more is the title's, so an unknown one is reviewed.
 const CODE_PREFIXES: &[&str] = &[
-    "ac", "cd", "dd", "disc", "disk", "dts", "hdr", "mpeg", "upt",
+    "ac", "cd", "dd", "disc", "disk", "dts", "dvd", "hdr", "mpeg", "upt",
 ];
 
 // Words that number the parts of one title: part 1 is often filed under the title alone.
