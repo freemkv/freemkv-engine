@@ -31,12 +31,16 @@ fn human_bytes(b: u64) -> String {
     }
 }
 
-/// `s` for a log line: control characters (newlines, terminal escapes) escaped, so
-/// disc- or error-borne text cannot forge lines or drive a terminal.
+/// `s` for a log line: control characters (newlines, terminal escapes), line separators and
+/// text-direction marks escaped, so disc- or error-borne text cannot forge or reorder lines.
 pub(crate) fn log_safe(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if c.is_control() {
+        let reorders = matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        );
+        if c.is_control() || reorders {
             out.extend(c.escape_default());
         } else {
             out.push(c);
