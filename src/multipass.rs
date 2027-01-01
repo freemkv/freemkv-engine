@@ -1021,7 +1021,7 @@ fn is_drive_fault(e: &libfreemkv::Error, io_failed: bool) -> bool {
 }
 
 // Whether `e` says the output stopped taking data: its mapfile is not read or written again.
-fn output_hung(e: &libfreemkv::Error) -> bool {
+pub(crate) fn output_hung(e: &libfreemkv::Error) -> bool {
     use libfreemkv::Error as E;
     matches!(
         e,
@@ -1207,7 +1207,10 @@ pub(crate) fn recover(
             match swept {
                 Ok(sr) => break sr,
                 Err(e) if is_drive_fault(&e, io_failed) => {
-                    if halt.is_cancelled() || !host.recover_transport(attempt, &e) {
+                    if halt.is_cancelled()
+                        || halt.output_hung()
+                        || !host.recover_transport(attempt, &e)
+                    {
                         return Err(failed(e));
                     }
                     last_err = Some(e);
@@ -1351,7 +1354,7 @@ pub(crate) fn recover(
                         && !e.scsi_sense().is_some_and(|s| s.is_unit_attention()) =>
                 {
                     milestone(sink, RecoveryEvent::PatchFailed { pass, error: &e });
-                    if output_hung(&e) {
+                    if output_hung(&e) || halt.output_hung() {
                         halt.mark_output_hung();
                         hung = Some(e.into());
                     }

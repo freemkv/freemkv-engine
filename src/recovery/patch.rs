@@ -1854,6 +1854,7 @@ fn patch_linked(
     // `Pipeline::finish` once hung joining a wedged consumer and swallowed a halt.
     let consumer_failed = pipe.consumer_failed();
     let mut finish_result = super::finish_bounded_disowning(pipe, &finish_halt, &map_disown);
+    super::note_hung_output(&finish_result, halt);
     if let Some(stats) = super::saved_at_stop(&finish_result, &finish_halt, &map_disown) {
         finish_result = Ok(PatchSummary { stats });
         state.halted = true;

@@ -673,6 +673,13 @@ pub(crate) fn pass_failure<R>(
     }
 }
 
+// Notes an output that stopped taking data, whichever error the pass then ends with.
+fn note_hung_output<R>(finished: &Result<R>, halt: &EngineHalt<'_>) {
+    if finished.as_ref().is_err_and(crate::multipass::output_hung) {
+        halt.mark_output_hung();
+    }
+}
+
 // A failed image write/seek: earlier records may cover bytes that never reach disk (a
 // latched writeback error surfaces on a LATER write), so the mapfile stops persisting.
 pub(crate) fn image_write_failed(map: &mapfile::Mapfile, e: std::io::Error) -> Error {
@@ -1896,6 +1903,7 @@ fn sweep_linked(
     // `Pipeline::finish` would re-block on the stalled consumer, so Stop never returns.
     let consumer_failed = pipe.consumer_failed();
     let summary = finish_bounded_disowning(pipe, &send_halt, &map_disown);
+    note_hung_output(&summary, halt);
 
     // The producer's error wins, unless the consumer's apply failed first: then its write
     // error is the cause (see `pass_failure`).
