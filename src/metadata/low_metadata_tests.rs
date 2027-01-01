@@ -601,3 +601,11 @@ fn one_clients_rejected_key_does_not_silence_another() {
     let logs = sink.0.lock().unwrap();
     assert_eq!(*logs, ["TMDB API key rejected (HTTP 401)"]);
 }
+
+#[test]
+fn low_sink_reports_a_reply_of_the_wrong_shape() {
+    assert_client_calls_fail(
+        &ok_response(r#"{"error":"login required"}"#),
+        "not a TMDB answer",
+    );
+}

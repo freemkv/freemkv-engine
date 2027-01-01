@@ -1472,3 +1472,117 @@ fn a_stop_is_seen_while_a_lock_beat_hangs() {
         untouched(&target, mtime);
     }
 }
+
+// Two remuxes given one stage take turns on it: the second waits for the first, and each
+// lands its own bytes.
+#[test]
+fn two_remuxes_never_share_one_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    for sub in ["a", "b", "ssd"] {
+        std::fs::create_dir(dir.path().join(sub)).unwrap();
+    }
+    let a = dir.path().join("a/Movie.mkv");
+    let b = dir.path().join("b/Movie.mkv");
+    let stage = dir.path().join("ssd/1.mkv.partial");
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (t1, s1) = (a.clone(), stage.clone());
+    let first = std::thread::spawn(move || {
+        let (sink, op) = (Events::default(), Halt::new());
+        run_staged(&t1, &s1, &sink, &op, &OsRemuxIo, |dest| {
+            let path = dest.strip_prefix("mkv://").unwrap().to_string();
+            std::fs::write(&path, good())?;
+            wait.recv().unwrap(); // holds the stage with its output written
+            Ok(outcome(true))
+        })
+    });
+    let t0 = Instant::now();
+    while !stage.exists() && t0.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stage.exists(), "the first remux wrote its stage");
+    let second_muxed = Arc::new(AtomicBool::new(false));
+    let (t2, s2, seen) = (b.clone(), stage.clone(), second_muxed.clone());
+    let second = std::thread::spawn(move || {
+        let (sink, op) = (Events::default(), Halt::new());
+        run_staged(&t2, &s2, &sink, &op, &OsRemuxIo, |dest| {
+            seen.store(true, Ordering::SeqCst);
+            writes(mkv(600.0, Some(597), 2), true)(dest)
+        })
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let early = second_muxed.load(Ordering::SeqCst);
+    go.send(()).unwrap();
+    let (first, second) = (first.join().unwrap(), second.join().unwrap());
+    assert!(!early, "two writers on one stage");
+    first.expect("the first lands");
+    second.expect("the second proceeds after the first");
+    assert_eq!(std::fs::read(&a).unwrap(), good());
+    assert_eq!(std::fs::read(&b).unwrap(), mkv(600.0, Some(597), 2));
+    assert!(!sidecar_for(&stage).exists(), "the stage's lock is gone");
+}
+
+// A remux waiting on a stage watches the stage, which its holder must keep changing while it
+// copies to the share.
+#[test]
+fn a_stage_stays_observable_during_the_copy() {
+    struct Stamps {
+        stage: PathBuf,
+        at: Mutex<Vec<(String, Option<std::time::SystemTime>)>>,
+    }
+    impl Sink for Stamps {
+        fn event(&self, e: &Event<'_>) {
+            if let Event::Phase { name } = e {
+                let m = std::fs::metadata(&self.stage).and_then(|m| m.modified());
+                self.at.lock().unwrap().push((name.to_string(), m.ok()));
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("Movie.mkv");
+    let stage = dir.path().join("7.mkv.partial");
+    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    rio.write.delay = Duration::from_millis(20);
+    rio.timing.activity_every = Duration::from_millis(10);
+    let mut bytes = good();
+    bytes.resize(16 << 20, 0);
+    let sink = Stamps {
+        stage: stage.clone(),
+        at: Mutex::default(),
+    };
+    let mux = writes(bytes, true);
+    let _ = run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux);
+    let at = sink.at.lock().unwrap().clone();
+    let copy = at.iter().position(|(n, _)| n == "copy").expect("copied");
+    let sync = at[copy..]
+        .iter()
+        .find(|(n, _)| n == "sync")
+        .expect("synced");
+    assert_ne!(
+        at[copy].1, sync.1,
+        "no holder progress visible on the stage"
+    );
+}
+
+// The mux's final flush changes neither size nor mtime: its progress must move the file a
+// lock waiter watches.
+#[test]
+fn a_remux_holder_stays_observable_during_the_muxs_final_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Movie.mkv.partial");
+    std::fs::write(&path, good()).unwrap();
+    let dest = format!("mkv://{}", path.display());
+    let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    let op = Halt::new();
+    let halt = EngineHalt::new(&op, None);
+    let events = Events::default();
+    let stamps = with_mux_beat(&dest, &events, &halt, &rio, |sink| {
+        let mut stamps = Vec::new();
+        for n in 1..=10 {
+            sink.progress(&activity("sync", n, 10));
+            std::thread::sleep(Duration::from_millis(20));
+            stamps.push(std::fs::metadata(&path).unwrap().modified().unwrap());
+        }
+        stamps
+    });
+    assert!(stamps.windows(2).any(|w| w[0] != w[1]), "{stamps:?}");
+}

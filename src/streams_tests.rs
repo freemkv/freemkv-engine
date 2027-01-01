@@ -1085,3 +1085,14 @@ fn language_names_ignore_the_case_of_every_letter() {
         );
     }
 }
+
+// A name isolang does not know costs one look at its table for the whole run, not one a call.
+#[test]
+fn a_language_name_lookup_reads_the_table_once() {
+    assert!(stream_lang("qaa").is_none());
+    NAMES_READ.with(|n| n.set(0));
+    for _ in 0..3 {
+        assert!(stream_lang("qaa").is_none());
+    }
+    assert_eq!(NAMES_READ.with(std::cell::Cell::get), 0);
+}

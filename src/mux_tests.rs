@@ -1463,3 +1463,15 @@ fn a_mux_and_its_flush_are_not_capped_at_a_drives_speed() {
         assert!(ticks[1].speed_bps > 1024 << 20, "{pass}: {:?}", ticks[1]);
     }
 }
+
+#[test]
+fn log_safe_escapes_line_separators_and_direction_marks() {
+    for c in [
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202E}',
+        '\u{2066}', '\u{2069}',
+    ] {
+        let want = format!("a{}b", c.escape_default());
+        assert_eq!(log_safe(&format!("a{c}b")), want);
+    }
+    assert_eq!(log_safe("é千"), "é千");
+}
