@@ -573,9 +573,34 @@ fn fresh_null_map(map: &std::path::Path) -> crate::Result<()> {
     let builder = std::fs::DirBuilder::new();
     if let Some(folder) = map.parent() {
         // Usually there already; if it cannot be made, creating the map fails and says why.
-        let _ = builder.create(folder);
+        match builder.create(folder) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => private_folder(folder)
+                .inspect_err(|_| {
+                    tracing::warn!(
+                        target: "freemkv::engine",
+                        "the null test's temp folder is not private to this user"
+                    );
+                })?,
+            _ => {}
+        }
     }
     crate::recovery::stale_mapfile_removed(std::fs::remove_file(map))
+}
+
+// The folder was there already: it must be a real one, and ours to make private.
+#[cfg(unix)]
+fn private_folder(folder: &std::path::Path) -> crate::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let io = |e: std::io::Error| libfreemkv::Error::from(e);
+    if !std::fs::symlink_metadata(folder).map_err(io)?.is_dir() {
+        return Err(io(std::io::ErrorKind::PermissionDenied.into()));
+    }
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).map_err(io)
+}
+
+#[cfg(not(unix))]
+fn private_folder(_folder: &std::path::Path) -> crate::Result<()> {
+    Ok(())
 }
 
 // A whole-disc copy (decrypted unless raw) into `path`: one plain pass, one resumable pass
