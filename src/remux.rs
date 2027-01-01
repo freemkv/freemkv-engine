@@ -1085,7 +1085,6 @@ fn land_verified(
         }
         remove_stale_partial(&target_partial)?;
         copy_staged(partial, &target_partial, halt, sink, rio, timing)?;
-        durable_sync(rio, &target_partial, halt, sink, timing)?;
         // Check the NAS copy itself before replacing an existing library file.
         verify(&target_partial)?;
     }
@@ -1167,8 +1166,9 @@ fn copy_staged(
         .stack_size(crate::run::SMALL_STACK)
         .spawn(move || {
             let result = copy_all(&mut src, &mut dst, &count, &stop);
-            drop((src, dst));
+            // Sent before the close, which may flush for minutes: the sync below waits on that.
             let _ = tx.send(result);
+            drop((src, dst));
         })?;
     let speed = std::cell::RefCell::new(crate::SpeedEstimator::new());
     let report = |done: u64| {
@@ -1200,12 +1200,13 @@ fn copy_staged(
         }
     }
     let done = watched??;
-    let have = match done {
-        n if n != total => n,
-        _ => std::fs::metadata(destination)?.len(),
-    };
-    if have != total {
-        let want = total;
+    let want = total;
+    if done != want {
+        return Err(libfreemkv::Error::StagedCopySizeMismatch { have: done, want }.into());
+    }
+    durable_sync(rio, destination, halt, sink, timing)?;
+    let have = std::fs::metadata(destination)?.len();
+    if have != want {
         return Err(libfreemkv::Error::StagedCopySizeMismatch { have, want }.into());
     }
     Ok(())
