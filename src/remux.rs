@@ -273,8 +273,8 @@ impl Sink for OpenedWatch<'_> {
 }
 
 // A key refusal before any title started (E7022/E7026/E7034, or a halt), as the loop would
-// report it: a refusal is the first planned title's TitleStart + TitleDone(Err), so a
-// consumer never reads it as a Stop; a halt stays silent, as a Stop between titles is.
+// report it: a refusal is the first planned title's TitleStart, TitleDone(Err) and TitleFailed,
+// so a consumer never reads it as a Stop; a halt stays silent, as a Stop between titles is.
 fn refused_up_front(
     e: libfreemkv::Error,
     plan: &MuxPlan,
@@ -301,6 +301,9 @@ fn refused_up_front(
             dest: &dest,
             result: result.as_ref(),
         });
+        if let Err(error) = &result {
+            sink.event(&Event::TitleFailed { idx: first, error });
+        }
     }
     match verdict {
         TitleResult::Halted => RipOutcome::Halted,
