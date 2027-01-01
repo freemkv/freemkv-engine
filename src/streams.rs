@@ -596,13 +596,13 @@ pub(crate) fn canonical_or_raw(tag: Option<&str>) -> Option<String> {
 /// such a code. `None` if unrecognized. The whole tag is looked up first: a name can start with
 /// another language's code ("Aka-Bea" is not Akan).
 pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
-    let lower = tag.trim().to_ascii_lowercase();
+    let lower = tag.trim().to_lowercase();
     if lower.is_empty() {
         return None;
     }
     code_lang(&lower)
-        .or_else(|| Language::from_name_lowercase(&lower))
         .or_else(|| everyday_name(&lower).and_then(Language::from_639_3))
+        .or_else(|| isolang_name(&lower))
         .or_else(|| {
             // A POSIX locale's encoding and modifier ("en_US.UTF-8", "sr_RS@latin") say nothing
             // about the language.
@@ -615,6 +615,12 @@ pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
                 None => code_lang(locale),
             }
         })
+}
+
+// The first language isolang calls `name` (lowercase). Its own lookup folds ASCII letters only.
+fn isolang_name(name: &str) -> Option<Language> {
+    let name = name.to_owned();
+    Language::match_names(move |known| known.to_lowercase() == name).next()
 }
 
 // A lowercase code's language: 639-1 two-letter (withdrawn codes that discs carry through their
@@ -727,8 +733,9 @@ fn bib_to_terminologic(code: &str) -> Option<&'static str> {
     })
 }
 
-// English names isolang lacks, as it knows one name per language: the other names of the
-// ISO 639-2 code list, and the usual ones for Greek, Persian, Mandarin and Cantonese.
+// English names isolang lacks, as it knows one name per language: the other names of the ISO
+// 639-2 code list, and usual ones ("Greek", "Farsi"). Also names it gives first to a language
+// with no ISO 639-2 code, while discs carry the other ("Konkani" is `kok`, not `knn`).
 fn everyday_name(name: &str) -> Option<&'static str> {
     Some(match name {
         "greek" => "ell",
@@ -747,6 +754,11 @@ fn everyday_name(name: &str) -> Option<&'static str> {
         "kyrgyz" => "kir",
         "uyghur" => "uig",
         "haitian creole" => "hat",
+        "ainu" => "ain",
+        "dogri" => "doi",
+        "fang" => "fan",
+        "konkani" => "kok",
+        "marwari" => "mwr",
         _ => return None,
     })
 }
