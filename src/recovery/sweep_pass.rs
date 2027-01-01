@@ -68,7 +68,7 @@ impl SweepBar {
     }
 }
 
-// `sweep_in` with `lib`, the libfreemkv token that follows `halt`.
+// `sweep_titled` with `lib`, the libfreemkv token that follows `halt`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sweep_linked(
     disc: &libfreemkv::Disc,

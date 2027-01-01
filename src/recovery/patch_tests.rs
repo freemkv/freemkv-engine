@@ -2072,7 +2072,7 @@ fn a_stopped_patch_on_an_abandoned_output_reports_the_blanked_units_it_saved() {
     let opts = PatchOptions::for_patch_pass(false, None, None);
     crate::recovery::FIRST_BLANKED.set(40);
     crate::recovery::TEARDOWN_ERROR.set(Some(|| Error::Halted));
-    let out = patch_in(&disc, &mut reader, &iso, &opts, &halt);
+    let out = patch_titled(&disc, &mut reader, &iso, &opts, &halt, None, None);
     crate::recovery::FIRST_BLANKED.set(0);
     crate::recovery::TEARDOWN_ERROR.set(None);
     let out = out.expect("a stop is not an error");

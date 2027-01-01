@@ -531,7 +531,7 @@ pub fn patch_with(
     opts: &PatchOptions,
 ) -> crate::EngineOutcome<PatchOutcome> {
     let halt = crate::EngineHalt::new(op, opts.halt.clone());
-    let r = patch_in(disc, reader, path, opts, &halt);
+    let r = patch_titled(disc, reader, path, opts, &halt, None, None);
     crate::EngineOutcome::from_result(r, &halt, |r| r.halted)
 }
 
@@ -550,28 +550,12 @@ pub fn patch(
     path: &std::path::Path,
     opts: &PatchOptions,
 ) -> Result<PatchOutcome> {
-    patch_in(
-        disc,
-        reader,
-        path,
-        opts,
-        &EngineHalt::legacy(opts.halt.clone()),
-    )
+    let halt = EngineHalt::legacy(opts.halt.clone());
+    patch_titled(disc, reader, path, opts, &halt, None, None)
 }
 
-// A patch pass under `halt`, which already holds `opts.halt`.
-pub(crate) fn patch_in(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &PatchOptions,
-    halt: &EngineHalt<'_>,
-) -> Result<PatchOutcome> {
-    patch_titled(disc, reader, path, opts, halt, None, None)
-}
-
-// `patch_in` reporting `main_title` (an index into `disc.titles`; `None`: title 0) as the
-// main title in its progress.
+// A patch pass under `halt`, which already holds `opts.halt`, reporting `main_title` (an index
+// into `disc.titles`; `None`: title 0) as the main title in its progress.
 // `scope` limits it to a staging's sectors when the map records none (see `scope_of_pass`).
 pub(crate) fn patch_titled(
     disc: &libfreemkv::Disc,
@@ -586,7 +570,7 @@ pub(crate) fn patch_titled(
     halt.linked(|lib| patch_linked(disc, reader, path, opts, halt, lib, main_title, scope))
 }
 
-// `patch_in` with `lib`, the libfreemkv token that follows `halt`.
+// `patch_titled` with `lib`, the libfreemkv token that follows `halt`.
 #[allow(clippy::too_many_arguments)]
 fn patch_linked(
     disc: &libfreemkv::Disc,
