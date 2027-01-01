@@ -168,12 +168,14 @@ fn mux_titles(
         let watch = OpenedWatch::new(sink, &dest);
         let result = mux(idx, plan.selection_for(idx), &dest, &watch);
         let result = result.and_then(|outcome| finished(outcome, idx, halt));
-        if result.is_err()
-            && let Some(path) = watch.still_opened()
-            && let Err(e) = std::fs::remove_file(path)
-        {
+        let left = match result.is_err().then(|| watch.still_opened()) {
+            Some(Ok(Some(path))) => std::fs::remove_file(path).err().map(|e| ("removed", e)),
+            Some(Err(e)) => Some(("checked", e)),
+            _ => None,
+        };
+        if let (Some((what, e)), Some(path)) = (left, watch.path.as_deref()) {
             let line = format!(
-                "title {} is incomplete and its file could not be removed: {}: {e}",
+                "title {} is incomplete and its file could not be {what}: {}: {e}",
                 idx + 1,
                 path.display()
             );
@@ -239,12 +241,21 @@ impl<'a> OpenedWatch<'a> {
     }
 
     // The destination, if it is still the regular file the mux opened (never a symlink, whose
-    // unlink would remove the link, not the file): same identity. No identity: none.
-    fn still_opened(&self) -> Option<&Path> {
-        let path = self.path.as_deref()?;
-        let opened = (*self.opened.get()?)?;
-        let regular = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
-        (regular && file_id(path) == Some(opened)).then_some(path)
+    // unlink would remove the link, not the file): same identity. No identity: none. An error:
+    // it may be there, and could not be looked at.
+    fn still_opened(&self) -> io::Result<Option<&Path>> {
+        let (Some(path), Some(Some(opened))) = (self.path.as_deref(), self.opened.get()) else {
+            return Ok(None);
+        };
+        let seen = std::fs::symlink_metadata(path).and_then(|m| match m.is_file() {
+            true => libfreemkv::io::artifact_lock::file_identity(path).map(Some),
+            false => Ok(None),
+        });
+        match seen {
+            Ok(id) => Ok((id == Some(*opened)).then_some(path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
