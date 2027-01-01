@@ -10,7 +10,7 @@ use crate::test_fixtures::{
 };
 use crate::{Mapfile, RipOutcome, mapfile_path_for, mux_image_titles};
 use libfreemkv::error::{E_AACS_VID_NEEDS_DISC, E_NO_DISC_KEY};
-use libfreemkv::keys::{KeyRing, KeyScope};
+use libfreemkv::keys::{ForensicState, KeyRing, KeyScope};
 use libfreemkv::{Error, SectorSource};
 use std::path::Path;
 
@@ -226,6 +226,45 @@ fn known_set_makes_no_key_request_fmts() {
         Some(VID),
         "with the seed's in-memory VID (coord 3)"
     );
+}
+
+// The drive could not read the forensic segment table, so its set holds no forensic keys. The
+// image has the table: the keys are asked for from there, and a source that no longer answers
+// leaves the drive's set in use.
+#[test]
+fn a_segment_table_only_the_image_has_is_resolved_from_it() {
+    let fx = fmts_image();
+    let (table, _) = fx.img.files[2];
+    let drive = Drive::new(&fx.img.image);
+    drive.set(Damage::Range(table, table + 1));
+    let calls = Calls::default();
+    let both: &[(Answer, &[[u8; 16]])] = &[(Answer::Online, &[K1, K2])];
+    let scope = KeyScope::Titles(vec![0, 1, 2]);
+    let set = KeyRing::acquire_for_disc(
+        &fx.disc,
+        &mut drive.clone(),
+        scope.clone(),
+        &fmts_factory(both, &[F1, F2], &calls),
+        Default::default(),
+        &libfreemkv::Ctx::default(),
+    )
+    .unwrap()
+    .keys;
+    assert_eq!(set.status().forensic, ForensicState::None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = ImageSource::Iso(fx.write(dir.path(), "uhd.iso"));
+    let open = |specs: &[(Answer, &[[u8; 16]])], fmts: &[[u8; 16]]| {
+        let f = fmts_factory(specs, fmts, &Calls::default());
+        let opts = OpenImageOptions {
+            disc: Some(fmts_image().disc),
+            scope: Some(scope.clone()),
+            ..OpenImageOptions::seeded(f, set.clone())
+        };
+        open_image_with(&src, opts).map(|o| o.keys.status().forensic)
+    };
+    assert_eq!(open(both, &[F1, F2]).unwrap(), ForensicState::Resolved);
+    assert_eq!(open(&[], &[]).unwrap(), ForensicState::None);
 }
 
 /// EK12 (KU §3.2, §7.7 item 2): the engine image front door resolves once and hands the set
