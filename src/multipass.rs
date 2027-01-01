@@ -107,7 +107,7 @@ pub struct LossVerdict {
     pub aborts: bool,
 }
 
-/// The loss verdict for `titles` over the confirmed-unreadable `bad_ranges`, against
+/// The loss verdict for `titles` over the damaged `bad_ranges`, against
 /// `abort_on_lost_secs` (already [`effective_abort_secs`] for an ISO).
 pub fn loss_verdict(
     is_iso_output: bool,
@@ -581,6 +581,23 @@ fn measured_titles<'a>(
     }
 }
 
+// Unread or damaged bytes of the ripped titles in the map at `map_path`; `None`: it cannot be
+// read. A scope narrower than its titles must not hide what they miss.
+pub(crate) fn titles_missing(
+    disc: &libfreemkv::Disc,
+    job: &Job,
+    map_path: &std::path::Path,
+) -> Option<u64> {
+    let map = Mapfile::load(map_path).ok()?;
+    let bad = map.ranges_with(&bad_sector_statuses());
+    let empty = libfreemkv::DiscTitle::empty();
+    let titles = measured_titles(disc, job, &empty);
+    let missing = titles
+        .iter()
+        .map(|t| libfreemkv::disc::bytes_bad_in_title(t, &bad));
+    Some(missing.fold(0, u64::saturating_add))
+}
+
 // [`measured_scope_bad`] over every measured title: `None` if any is unscopable. ISO scope is
 // whole-disc (the same count for each title), so it is taken once, not summed.
 fn titles_scope_bad(
@@ -652,7 +669,7 @@ pub struct MultipassResult {
     /// title with no extents (see [`Self::lost_bytes`]), an unreadable damage record, or a
     /// run that stopped before the verdict.
     pub main_lost_ms: f64,
-    /// Unreadable bytes the loss verdict counted ([`LossVerdict::lost_bytes`]): the whole
+    /// Damaged bytes the loss verdict counted ([`LossVerdict::lost_bytes`]): the whole
     /// disc for an ISO, the ripped titles' otherwise. The loss when `main_lost_ms` is NaN.
     /// A run with no verdict (halted, wedged, single pass) counts the whole image's.
     pub lost_bytes: u64,
@@ -675,7 +692,8 @@ pub struct MultipassResult {
     /// included: there [`RecoveryEvent::PassDone`] says which pass a fault ended.
     pub wedged: bool,
     /// True when the image ended with zero unreadable and zero pending bytes (the whole disc,
-    /// or a staged image's scope), and the run was neither halted nor aborted for loss.
+    /// or a staged image's scope), no ripped title has unread or damaged sectors, even outside
+    /// that scope, and the run was neither halted nor aborted for loss.
     /// NOT narrowed to the ripped titles by [`MultipassOpts::is_iso_output`].
     pub complete: bool,
 }
@@ -1335,15 +1353,21 @@ pub(crate) fn recover(
                 }
                 // A scope narrower than its titles must not hide what they miss.
                 let damage = map.ranges_with(&bad_sector_statuses());
-                let titles_read = titles
-                    .iter()
-                    .all(|t| libfreemkv::disc::bytes_bad_in_title(t, &damage) == 0);
+                let titles_read = verdict.lost_bytes == 0
+                    && titles
+                        .iter()
+                        .all(|t| libfreemkv::disc::bytes_bad_in_title(t, &damage) == 0);
+                // Loss outside the scope is not in `stats`, but the verdict counts it.
+                let bad_sectors = match end_of_recovery_bad_sectors(&stats) {
+                    0 => verdict.lost_bytes / SECTOR_BYTES,
+                    n => n,
+                };
                 (
                     verdict,
                     stats.bytes_good,
                     stats.bytes_unreadable,
                     stats.bytes_pending,
-                    end_of_recovery_bad_sectors(&stats),
+                    bad_sectors,
                     titles_read,
                 )
             }
@@ -1484,7 +1508,14 @@ fn single_pass(
     // Clean is a claim about the DISC, not the plan. `bytes_pending` is safe here (unlike
     // the aggregate `bad_sector_count` forbids): every un-halted route has read all it
     // covers (the disc, or its scope), so what is pending is retryable damage.
-    let bad_sectors = bad_sector_count(cr.bytes_unreadable, cr.bytes_pending);
+    let missing = match scope {
+        Some(_) => titles_missing(disc, job, &disc.mapfile_for(iso_path)),
+        None => Some(0),
+    };
+    let bad_sectors = match bad_sector_count(cr.bytes_unreadable, cr.bytes_pending) {
+        0 => missing.map_or(1, |b| b / SECTOR_BYTES),
+        n => n,
+    };
     Ok(MultipassResult {
         unreadable_bytes: cr.bytes_unreadable,
         pending_bytes: cr.bytes_pending,
@@ -1509,7 +1540,7 @@ fn single_pass(
         // report: `recovery::copy` aborts the pass on a bridge crash
         // rather than continuing past it.
         wedged: false,
-        complete: cr.complete,
+        complete: cr.complete && missing == Some(0),
     })
 }
 

@@ -735,14 +735,16 @@ fn scoped_pass(
         };
         let p =
             crate::recovery::patch_titled(disc, reader, path, &opts, eh, main_title, Some(&scope))?;
-        return Ok(CopyResult::new(
+        let mut copy = CopyResult::new(
             p.bytes_total,
             p.bytes_good,
             p.bytes_unreadable,
             p.bytes_pending,
             p.bytes_recovered_this_pass,
             p.halted,
-        ));
+        );
+        copy.complete &= crate::multipass::titles_missing(disc, job, &map_path) == Some(0);
+        return Ok(copy);
     }
     let opts = crate::SweepOptions {
         decrypt,
@@ -753,7 +755,10 @@ fn scoped_pass(
         halt: None,
         keys: job.keys.clone(),
     };
-    crate::recovery::sweep_titled(disc, reader, path, &opts, Some(scope), eh, main_title)
+    let mut copy =
+        crate::recovery::sweep_titled(disc, reader, path, &opts, Some(scope), eh, main_title)?;
+    copy.complete &= crate::multipass::titles_missing(disc, job, &map_path) == Some(0);
+    Ok(copy)
 }
 
 // The recovery's bytes as a copy's, no more complete than its own verdict.

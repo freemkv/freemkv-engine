@@ -605,13 +605,21 @@ fn out_of_scope_damage_stays_retryable_after_a_staging() {
 // A tolerated loss in a title the scope cuts short still leaves the run incomplete.
 #[test]
 fn a_staging_narrower_than_its_title_is_not_complete_over_its_damage() {
-    let tmp = tempfile::tempdir().unwrap();
-    let iso = swept_whole(&tmp, &[(0, 8), (32, 16)], &[(44, SectorStatus::NonTrimmed)]);
-    let (mut r, reads) = reader(false);
-    let res = stage_over(&iso, (32, 16), &mut r, 2, 3600).expect("a scoped staging");
-    assert!(!res.complete, "{res:?}");
-    assert!(!res.aborted_for_loss, "{res:?}");
-    assert_eq!(res.unreadable_bytes, 0, "{res:?}");
-    assert_eq!(res.pending_bytes, 0, "{res:?}");
-    assert!(reads.lock().unwrap().iter().all(|&l| in_scope(l)));
+    for max_passes in [2, 0] {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = swept_whole(&tmp, &[(0, 8), (32, 16)], &[(44, SectorStatus::NonTrimmed)]);
+        let (mut r, reads) = reader(false);
+        let res = stage_over(&iso, (32, 16), &mut r, max_passes, 3600).expect("a scoped staging");
+        let case = format!("{max_passes}: {res:?}");
+        assert!(!res.complete, "{case}");
+        assert_ne!(
+            res.severity,
+            freemkv_engine::DamageSeverity::Clean,
+            "{case}"
+        );
+        assert!(!res.aborted_for_loss, "{case}");
+        assert_eq!(res.unreadable_bytes, 0, "{case}");
+        assert_eq!(res.pending_bytes, 0, "{case}");
+        assert!(reads.lock().unwrap().iter().all(|&l| in_scope(l)), "{case}");
+    }
 }
