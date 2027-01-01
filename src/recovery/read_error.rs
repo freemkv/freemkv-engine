@@ -325,7 +325,7 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
         tracing::warn!(
             target: "freemkv::disc",
             phase = "fastfail_escalation",
-            errors_in_zone = ctx.total_errors,
+            total_errors = ctx.total_errors,
             ms_since_last_success,
             new_family = ?current_family,
             "drive escalated into the fast-fail sense family (was returning recoverable medium \
