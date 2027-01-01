@@ -262,7 +262,7 @@ enum ReadHit {
     Fatal,
 }
 
-// Waits it out; a Stop, which the tick carries, cuts it short.
+// Waits for a drive that has no disc ready; a Stop, which the tick carries, cuts it short.
 fn pause_absent(ctx: &mut HandlerCtx) {
     let mut left = ABSENT_PAUSE_MS;
     while left > 0 {
@@ -275,16 +275,53 @@ fn pause_absent(ctx: &mut HandlerCtx) {
     }
 }
 
-// Whether the drive still holds the disc the image came from: a drive that was reset reports
-// 06/28 too. With nothing to compare, or no answer, it is not known to be another one.
-fn same_disc(reader: &mut dyn SectorSource, witness: Option<&[u8]>) -> bool {
-    let Some(want) = witness else { return true };
+/// Failed reads of the volume descriptors after a 06/28 before the disc is taken for another.
+const WITNESS_TRIES: u32 = 3;
+/// Pauses for a drive that is not ready yet, about a minute, as `Drive::wait_ready` allows.
+const WITNESS_WAITS: u32 = 20;
+
+// What a drive that reported 06/28 holds: a reset drive reports it for the same disc too.
+enum AfterChange {
+    SameDisc,
+    OtherDisc,
+    DeadBus,
+}
+
+// Compares the disc's volume descriptors with the image's. With none to compare it is taken
+// for the same disc; a disc that does not answer is taken for another one. A Stop is left to
+// the handler's own check.
+fn disc_after_change(ctx: &mut HandlerCtx) -> AfterChange {
+    let Some(want) = ctx.witness else {
+        return AfterChange::SameDisc;
+    };
     let mut got = vec![0u8; want.len()];
     let count = (want.len() as u64 / SECTOR) as u16;
     let lba = super::patch::WITNESS_LBA;
-    match recovery_read(reader, lba, count, &mut got, false, false) {
-        Ok(_) => got == want,
-        Err(_) => true,
+    let (mut failed, mut waited) = (0, 0);
+    loop {
+        if ctx.halted() {
+            return AfterChange::SameDisc;
+        }
+        let e = match recovery_read(ctx.reader, lba, count, &mut got, failed > 0, false) {
+            Ok(_) if got == want => return AfterChange::SameDisc,
+            Ok(_) => return AfterChange::OtherDisc,
+            Err(e) => e,
+        };
+        if e.is_scsi_transport_failure() {
+            return AfterChange::DeadBus;
+        }
+        let settling = e
+            .scsi_sense()
+            .is_some_and(|s| s.is_not_ready() || s.is_unit_attention());
+        if settling {
+            waited += 1;
+        } else {
+            failed += 1;
+        }
+        if failed >= WITNESS_TRIES || waited >= WITNESS_WAITS {
+            return AfterChange::OtherDisc;
+        }
+        pause_absent(ctx);
     }
 }
 
@@ -347,7 +384,12 @@ fn read_span_as(
     }
     let recovery = params.timeout.recovery();
     let read_started = (ctx.now)();
-    let hit = match recovery_read(ctx.reader, lba, count, buf, recovery, params.fua) {
+    let read = recovery_read(ctx.reader, lba, count, buf, recovery, params.fua);
+    let change = match &read {
+        Err(e) if super::read_error::medium_changed(e) => disc_after_change(ctx),
+        _ => AfterChange::SameDisc,
+    };
+    let hit = match read {
         Ok(n) if n == bytes && !commit => ReadHit::Good,
         Ok(n) if n == bytes => match ctx.sink.recovered(pos, &buf[..bytes]) {
             Ok(()) => ReadHit::Good,
@@ -388,20 +430,26 @@ fn read_span_as(
             ctx.fatal = Some(e);
             ReadHit::Fatal
         }
-        // Another disc: nothing read from here on belongs to this image. The same disc (a
-        // reset drive) is an ordinary bad read.
-        Err(e)
-            if super::read_error::medium_changed(&e)
-                && !same_disc(&mut *ctx.reader, ctx.witness) =>
-        {
+        // Another disc, or none that answers: nothing read from here on is known to belong to
+        // this image. The same disc (a reset drive) is an ordinary bad read.
+        Err(e) if matches!(change, AfterChange::OtherDisc) => {
             tracing::warn!(
                 target: "freemkv::disc",
                 phase = "section_recover.medium_change",
                 lba,
-                "UNIT ATTENTION and another disc in the drive; aborting the pass"
+                "UNIT ATTENTION and another disc, or none that answers; aborting the pass"
             );
             ctx.fatal = Some(super::classify_pass_abort(e, lba));
             ReadHit::Fatal
+        }
+        Err(_) if matches!(change, AfterChange::DeadBus) => {
+            tracing::warn!(
+                target: "freemkv::disc",
+                phase = "section_recover.transport",
+                lba,
+                "transport failure checking the disc after UNIT ATTENTION; ending the pass"
+            );
+            ReadHit::Transport
         }
         Err(e) => {
             // Wedge watch: only a wedge-family sense AND a fast return (<
