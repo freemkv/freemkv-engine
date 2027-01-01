@@ -1463,7 +1463,7 @@ fn a_scoped_image_run_without_passes_reads_only_its_scope() {
     let fx = bd_image(&[Some(K1), Some(K2)], 2);
     let dir = tempfile::tempdir().unwrap();
     let src = fx.write(dir.path(), "src.iso");
-    let staged = [fx.clip(0)];
+    let staged: &'static [_] = Box::leak(Box::new([fx.clip(0)]));
     for (n, (passes, multipass)) in [
         (None, false),
         (None, true),
@@ -1482,7 +1482,7 @@ fn a_scoped_image_run_without_passes_reads_only_its_scope() {
         };
         let run = RunWith {
             passes,
-            scope: Some(&staged),
+            scope: Some(staged),
             ..with(factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default()))
         };
         run_with(&p, run, &crate::NoopSink).expect("the image stages");
