@@ -131,6 +131,11 @@ fn mux_image_titles_then(
         Err(e) => return refused_up_front(e, plan, dest, sink),
     };
     mux_titles(plan, dest, sink, &halt, |idx, selection, dest, watch| {
+        let over = |d: PathBuf| crate::plan::writes_over(opened.source.path(), &d);
+        if output_file(dest).is_some_and(over) {
+            let url = dest.to_string();
+            return Err(libfreemkv::Error::StreamUrlInvalid { url }.into());
+        }
         then(mux_opened_title(
             opened, &keys, idx, selection, dest, &plan.mux, watch,
         ))
@@ -189,7 +194,7 @@ fn finished(
 
 // The file a title's sink URL writes: a file sink's path; none for a network, stdio or null
 // sink, or a folder (ending in `/`).
-fn output_file(dest: &str) -> Option<PathBuf> {
+pub(crate) fn output_file(dest: &str) -> Option<PathBuf> {
     use libfreemkv::StreamUrl as U;
     match libfreemkv::parse_url(dest) {
         _ if dest.ends_with('/') => None,
@@ -518,6 +523,7 @@ fn remux_opening(
         halt: &halt,
     };
     refuse_existing(job)?;
+    refuse_own_source(job, staged_partial)?;
     utf8_source(&job.iso)?;
     sink.event(&Event::Phase { name: "open" });
     // The open, its title and its keys all run under one halt (KU §2.3 step 13). The title
@@ -577,6 +583,24 @@ fn target_present(path: &Path) -> io::Result<bool> {
 fn refuse_existing(job: &RemuxJob) -> io::Result<()> {
     if !job.replace && target_present(&job.target)? {
         return Err(target_exists(&job.target));
+    }
+    Ok(())
+}
+
+// E9079 when the landing would remove or replace what it reads. Replacing a symlink leaves
+// the file it points to, so only an image's own path or a plain alias of it counts.
+fn refuse_own_source(job: &RemuxJob, staged: Option<&Path>) -> io::Result<()> {
+    let partial = partial_path(&job.target);
+    let landing = [Some(job.target.as_path()), Some(partial.as_path()), staged];
+    let writes = |p: &Path| match &job.iso {
+        ImageSource::Iso(iso) => {
+            let link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+            p == iso || (!link && file_id(p).is_some_and(|id| file_id(iso) == Some(id)))
+        }
+        ImageSource::Dir(root) => crate::plan::writes_over(root, p),
+    };
+    if landing.into_iter().flatten().any(writes) {
+        return Err(libfreemkv::Error::RemuxStagingInvalid.into());
     }
     Ok(())
 }

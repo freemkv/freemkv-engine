@@ -225,6 +225,7 @@ pub fn run(plan: &Plan, sink: &dyn Sink) -> crate::Result<Report> {
 /// and its own event listener.
 pub fn run_with(plan: &Plan, with: RunWith<'_>, sink: &dyn Sink) -> crate::Result<Report> {
     let _awake = crate::KeepAwake::acquire();
+    refuse_own_source(plan, sink)?;
     let sources = with
         .sources
         .clone()
@@ -239,6 +240,63 @@ pub fn run_with(plan: &Plan, with: RunWith<'_>, sink: &dyn Sink) -> crate::Resul
             Output::Image { path, null } => image(plan, with, &path, null, &sources, halt, sink),
             Output::Tree { path } => tree(plan, with, &path, &sources, halt, sink),
         }
+    })
+}
+
+// Whether writing `dest` would change what `src` reads: the image itself, or a folder
+// source's own root or disc structure. A new or unrelated file beside that structure is fine.
+pub(crate) fn writes_over(src: &std::path::Path, dest: &std::path::Path) -> bool {
+    const DISC_DIRS: [&str; 7] = [
+        "BDMV",
+        "VIDEO_TS",
+        "AUDIO_TS",
+        "HVDVD_TS",
+        "AACS",
+        "SCAA",
+        "CERTIFICATE",
+    ];
+    let id = |p: &std::path::Path| libfreemkv::io::artifact_lock::file_identity(p).ok();
+    if id(dest).is_some_and(|d| id(src) == Some(d)) {
+        return true;
+    }
+    let (Ok(root), Ok(file)) = (std::fs::canonicalize(src), std::fs::canonicalize(dest)) else {
+        return false;
+    };
+    let rest = file.strip_prefix(&root).ok();
+    let inside = rest.and_then(|rest| rest.components().next());
+    root.is_dir()
+        && (file == root
+            || inside.is_some_and(|c| {
+                DISC_DIRS
+                    .iter()
+                    .any(|d| c.as_os_str().eq_ignore_ascii_case(d))
+            }))
+}
+
+// E9002 when the run would write over what it reads: opening the output truncates it.
+fn refuse_own_source(plan: &Plan, sink: &dyn Sink) -> crate::Result<()> {
+    use libfreemkv::StreamUrl as U;
+    let source = match libfreemkv::parse_url(&plan.source) {
+        U::Iso { path }
+        | U::Dir { path }
+        | U::M2ts { path }
+        | U::Mkv { path }
+        | U::Mp4 { path }
+        | U::Mpg { path } => path,
+        _ => return Ok(()),
+    };
+    let dest = match plan.output() {
+        Output::Image { path, null: false } | Output::Tree { path } => Some(path),
+        Output::Titles => crate::remux::output_file(&plan.dest),
+        _ => None,
+    };
+    if !dest.is_some_and(|d| writes_over(&source, &d)) {
+        return Ok(());
+    }
+    let line = "the output is the source file itself; nothing was written";
+    sink.log(crate::Level::Error, line);
+    Err(libfreemkv::Error::StreamUrlInvalid {
+        url: plan.dest.clone(),
     })
 }
 
