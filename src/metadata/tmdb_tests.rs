@@ -1477,8 +1477,8 @@ fn a_sequel_is_looked_up_under_its_own_number() {
 #[test]
 fn packaging_codes_are_still_peeled() {
     for code in [
-        "BD3", "UPT1", "G51", "D2", "3D", "4K", "BDROM1", "DVD5", "DVD9", "DVDROM1", "CDROM1",
-        "DISCO1", "DISQUE1",
+        "BD3", "UPT1", "UPB1", "G51", "D2", "3D", "4K", "BDROM1", "DVD5", "DVD9", "DVDROM1",
+        "CDROM1", "DISCO1", "DISQUE1",
     ] {
         let label = format!("HEAT_{code}");
         assert!(is_confident_match(&label, "Heat", 1995), "{label}");
@@ -1666,7 +1666,7 @@ fn a_number_of_the_packaging_is_still_peeled() {
     for (label, title, year) in [
         ("FRIDAY_THE_13TH", "Friday the 13th", 1980),
         ("THE_WIZARD_OF_OZ_75TH", "The Wizard of Oz", 1939),
-        ("APOLLO_13_20TH", "Apollo 13", 1995),
+        ("APOLLO_13_20TH_UPB1", "Apollo 13", 1995),
         ("BLADE_RUNNER_30TH_CE", "Blade Runner", 1982),
         ("PARANORMAN_3D2D_G72", "ParaNorman", 2012),
     ] {

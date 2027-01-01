@@ -874,7 +874,7 @@ fn is_roman_numeral(s: &str) -> bool {
 // or more is the title's, so an unknown one is reviewed.
 const CODE_PREFIXES: &[&str] = &[
     "ac", "cd", "cdrom", "dd", "disc", "disco", "disk", "disque", "dts", "dvd", "dvdrom", "hdr",
-    "mpeg", "upt",
+    "mpeg", "upb", "upt",
 ];
 
 // Words that number the parts of one title: part 1 is often filed under the title alone.
