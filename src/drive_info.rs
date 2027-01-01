@@ -113,6 +113,10 @@ const FEATURES: &[(u16, &str)] = &[
 
 /// Capture all available drive data via SCSI commands.
 /// Returns raw responses — no formatting, no zipping, no presentation.
+///
+/// What the drive refuses is `None`, or missing from `features`. So is a feature, the RPC state
+/// or mode page 2A whose query failed on the way: these do not say which. A failed READ or
+/// WRITE BUFFER is logged as a warning: the capture may be cut short.
 pub fn capture_drive_data(session: &mut Drive) -> Result<DriveCapture> {
     let id = &session.drive_id;
 
@@ -128,9 +132,12 @@ pub fn capture_drive_data(session: &mut Drive) -> Result<DriveCapture> {
         }
     }
 
-    // Vendor-specific READ_BUFFER queries
-    let rb_f1 = session.read_buffer(0x02, 0xF1, 48); // Pioneer
-    let rb_mode6 = session.read_buffer(0x06, 0x00, 32); // MTK
+    // Vendor-specific READ_BUFFER queries, through `raw`: a fault here also skips the Renesas
+    // windows below, so it is logged.
+    let rb_f1 = read_window(session, RB_F1).filter(|b| !b.is_empty()); // Pioneer
+    let mode6 = libfreemkv::scsi::build_read_buffer(0x06, 0x00, 0, 32); // MTK
+    let from_device = libfreemkv::scsi::DataDirection::FromDevice;
+    let rb_mode6 = raw(session, &mode6, from_device, 32).filter(|b| !b.is_empty());
 
     // Renesas "SAT" signature (RB 0xF1 [16..19]). --share reads both vendor
     // windows + the 0xF4 window before and after a payload-less knock (WB 0x41
@@ -171,15 +178,16 @@ pub fn capture_drive_data(session: &mut Drive) -> Result<DriveCapture> {
     })
 }
 
-/// A Renesas READ_BUFFER (mode 0x02) window: `(buffer id, offset, length)`.
+/// A vendor READ_BUFFER (mode 0x02) window: `(buffer id, offset, length)`.
 type Window = (u8, u32, u32);
+const RB_F1: Window = (0xF1, 0x00, 48);
 const RB_B0_04: Window = (0xB0, 0x04, 164);
 const RB_B0_500000: Window = (0xB0, 0x50_0000, 164);
 const RB_F4: Window = (0xF4, 0x00, 256);
 /// WRITE BUFFER mode 0x02, id 0x41, offset 0xA5AAAA, no payload.
 const KNOCK: [u8; 10] = [0x3B, 0x02, 0x41, 0xA5, 0xAA, 0xAA, 0, 0, 0, 0];
 
-/// Read one Renesas window; the CDB's length and the buffer size come from one value.
+/// Read one vendor window; the CDB's length and the buffer size come from one value.
 fn read_window(session: &mut Drive, (id, offset, len): Window) -> Option<Vec<u8>> {
     let cdb = libfreemkv::scsi::build_read_buffer(0x02, id, offset, len);
     raw(
