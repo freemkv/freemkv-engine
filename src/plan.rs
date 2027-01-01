@@ -581,15 +581,14 @@ fn image(
                 Reading::Reader(r) => &mut **r,
                 Reading::Host(h) => h.reader(),
             };
-            let copied = crate::multipass::one_pass(
-                disc,
-                reader,
-                path,
-                &job,
-                plan.multipass,
-                sink,
-                (&eh, halt),
-            );
+            let multi = plan.multipass;
+            let copied = match staged {
+                Some(s) => scoped_pass(disc, reader, path, &job, multi, s, sink, &eh),
+                None => {
+                    let halts = (&eh, halt);
+                    crate::multipass::one_pass(disc, reader, path, &job, multi, sink, halts)
+                }
+            };
             (copied, None)
         }
     };
@@ -616,6 +615,62 @@ fn image(
         path: path.to_path_buf(),
         names,
     })
+}
+
+// `one_pass` over a staged `scope`: a sweep of those sectors resuming the image's mapfile,
+// or with `multipass` a patch pass once all of them were tried and some can be retried.
+#[allow(clippy::too_many_arguments)]
+fn scoped_pass(
+    disc: &libfreemkv::Disc,
+    reader: &mut dyn libfreemkv::SectorSource,
+    path: &std::path::Path,
+    job: &crate::Job,
+    multipass: bool,
+    scope: &[(u32, u32)],
+    sink: &dyn Sink,
+    eh: &crate::EngineHalt<'_>,
+) -> crate::Result<CopyResult> {
+    use crate::recovery::mapfile::{intersect, merge_byte_ranges};
+    let bridge = crate::run::ProgressBridge::new(sink);
+    let main_title = crate::multipass::progress_main_title(disc, job);
+    let decrypt = crate::multipass::pass_should_decrypt(job.raw);
+    let mut ranges = crate::recovery::sector_scope_to_bytes(scope);
+    let scope = merge_byte_ranges(&mut ranges);
+    let map_path = disc.mapfile_for(path);
+    let tried = |m: &crate::Mapfile| {
+        use crate::SectorStatus as S;
+        let within = |s: &[S]| !intersect(&m.ranges_with(s), &scope).is_empty();
+        m.is_raw() == Some(job.raw)
+            && !within(&[S::NonTried])
+            && within(&[S::NonTrimmed, S::NonScraped])
+    };
+    if multipass && crate::Mapfile::load(&map_path).is_ok_and(|m| tried(&m)) {
+        let opts = crate::PatchOptions {
+            keys: job.keys.clone(),
+            ..crate::PatchOptions::for_patch_pass(decrypt, Some(&bridge), None)
+        };
+        let p = crate::recovery::patch_titled(disc, reader, path, &opts, eh, main_title)?;
+        let map = crate::Mapfile::load(&map_path).map_err(libfreemkv::Error::from)?;
+        let unread = crate::recovery::unread_outside(&map, Some(&scope));
+        return Ok(CopyResult::new(
+            p.bytes_total,
+            p.bytes_good,
+            p.bytes_unreadable,
+            p.bytes_pending.saturating_sub(unread),
+            p.bytes_recovered_this_pass,
+            p.halted,
+        ));
+    }
+    let opts = crate::SweepOptions {
+        decrypt,
+        resume: map_path.try_exists().map_err(libfreemkv::Error::from)?,
+        batch_sectors: None,
+        skip_on_error: multipass,
+        progress: Some(&bridge),
+        halt: None,
+        keys: job.keys.clone(),
+    };
+    crate::recovery::sweep_titled(disc, reader, path, &opts, Some(scope), eh, main_title)
 }
 
 // The recovery's bytes as a copy's.
