@@ -246,9 +246,9 @@ pub fn sanitize_display(name: &str) -> String {
     stripped.to_string()
 }
 
-// A short, URL-FREE description of a ureq failure: these summaries reach
-// syslog/autorip.jsonl/unauthenticated endpoints, so each variant maps to a fixed label instead
-// of ever formatting the error.
+/// A short description of a ureq failure that never holds the URL, which carries the API key:
+/// each variant maps to a fixed label, and an OS error to the system's own message. Safe for
+/// logs and unauthenticated endpoints.
 pub fn transport_error_kind(e: &ureq::Error) -> String {
     match e {
         ureq::Error::StatusCode(code) => format!("HTTP {code}"),

@@ -509,13 +509,13 @@ pub fn remux_iso_with(
     remux_iso_sources(job, key_source_factory(keys), sink, halt)
 }
 
-/// Remux to a local partial file, then copy a verified result to a partial
-/// beside the target before the atomic replacement. The caller owns the
-/// staging location; the engine removes both partial files on every exit but the
-/// unsupported publish [`remux_iso`] describes, which keeps the verified one beside the target.
-/// A folder that does not answer is also as [`remux_iso`] describes. It holds
-/// `<staged_partial>.lock` while it runs, so two remuxes given one path take turns; the
-/// caller must not hold that lock.
+/// Remux to a local partial file, then copy a verified result to a partial beside the target
+/// before the atomic replacement. The caller owns the staging location; the engine removes both
+/// partial files on every exit but the unsupported publish [`remux_iso`] describes, which keeps
+/// the verified one beside the target. A folder that does not answer is also as [`remux_iso`]
+/// describes. It holds `<staged_partial>.lock` while it runs, so two remuxes given one path take
+/// turns; the caller must not hold that lock. A folder that cannot keep a lock file is only
+/// logged: the remux goes on without the lock, and the caller then keeps others off that path.
 pub fn remux_iso_staged(
     job: &RemuxJob,
     keys: &KeyParams,
