@@ -67,7 +67,14 @@ fn finish_with(path: &Path, aacs: bool, hook: Hook<'_>) -> Option<DecryptedNames
         tracing::error!(target: "freemkv::udf", undo = %undo.display(), ?settled, "decrypted-name undo not settled; rename skipped");
         return kept(NamesKept::Unexpected);
     }
-    let map = Mapfile::load(&mapfile::mapfile_path_for(path)).ok()?;
+    let map = match Mapfile::load(&mapfile::mapfile_path_for(path)) {
+        Ok(map) => map,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::error!(target: "freemkv::udf", error = %e, "decrypted-name rename skipped; the mapfile cannot be read");
+            return kept(NamesKept::Unexpected);
+        }
+    };
     match (map.is_raw(), map.scope()) {
         (Some(false), None) => {}
         // A map that does not say decrypted can't vouch for the image's sectors.
@@ -156,8 +163,9 @@ fn apply(
         .and_then(|_| hook(At::Marked))
     {
         // The undo stays if the rollback itself fails; the next run settles it.
-        rollback(path, &records)?;
-        remove_undo(&undo)?;
+        if let Err(back) = rollback(path, &records).and_then(|()| remove_undo(&undo)) {
+            tracing::error!(target: "freemkv::udf", error = %back, "decrypted-name rollback failed; undo kept for the next run");
+        }
         return Err(e);
     }
     // Verified and marked: either undo state now settles to a consistent image (pending rolls
