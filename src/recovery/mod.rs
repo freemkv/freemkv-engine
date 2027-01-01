@@ -872,13 +872,53 @@ pub fn sweep_scoped(
     )
 }
 
+// The image's bytes past the end of its `map`, which say nothing of whether they were read: a
+// mapfile cut short. `None` for an image no longer than its map, a device, or no image.
+fn unrecorded_tail(path: &std::path::Path, map: &mapfile::Mapfile) -> Result<Option<(u64, u64)>> {
+    let image = image_state(path, map.total_size())?;
+    Ok((image.len > image.want).then(|| (image.want, image.len - image.want)))
+}
+
+// Padding a copy tool or file system may leave after the disc: up to the largest exFAT cluster.
+const IMAGE_PADDING: u64 = 32 << 20;
+
+// Whether `map` ends before the image at `path` does, with the rest never read: no entry at
+// all, or more than padding whose end is still the zeros an image is created with.
+fn map_ends_early(path: &std::path::Path, map: &mapfile::Mapfile) -> Result<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Some((at, len)) = unrecorded_tail(path, map)? else {
+        return Ok(false);
+    };
+    if at == 0 {
+        return Ok(true);
+    }
+    if len > IMAGE_PADDING {
+        let mut end = vec![0u8; 64 << 10];
+        let mut f = std::fs::File::open(path).map_err(Error::from)?;
+        f.seek(SeekFrom::End(-(end.len() as i64)))
+            .map_err(Error::from)?;
+        f.read_exact(&mut end).map_err(Error::from)?;
+        if end.iter().all(|&b| b == 0) {
+            return Ok(true);
+        }
+    }
+    tracing::warn!(
+        target: "freemkv::disc",
+        mapped = at,
+        image = at + len,
+        "the image is longer than its mapfile covers; taking the rest as padding or appended data"
+    );
+    Ok(false)
+}
+
 /// Refuse the image at `path` as a whole-disc image (`iso://` copy, `dir://` extract) when
 /// its sidecar mapfile says part of the disc was never read: it was staged for an MKV rip (a
-/// recorded scope), or its rip was stopped. Those sectors are zeros. Damage that was tried
-/// and recorded does not refuse it. A missing mapfile is fine; an unreadable one is an error.
+/// recorded scope), its rip was stopped, or the mapfile ends before the image does. Damage
+/// that was tried and recorded does not refuse it. A missing mapfile is fine; an unreadable
+/// one is an error.
 pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
     match mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)) {
-        Ok(map) if map.is_partial() => Err(Error::ImageScoped {
+        Ok(map) if map.is_partial() || map_ends_early(path, &map)? => Err(Error::ImageScoped {
             path: path.display().to_string(),
         }),
         Ok(_) => Ok(()),
@@ -889,9 +929,9 @@ pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
 
 /// Refuse muxing `titles` (indices into `disc.titles`, scanned from the image at `path`) when
 /// some sector of their extents is not in the image: outside the scope of an image staged for
-/// an MKV rip, or never read (a sweep stopped part-way). Those would mux zeros. Checked by
-/// extents, so a staging mux that re-maps its titles against the staged image still passes. An
-/// image with no mapfile passes unchecked.
+/// an MKV rip, or never read (a sweep stopped part-way, or past the end of a cut mapfile).
+/// Those would mux zeros. Checked by extents, so a staging mux that re-maps its titles against
+/// the staged image still passes. An image with no mapfile passes unchecked.
 pub fn ensure_titles_staged(
     path: &std::path::Path,
     disc: &libfreemkv::Disc,
@@ -904,7 +944,9 @@ pub fn ensure_titles_staged(
     };
     // In scope is not enough: a sweep stopped part-way leaves NonTried there too, in a
     // whole-disc map as in a staged one.
-    let unread = map.ranges_with(&[mapfile::SectorStatus::NonTried]);
+    let mut unread = map.ranges_with(&[mapfile::SectorStatus::NonTried]);
+    // Past every entry, so the list stays in order.
+    unread.extend(unrecorded_tail(path, &map)?);
     // A whole image with nothing left unread holds every title.
     if map.scope().is_none() && unread.is_empty() {
         return Ok(());
@@ -930,10 +972,14 @@ pub fn ensure_titles_staged(
 }
 
 // Whether the mapfile of the image at `path` leaves room for an unread title: it records a
-// scope, or has sectors never read. False with no mapfile; an error when it does not load.
+// scope, has sectors never read, or ends before the image. False with no mapfile; an error
+// when it does not load.
 pub(crate) fn may_lack_titles(path: &std::path::Path) -> std::io::Result<bool> {
     match mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)) {
-        Ok(map) => Ok(map.is_partial()),
+        Ok(map) => Ok(map.is_partial()
+            || unrecorded_tail(path, &map)
+                .map_err(std::io::Error::other)?
+                .is_some()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
