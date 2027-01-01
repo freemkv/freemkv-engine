@@ -293,6 +293,7 @@ fn a_plan_debug_never_prints_the_key_token() {
     let p = Plan {
         keys: KeyParamsData {
             key_auth: Some("s3cret-token".into()),
+            key_url: Some("https://me:s3cret-pass@keys.example/?t=s3cret-query".into()),
             ..KeyParamsData::default()
         },
         ..Plan::default()
@@ -300,6 +301,10 @@ fn a_plan_debug_never_prints_the_key_token() {
     let shown = format!("{p:?}");
     assert!(!shown.contains("s3cret-token"), "{shown}");
     assert!(shown.contains("<redacted>"), "{shown}");
+    assert!(
+        !shown.contains("s3cret-pass") && !shown.contains("s3cret-query"),
+        "{shown}"
+    );
 }
 
 // A title run whose selection needs review is refused with its coded reason (E9086), not
@@ -2195,5 +2200,158 @@ fn a_whole_disc_run_from_a_stopped_image_is_refused() {
                 r.expect("recorded damage does not refuse the image");
             }
         }
+    }
+}
+
+// Presses Stop at the first read.
+struct StopAtRead(Drive, libfreemkv::Halt);
+impl libfreemkv::SectorSource for StopAtRead {
+    fn capacity_sectors(&self) -> u32 {
+        libfreemkv::SectorSource::capacity_sectors(&self.0)
+    }
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> libfreemkv::Result<usize> {
+        self.1.cancel();
+        libfreemkv::SectorSource::read_sectors(&mut self.0, lba, count, buf, recovery)
+    }
+}
+
+// A stopped sweep, and a stopped patch pass over what an earlier one left.
+#[test]
+fn a_stopped_scoped_pass_does_not_read_its_mapfile_back() {
+    use crate::multipass::TITLES_READS;
+    let fx = bd_image(&[Some(K1)], 1);
+    let (at, _) = fx.clip(0);
+    let staged = [fx.clip(0)];
+    for patching in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("o.iso");
+        let job = crate::Job {
+            raw: true,
+            ..crate::Job::new("disc://", dst.display().to_string())
+        };
+        let mut drive = Drive::new(&fx.img.image);
+        let pass = |reader: &mut dyn libfreemkv::SectorSource, op: &libfreemkv::Halt| {
+            let eh = crate::EngineHalt::new(op, None);
+            let sink = crate::NoopSink;
+            scoped_pass(&fx.disc, reader, &dst, &job, true, &staged, &sink, &eh).expect("a pass")
+        };
+        if patching {
+            drive.set(Damage::Range(at + 3, at + 4));
+            let first = pass(&mut drive, &libfreemkv::Halt::new());
+            assert!(first.bytes_pending > 0, "{first:?}");
+        }
+        let op = libfreemkv::Halt::new();
+        let before = TITLES_READS.with(|n| n.get());
+        let copy = pass(&mut StopAtRead(drive.clone(), op.clone()), &op);
+        assert!(copy.halted && !copy.complete, "{patching}: {copy:?}");
+        assert_eq!(TITLES_READS.with(|n| n.get()), before, "{patching}");
+    }
+}
+
+// A drive whose retry pass finds the output hung.
+struct HungAtPatch {
+    drive: Drive,
+    patching: bool,
+}
+impl libfreemkv::SectorSource for HungAtPatch {
+    fn capacity_sectors(&self) -> u32 {
+        libfreemkv::SectorSource::capacity_sectors(&self.drive)
+    }
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> libfreemkv::Result<usize> {
+        if self.patching {
+            return Err(libfreemkv::Error::PipelineJoinTimeout);
+        }
+        libfreemkv::SectorSource::read_sectors(&mut self.drive, lba, count, buf, recovery)
+    }
+}
+impl crate::PassHost for HungAtPatch {
+    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+        self
+    }
+    fn before_patch(&mut self, _pass: u32) {
+        self.patching = true;
+    }
+}
+
+// Nothing at a hung output's path is touched again: its lock is let go, not deleted.
+#[test]
+fn a_hung_outputs_lock_is_not_deleted() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let (at, _) = fx.clip(0);
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("o.iso");
+    let drive = Drive::new(&fx.img.image);
+    drive.set(Damage::Range(at + 3, at + 4));
+    let mut host = HungAtPatch {
+        drive,
+        patching: false,
+    };
+    let p = Plan {
+        raw: true,
+        ..plan("disc://", &format!("iso://{}", dst.display()))
+    };
+    let run = RunWith {
+        held: Some(Held::Host {
+            disc: &fx.disc,
+            host: &mut host,
+        }),
+        passes: Some(crate::MultipassOpts {
+            max_passes: 2,
+            is_iso_output: true,
+            on_patch_failure: crate::OnPatchFailure::Finish,
+            ..Default::default()
+        }),
+        ..RunWith::default()
+    };
+    run_with(&p, run, &crate::NoopSink).expect("a result");
+    assert!(host.patching, "no retry pass ran");
+    assert!(libfreemkv::io::artifact_lock::lock_path(&dst).exists());
+}
+
+// A default language that no track of the title has, or that is no language, is said.
+#[test]
+fn a_title_run_reports_a_default_language_no_track_has() {
+    use crate::test_fixtures::{add_german_audio, resolve};
+    let fx = bd_image(&[Some(K1)], 1);
+    let keydb = [(Answer::Keydb, &[K1][..])];
+    let scope = libfreemkv::keys::KeyScope::Titles(vec![0]);
+    let keys = resolve(&fx, scope, &keydb, &Calls::default()).unwrap();
+    let mut scanned = libfreemkv::ScannedTitle::of(&fx.disc, 0).unwrap();
+    add_german_audio(&mut scanned.title);
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [("Germn", true), ("French", true), ("German", false)];
+    for (n, (asked, warns)) in cases.into_iter().enumerate() {
+        let out = dir.path().join(format!("{n}.mkv"));
+        let p = plan("disc://", &format!("mkv://{}", out.display()));
+        let with = RunWith {
+            keys: Some(keys.clone()),
+            held: Some(Held::Title {
+                reader: Box::new(fx.source()),
+                title: Box::new(scanned.clone()),
+            }),
+            title: TitleOptions {
+                batch_sectors: 60,
+                default_audio_language: Some(asked.to_string()),
+                ..TitleOptions::default()
+            },
+            ..RunWith::default()
+        };
+        let sink = Recorder::default();
+        run_with(&p, with, &sink).expect("muxes");
+        let lines = sink.lines(crate::Level::Warn);
+        let said = lines.iter().any(|l| l.contains(asked));
+        assert_eq!(said, warns, "{asked}: {lines:?}");
     }
 }

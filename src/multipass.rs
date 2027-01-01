@@ -581,6 +581,12 @@ fn measured_titles<'a>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // How often this thread read a mapfile for `titles_missing`.
+    pub(crate) static TITLES_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 // Unread or damaged bytes of the ripped titles in the map at `map_path`; `None`: it cannot be
 // read. A scope narrower than its titles must not hide what they miss.
 pub(crate) fn titles_missing(
@@ -588,6 +594,8 @@ pub(crate) fn titles_missing(
     job: &Job,
     map_path: &std::path::Path,
 ) -> Option<u64> {
+    #[cfg(test)]
+    TITLES_READS.with(|n| n.set(n.get() + 1));
     let map = Mapfile::load(map_path).ok()?;
     let bad = map.ranges_with(&bad_sector_statuses());
     let empty = libfreemkv::DiscTitle::empty();
