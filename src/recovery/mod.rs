@@ -1630,9 +1630,18 @@ fn sweep_linked(
     // Halt token for `send_bounded` below: the op's; with none wired, a never-cancelled
     // token keeps SEND_DEADLINE as the only bound.
     let send_halt = lib.clone();
-    // One hand-off; `Err` ends the read loop (see `SendStall::pass_error`).
-    let send =
-        |item: WorkItem| send_bounded(&pipe, item, &send_halt).map_err(SendStall::pass_error);
+    // A stats request the full queue refused: the next hand-off takes it along.
+    let stats_owed = std::cell::Cell::new(false);
+    // One hand-off; `Err` ends the read loop (see `SendStall::pass_error`). Owed stats go first:
+    // where the queue is still full, this hand-off waits for the writer anyway.
+    let send = |item: WorkItem| -> std::result::Result<(), Option<Error>> {
+        if stats_owed.get() && !send_halt.is_cancelled() {
+            send_bounded(&pipe, WorkItem::StatsRequest, &send_halt)
+                .map_err(SendStall::pass_error)?;
+            stats_owed.set(false);
+        }
+        send_bounded(&pipe, item, &send_halt).map_err(SendStall::pass_error)
+    };
 
     // The batch being read. A good one moves to the consumer whole (no copy) and the pool
     // hands back a written buffer for the next read; a failed read keeps this one.
@@ -1936,9 +1945,8 @@ fn sweep_linked(
                         "sweep inner iter"
                     );
                 }
-                // Throttled stats refresh — best-effort try_send so a busy consumer
-                // doesn't stall the producer; the cached snapshot stays good enough.
-                let _ = pipe.try_send(WorkItem::StatsRequest);
+                // Never waits here: a request the full queue refuses goes with the next hand-off.
+                stats_owed.set(pipe.try_send(WorkItem::StatsRequest).is_err());
             }
 
             if let Some(reporter) = opts.progress {
