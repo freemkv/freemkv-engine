@@ -1189,19 +1189,30 @@ fn refuse_unstaged(
     let crate::ImageSource::Iso(path) = src else {
         return Ok(None);
     };
-    match crate::recovery::may_lack_titles(path) {
+    // Read once: a mapfile that stops loading later changes nothing.
+    let map = match crate::Mapfile::load(&crate::mapfile_path_for(path)) {
+        Ok(map) => map,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Ok(Some(e)),
+    };
+    match crate::recovery::may_lack_titles(&map, path) {
         Ok(true) => {}
         Ok(false) => return Ok(None),
-        Err(e) => return Ok(Some(e)),
+        Err(e) => return Ok(Some(std::io::Error::other(e))),
     }
-    match disc {
-        Some(disc) => crate::ensure_titles_staged(path, disc, &[idx])?,
+    let scanned;
+    let disc = match disc {
+        Some(disc) => disc,
         None => {
-            let (disc, _) = crate::image::scan_image_halted(src, Some(halt))?;
-            crate::ensure_titles_staged(path, &disc, &[idx])?
+            scanned = crate::image::scan_image_halted(src, Some(halt))?.0;
+            &scanned
         }
+    };
+    match crate::recovery::titles_staged_in(&map, path, disc, &[idx]) {
+        // The image's length cannot be read any more: nothing to judge by.
+        Err(libfreemkv::Error::IoError { source }) => Ok(Some(source)),
+        judged => judged.map(|()| None),
     }
-    Ok(None)
 }
 
 // [`refuse_unstaged`] after the open: a mapfile that stopped loading since is judged by the

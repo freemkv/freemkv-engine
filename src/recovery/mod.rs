@@ -1028,18 +1028,10 @@ pub(crate) fn titles_staged_in(
     Ok(())
 }
 
-// Whether the mapfile of the image at `path` leaves room for an unread title: it records a
-// scope, has sectors never read, or ends before the image. False with no mapfile; an error
-// when it does not load.
-pub(crate) fn may_lack_titles(path: &std::path::Path) -> std::io::Result<bool> {
-    match mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)) {
-        Ok(map) => Ok(map.is_partial()
-            || unrecorded_tail(path, &map)
-                .map_err(std::io::Error::other)?
-                .is_some()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
+// Whether `map`, of the image at `path`, leaves room for an unread title: it records a scope,
+// has sectors never read, or ends before the image.
+pub(crate) fn may_lack_titles(map: &mapfile::Mapfile, path: &std::path::Path) -> Result<bool> {
+    Ok(map.is_partial() || unrecorded_tail(path, map)?.is_some())
 }
 
 /// `(lba, sectors)` ranges as the mapfile's `(pos, size)` byte ranges.

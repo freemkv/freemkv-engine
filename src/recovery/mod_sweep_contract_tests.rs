@@ -1320,6 +1320,10 @@ fn a_mapfile_that_ends_before_its_image_does_not_make_it_whole() {
         std::fs::File::create(&iso).unwrap().set_len(len).unwrap();
         std::fs::write(mapfile::mapfile_path_for(&iso), map).unwrap();
     };
+    let may_lack = || {
+        let map = mapfile::Mapfile::load(&mapfile::mapfile_path_for(&iso)).unwrap();
+        may_lack_titles(&map, &iso).unwrap()
+    };
     let image = 64 * 2048u64;
     let heading = "# Mapfile. Created by GNU ddrescue version 1.27\n0x0 + 1\n";
     let whole = format!("{heading}0x0 0x20000 +\n");
@@ -1327,19 +1331,19 @@ fn a_mapfile_that_ends_before_its_image_does_not_make_it_whole() {
 
     pair("", image);
     assert!(scoped(ensure_whole_image(&iso)), "empty map");
-    assert!(may_lack_titles(&iso).unwrap(), "empty map");
+    assert!(may_lack(), "empty map");
     assert!(scoped(ensure_titles_staged(&iso, &d, &[0])), "empty map");
     assert!(scoped(ensure_titles_staged(&iso, &d, &[1])), "empty map");
 
     pair("0x0 0x8000 +\n", 0x8000 + (32 << 20) + 2048);
     assert!(scoped(ensure_whole_image(&iso)), "cut map");
-    assert!(may_lack_titles(&iso).unwrap(), "cut map");
+    assert!(may_lack(), "cut map");
     ensure_titles_staged(&iso, &d, &[0]).expect("a title the map holds");
     assert!(scoped(ensure_titles_staged(&iso, &d, &[1])), "cut map");
 
     pair(&whole, image);
     ensure_whole_image(&iso).expect("ddrescue");
-    assert!(!may_lack_titles(&iso).unwrap(), "ddrescue");
+    assert!(!may_lack(), "ddrescue");
     ensure_titles_staged(&iso, &d, &[0]).expect("ddrescue");
     ensure_titles_staged(&iso, &d, &[1]).expect("ddrescue");
 
@@ -1356,7 +1360,7 @@ fn a_mapfile_that_ends_before_its_image_does_not_make_it_whole() {
         ),
         "{cut:?}"
     );
-    assert!(!may_lack_titles(&iso).unwrap(), "longer than the image");
+    assert!(!may_lack(), "longer than the image");
     ensure_titles_staged(&iso, &d, &[0]).expect("longer than the image");
     ensure_titles_staged(&iso, &d, &[1]).expect("longer than the image");
 
