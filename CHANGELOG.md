@@ -187,6 +187,13 @@ project follows semantic versioning.
 - The language names "Dimli" and "Kirmanjki" select tracks tagged `zza` (Zaza), as "Zazaki" and "Dimili" already did.
 - A disc label ending in "(3-D)" is looked up without it, as one ending in "(3D)" is.
 - When an image's length cannot be read, the warning names the image, no longer its mapfile.
+- Copying a disc again over its finished image no longer erases the image and reads the whole disc again when the file is longer than the disc: only the extra bytes are cut.
+- A retry pass with the wrong disc in the drive no longer shortens an image longer than that disc before refusing it. The extra bytes are cut only once the disc was shown to be the one in the image, and stay otherwise.
+- A retry pass no longer fails because a sector next to the damage, which it reads only to warm up the drive, cannot be decrypted.
+- A copy written straight to a block device (Linux) fails when the device reports that it did not store the data; it was reported complete.
+- A single-pass or staged rip whose mapfile cannot be read back says so, instead of only reporting that it is not complete.
+- After a Stop on an output that hangs, the good and undecryptable figures always come from the same save.
+- Log: the warning about a drive that starts failing fast names its count as the pass's total errors, and sweep messages no longer name a function that does not exist.
 
 ## [1.8.15] — 2026-12-30
 
