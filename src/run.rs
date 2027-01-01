@@ -165,7 +165,7 @@ impl ProgressBridge<'_> {
             sectors_bad: p
                 .bytes_unreadable_total
                 .saturating_add(p.bytes_retryable_total)
-                / crate::multipass::SECTOR_BYTES,
+                .div_ceil(crate::multipass::SECTOR_BYTES),
             speed_bps,
             eta_secs,
         };

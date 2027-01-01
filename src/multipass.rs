@@ -432,11 +432,13 @@ pub(crate) fn pass_should_decrypt(raw: bool) -> bool {
     !raw
 }
 
-// Bad bytes expressed in whole sectors, the unit `classify_damage` scores. Rounds down.
+// Bad bytes in sectors, as `classify_damage` scores. Rounds up: a sector with any bad byte is bad.
 // `retryable_bytes` must be RETRYABLE, never `bytes_pending` (which also counts un-attempted
 // `NonTried`).
 fn bad_sector_count(unreadable_bytes: u64, retryable_bytes: u64) -> u64 {
-    unreadable_bytes.saturating_add(retryable_bytes) / SECTOR_BYTES
+    unreadable_bytes
+        .saturating_add(retryable_bytes)
+        .div_ceil(SECTOR_BYTES)
 }
 
 // `bad_sector_count` for the FINAL verdict, taken from the mapfile's own split so the caller
@@ -1567,7 +1569,7 @@ pub(crate) fn recover(
                 let titles_read = missing == 0;
                 // What the titles miss outside the scope is not in `stats`.
                 let bad_sectors = match end_of_recovery_bad_sectors(&stats) {
-                    0 if scope.is_some() => missing / SECTOR_BYTES,
+                    0 if scope.is_some() => missing.div_ceil(SECTOR_BYTES),
                     n => n,
                 };
                 (
@@ -1731,7 +1733,7 @@ fn single_pass(
         None => Some(0),
     };
     let bad_sectors = match bad_sector_count(cr.bytes_unreadable, cr.bytes_pending) {
-        0 => missing.map_or(1, |b| b / SECTOR_BYTES),
+        0 => missing.map_or(1, |b| b.div_ceil(SECTOR_BYTES)),
         n => n,
     };
     // Undecryptable units are damage to score, though no pass can recover them.
