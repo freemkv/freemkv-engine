@@ -210,8 +210,7 @@ fn read_capped_bytes(reader: impl std::io::Read, cap: u64) -> std::io::Result<Ve
 }
 
 /// Read at most `MAX_TMDB_BYTES` from the response body, rejecting anything
-/// over the cap, then parse as JSON. Replaces `resp.into_json()`, which reads
-/// the whole body with no upper bound.
+/// over the cap, then parse as JSON.
 fn read_capped_json(resp: ureq::http::Response<ureq::Body>) -> std::io::Result<serde_json::Value> {
     let buf = read_capped_bytes(resp.into_body().into_reader(), MAX_TMDB_BYTES)?;
     serde_json::from_slice(&buf)
