@@ -323,6 +323,37 @@ fn patch_passes_show_a_burst_over_the_fixed_window() {
         "100 MiB over the last 8 s of a 10 s window"
     );
     assert_eq!(last_speed(PassKind::Sweep), 5, "100 MiB over a 20 s window");
+    let trim = PassKind::Trim { reverse: false };
+    assert_eq!(
+        last_speed(trim),
+        12,
+        "a trim pass uses the fixed window too"
+    );
+}
+
+#[test]
+fn every_pass_kind_reports_its_stable_key() {
+    use libfreemkv::progress::PassKind;
+    #[derive(Default)]
+    struct Keys(std::sync::Mutex<Vec<String>>);
+    impl Sink for Keys {
+        fn progress(&self, p: &Progress) {
+            self.0.lock().unwrap().push(p.pass.to_string());
+        }
+    }
+    for (kind, key) in [
+        (PassKind::Sweep, "sweep"),
+        (PassKind::Scrape { reverse: false }, "patch-scrape"),
+        (PassKind::Trim { reverse: true }, "patch-trim"),
+        (PassKind::Mux, "mux"),
+        (PassKind::Verify, "verify"),
+        (PassKind::Extract, "extract"),
+    ] {
+        let sink = Keys::default();
+        let bridge = ProgressBridge::new(&sink);
+        bridge.report_at(std::time::Instant::now(), &tick(kind, 0));
+        assert_eq!(*sink.0.lock().unwrap(), [key]);
+    }
 }
 
 // `report`'s return is the library's keep-going flag: false exactly when the sink cancels.

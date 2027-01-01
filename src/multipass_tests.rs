@@ -1323,6 +1323,8 @@ fn multipass_rip_scope_bad_bytes_wiring_drives_convergence_by_output_kind() {
             result.passes, 1,
             "muxable scope was already 0 bad bytes — no patch pass ran"
         );
+        assert!(result.unreadable_bytes > 0);
+        assert_eq!(result.lost_bytes, 0);
         assert!(!result.aborted_for_loss, "loss is entirely out of scope");
     }
 
@@ -1365,6 +1367,7 @@ fn multipass_rip_scope_bad_bytes_wiring_drives_convergence_by_output_kind() {
             result.aborted_for_loss,
             "ISO scope counts every byte — this loss must abort"
         );
+        assert_eq!(result.lost_bytes, result.unreadable_bytes);
     }
 }
 
@@ -1821,6 +1824,8 @@ fn multipass_rip_aborts_when_the_mapfile_cannot_be_read_at_the_gate() {
         "an unquantifiable loss is Serious, not a lower tier"
     );
     assert!(!result.halted, "this is the gate firing, not a cancel");
+    let seen = sink.milestones.lock().unwrap();
+    assert_eq!(seen.last().map(String::as_str), Some("unmeasured"));
 }
 
 // A failed end-of-recovery PROMOTION must abort the rip: `Mapfile::load` SUCCEEDS here
@@ -1889,6 +1894,8 @@ fn multipass_rip_aborts_when_the_end_of_recovery_promotion_cannot_be_persisted()
     );
     assert!(!result.complete);
     assert_eq!(result.severity, crate::DamageSeverity::Serious);
+    let seen = sink.milestones.lock().unwrap();
+    assert_eq!(seen.last().map(String::as_str), Some("promoted false"));
 }
 
 // A rip cancelled mid-loop, AFTER damage has been found, is halted and never Clean —
@@ -2449,6 +2456,11 @@ fn an_unstamped_decrypted_partial_is_not_resumed_by_multipass() {
         &crate::sink::NoopSink,
     );
     assert!(first.value().is_some_and(|r| r.halted), "fixture check");
+    assert_eq!(
+        first.value().unwrap().severity,
+        crate::DamageSeverity::Cosmetic,
+        "unread is not damage"
+    );
     let map = disc.mapfile_for(&iso);
     let text = std::fs::read_to_string(&map).unwrap();
     assert!(text.contains("# freemkv-raw: 0\n"), "fixture check: {text}");
@@ -2815,6 +2827,8 @@ fn a_continue_after_wedge_policy_lets_the_no_progress_rule_decide() {
         .expect("a wedged pass under Continue is a finished recovery");
     assert!(!result.wedged && !result.halted);
     assert!(!sink.logged(Level::Warn, "transport fault"));
+    let seen = sink.milestones.lock().unwrap();
+    assert!(seen.iter().any(|m| m == "done 2 wedged"));
 }
 
 // Sweep attempts are data (`max_sweep_attempts`): a host that brings the transport back each
@@ -3114,6 +3128,10 @@ fn a_failed_patch_pass_finishes_the_run_under_the_finish_policy() {
     );
     let r = r.expect("Finish ends the passes and reports what was read");
     assert_eq!(r.passes, 1, "{r:?}");
+    assert!(
+        r.aborted_for_loss && r.unreadable_bytes > 0 && r.pending_bytes == 0,
+        "{r:?}"
+    );
     assert_eq!(
         log.patch_failed.load(std::sync::atomic::Ordering::SeqCst),
         1
@@ -3693,6 +3711,22 @@ fn a_fresh_sweep_retried_before_it_replaced_the_old_map_stays_fresh() {
     }
 }
 
+#[test]
+fn a_sweep_retried_after_a_bus_loss_resumes_what_it_read() {
+    for old in [false, true] {
+        let (_dir, iso) = scratch_iso("retry-resumes");
+        let disc = whole_disc();
+        if old {
+            finished_image(&disc, &iso, Some(true));
+        }
+        let (r, reads) = rip_over_a_bus_loss(&disc, &iso, true, Some(false), 2000);
+        assert!(r.complete, "{r:?}");
+        assert!(!reads.is_empty());
+        assert!(reads.iter().all(|&l| l > 1000), "attempt 2 started over");
+        assert_eq!(marker_at(&iso, 0), 0xC2);
+    }
+}
+
 // ── Loss that only partly can be timed, and the badge of a refused run ──
 
 #[test]
@@ -3847,4 +3881,123 @@ fn a_single_pass_told_not_to_resume_reads_the_disc_again() {
         assert_source_lba_coverage(&reads.lock().unwrap(), 4096);
         assert_eq!(marker_at(&iso, 0), 0xB2);
     }
+}
+
+// ── Fail-safes and reports ──
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_mapfile_fails_the_run_before_the_image_is_touched() {
+    let (_dir, iso) = scratch_iso("unreadable-map");
+    let disc = whole_disc();
+    std::fs::write(&iso, vec![0xA1u8; 4096 * 2048]).unwrap();
+    // A link to itself cannot be read by any user, yet can be removed.
+    let map = disc.mapfile_for(&iso);
+    std::os::unix::fs::symlink(&map, &map).unwrap();
+    let (mut reader, reads) = stamp_reader(0xB2);
+    let sink = HookSink::new("never-logged-trigger", false, Box::new(|| {}));
+    let r = multipass_rip(
+        &disc,
+        &mut reader,
+        &iso,
+        &raw_job(&iso),
+        &iso_multipass(),
+        &sink,
+    );
+    assert!(r.is_err(), "{r:?}");
+    assert!(sink.milestones.lock().unwrap().is_empty());
+    assert!(reads.lock().unwrap().is_empty());
+    assert_eq!(marker_at(&iso, 0), 0xA1);
+}
+
+#[test]
+fn an_accepted_loss_that_cannot_be_timed_is_scored_by_its_sectors() {
+    let (_dir, iso) = scratch_iso("untimed-accepted");
+    let disc = test_disc(4096, vec![]);
+    let mut reader = never_healing_reader();
+    let opts = MultipassOpts {
+        max_passes: 5,
+        abort_on_lost_secs: GENEROUS_TOLERANCE_SECS,
+        is_iso_output: false,
+        ..Default::default()
+    };
+    let r = multipass_rip(
+        &disc,
+        &mut reader,
+        &iso,
+        &raw_job(&iso),
+        &opts,
+        &crate::NoopSink,
+    )
+    .expect("a reported result");
+    assert!(r.unreadable_bytes > 0);
+    assert!(r.main_lost_ms.is_nan());
+    assert!(!r.aborted_for_loss);
+    assert_eq!(r.lost_bytes, r.unreadable_bytes);
+    assert_eq!(r.severity, crate::DamageSeverity::Cosmetic);
+}
+
+#[test]
+fn the_recovery_reports_each_milestone_in_order() {
+    let silent = || HookSink::new("never-logged-trigger", false, Box::new(|| {}));
+    let opts = MultipassOpts {
+        max_passes: 5,
+        is_iso_output: true,
+        ..Default::default()
+    };
+    let disc = test_disc(4096, vec![]);
+
+    let (_dir, iso) = scratch_iso("milestones-damaged");
+    let sink = silent();
+    let mut reader = never_healing_reader();
+    multipass_rip(&disc, &mut reader, &iso, &raw_job(&iso), &opts, &sink).expect("damaged");
+    assert_eq!(
+        *sink.milestones.lock().unwrap(),
+        [
+            "start 1",
+            "done 1",
+            "patches 5",
+            "start 2",
+            "done 2",
+            "start 3",
+            "done 3",
+            "no progress 3",
+            "promoted true"
+        ]
+    );
+
+    let (_dir, iso) = scratch_iso("milestones-clean");
+    let sink = silent();
+    let mut reader = ZeroReader { capacity: 4096 };
+    multipass_rip(&disc, &mut reader, &iso, &raw_job(&iso), &opts, &sink).expect("clean");
+    assert_eq!(
+        *sink.milestones.lock().unwrap(),
+        [
+            "start 1",
+            "done 1",
+            "patches 5",
+            "converged 2",
+            "promoted true"
+        ]
+    );
+
+    let (_dir, iso) = scratch_iso("milestones-stopped");
+    let sink = silent();
+    let op = libfreemkv::Halt::new();
+    let (mut reader, _) = stamp_reader(0xA1);
+    reader.halt_at = Some((2000, op.clone()));
+    let out = multipass_rip_with(
+        &op,
+        &disc,
+        &mut reader,
+        &iso,
+        &raw_job(&iso),
+        &iso_multipass(),
+        &sink,
+    );
+    assert!(out.is_stopped(), "{out:?}");
+    assert_eq!(
+        *sink.milestones.lock().unwrap(),
+        ["start 1", "done 1 halted", "patches 3", "stopped 2"]
+    );
 }
