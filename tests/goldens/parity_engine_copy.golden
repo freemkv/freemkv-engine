@@ -1,7 +1,7 @@
 decrypt result = CopyResult { bytes_total: 8546304, bytes_good: 8546304, bytes_unreadable: 0, bytes_pending: 0, recovered_this_pass: 0, complete: true, halted: false }
-decrypt iso = 8546304 bytes sha256:4a4ea533b2e47a272d537338b2094c16
+decrypt iso = 8546304 bytes sha256:4d92215dd51608acbb1bdf3400231f0c
 raw result = CopyResult { bytes_total: 8546304, bytes_good: 8546304, bytes_unreadable: 0, bytes_pending: 0, recovered_this_pass: 0, complete: true, halted: false }
-raw iso = 8546304 bytes sha256:399335c89a889d24d870a765c6de7681
+raw iso = 8546304 bytes sha256:5c41d6f11fc18e6c3548f0d1f97ad56b
 decrypt-no-set refused = E7022
 decrypt-dead-range refused = E6000
 raw-dead-range refused = E6000
