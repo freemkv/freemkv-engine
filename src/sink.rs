@@ -98,6 +98,8 @@ pub enum Event<'a> {
     },
     /// [`crate::run()`] opened and scanned its source: the drive's device path (`None` for
     /// an image or folder) and the disc.
+    /// A title run that needs no scan (an explicit title with its keys held, a container)
+    /// has none.
     SourceOpened {
         device: Option<&'a str>,
         disc: &'a libfreemkv::Disc,

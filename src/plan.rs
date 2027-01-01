@@ -903,7 +903,15 @@ fn title_off_drive(
     watch: &Watch<'_>,
 ) -> crate::Result<Report> {
     let halt = watch.halt.clone().unwrap_or_default();
+    watch.sink.event(&Event::Phase { name: "open" });
     let mut session = open_drive(device, plan, &halt)?;
+    if let Some(disc) = session.disc() {
+        let device = session.device_path().to_string();
+        watch.sink.event(&Event::SourceOpened {
+            device: Some(&device),
+            disc,
+        });
+    }
     let idx = title_index(plan, session.disc())?;
     let scope = libfreemkv::keys::KeyScope::Titles(vec![idx]);
     // A raw title reads the ciphertext: no key is acquired.
@@ -957,6 +965,12 @@ fn url_source(
     Option<libfreemkv::DiscTitle>,
 )> {
     let halt = watch.halt.clone().unwrap_or_default();
+    let opening = || watch.sink.event(&Event::Phase { name: "open" });
+    let opened_source = |disc: &libfreemkv::Disc| {
+        watch
+            .sink
+            .event(&Event::SourceOpened { device: None, disc })
+    };
     let keys_event = |trace: &libfreemkv::aacs::trace::ResolutionTrace, ring| {
         if need_keys {
             watch.sink.event(&Event::Keys { trace, ring });
@@ -991,7 +1005,9 @@ fn url_source(
             Some(idx) => (idx, None),
             None if main_all => (title_index(plan, None)?, None),
             None => {
+                opening();
                 let (disc, _) = crate::image::scan_image_halted(&src, Some(&halt))?;
+                opened_source(&disc);
                 (title_index(plan, Some(&disc))?, Some(disc))
             }
         };
@@ -1002,9 +1018,11 @@ fn url_source(
         halt: Some(halt.clone()),
         ..crate::OpenImageOptions::resolve(sources.clone())
     };
+    opening();
     let probed = crate::image::probe_image(&src, opts).inspect_err(|_| {
         keys_event(&Default::default(), None);
     })?;
+    opened_source(probed.disc());
     let idx = match explicit {
         Some(idx) => idx,
         None => title_index(plan, Some(probed.disc())).inspect_err(|_| {
