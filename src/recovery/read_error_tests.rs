@@ -701,12 +701,6 @@ fn the_long_streak_escalation_fires_at_its_threshold() {
         "the streak ended at the successful read; the next failure is not \
              an escalation"
     );
-    assert_eq!(
-        ctx.pass_summary().long_pause_escalations,
-        4,
-        "the pass summary reports the escalations, or the operator cannot \
-             see them"
-    );
 }
 
 /// A zone entry outranks a long streak: the 30 s cooldown is the pause

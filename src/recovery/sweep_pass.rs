@@ -813,16 +813,15 @@ pub(super) fn sweep_linked(
     // End-of-pass diagnostic: one INFO line per sweep letting a post-mortem
     // analyst see disc/drive damage at a glance without grepping the per-error
     // WARN log. Counters come from `ReadCtx`'s accumulated state.
-    let pass_sum = read_ctx.pass_summary();
     tracing::info!(
         target: "freemkv::disc",
         phase = "pass1_summary",
-        total_reads_ok = pass_sum.total_reads_ok,
-        total_errors = pass_sum.total_errors,
-        zones_entered = pass_sum.zones_entered,
-        jumps_taken = pass_sum.jumps_taken,
-        long_pause_escalations = pass_sum.long_pause_escalations,
-        marginal_recovered = pass_sum.marginal_recovered,
+        total_reads_ok = read_ctx.total_reads_ok,
+        total_errors = read_ctx.total_errors,
+        zones_entered = read_ctx.zones_entered,
+        jumps_taken = read_ctx.jumps_taken,
+        long_pause_escalations = read_ctx.long_pause_escalations,
+        marginal_recovered = read_ctx.marginal_recovered,
         bytes_good = stats.bytes_good,
         bytes_pending = stats.bytes_pending,
         copy_elapsed_ms = copy_t0.elapsed().as_millis() as u64,
