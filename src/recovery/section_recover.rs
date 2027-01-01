@@ -611,6 +611,9 @@ impl SectionHandler for Bisect {
                     // Expand FORWARD from mid+1 in batches until a read fails.
                     let mut fwd = mid + SECTOR;
                     let mut step = batch;
+                    // End of the last failed span: the bad sector is before it, so the step
+                    // grows back only once the walk is past it.
+                    let mut edge = fwd;
                     while fwd < end {
                         if ctx.halted() {
                             return HandlerOutcome::Halted;
@@ -624,13 +627,16 @@ impl SectionHandler for Bisect {
                             ReadHit::Good => {
                                 bad.remove(fwd, span);
                                 fwd += span;
-                                step = batch;
+                                if fwd >= edge {
+                                    step = batch;
+                                }
                             }
                             // Halve at the dead boundary instead of giving up, so
                             // the readable sectors right up to the dead one are
                             // recovered in ~log2(batch) reads (no per-sector grind).
                             ReadHit::Bad => {
                                 if span > SECTOR {
+                                    edge = fwd + span;
                                     step = ((span / SECTOR) / 2).max(1) * SECTOR;
                                 } else {
                                     break;
@@ -643,6 +649,7 @@ impl SectionHandler for Bisect {
                     // Expand BACKWARD from mid toward rp until a read fails.
                     let mut bwd = mid;
                     let mut step = batch;
+                    let mut edge = bwd;
                     while bwd > rp {
                         if ctx.halted() {
                             return HandlerOutcome::Halted;
@@ -657,10 +664,13 @@ impl SectionHandler for Bisect {
                             ReadHit::Good => {
                                 bad.remove(pos, span);
                                 bwd = pos;
-                                step = batch;
+                                if bwd <= edge {
+                                    step = batch;
+                                }
                             }
                             ReadHit::Bad => {
                                 if span > SECTOR {
+                                    edge = pos;
                                     step = ((span / SECTOR) / 2).max(1) * SECTOR;
                                 } else {
                                     break;
