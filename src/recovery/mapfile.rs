@@ -308,9 +308,9 @@ pub struct Mapfile {
     /// Whether the image holds raw (`true`) or decrypted (`false`) sectors, `# freemkv-raw:`.
     /// `None` = unknown (written before the stamp existed): a resume cannot prove its mode.
     raw: Option<bool>,
-    /// Units of 6144 bytes that could not be decrypted and are not usable in the image,
-    /// `# freemkv-blanked:`. Their sectors are Finished: no later pass reads them, and only a
-    /// fresh copy can change this.
+    /// Units of 6144 bytes (smaller packs rounded up) that could not be decrypted and are not
+    /// usable in the image, `# freemkv-blanked:`. Their sectors are Finished: no later pass reads
+    /// them, and only a fresh copy can change this.
     blanked: u64,
     /// Raised through a [`MapfileDisown`] handle when this mapfile's owner
     /// has been abandoned; once set, no further write reaches the path. See
