@@ -1884,7 +1884,7 @@ fn a_bracketed_region_is_asked_not_confident() {
         ),
     ] {
         assert!(
-            query_variants(label).contains(&title.to_string()),
+            query_variants(label).iter().any(|v| same_title(v, title)),
             "{label}"
         );
         assert!(!is_confident_match(label, title, year), "{label}");
