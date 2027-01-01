@@ -423,7 +423,6 @@ fn lookup_using(
             continue;
         };
         if let Some(best) = pick_best(&variant, results, prefer_tv, &years) {
-            // Confidence also requires every explicit label year to agree.
             // An exact title ends the search, confident or not: shorter ones only guess worse.
             if year_matches(best.year, &years) && norm(&best.title) == norm(&variant) {
                 return Ok(Some(best));

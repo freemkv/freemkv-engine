@@ -1381,10 +1381,9 @@ fn a_season_label_takes_the_shortened_titles_guess() {
         Ok(results_for("Law And Order Marathon", "2001-01-01", "tv")),
         Err(Failure::Next),
     ] {
-        let mut full = Some(full);
-        let full = std::cell::RefCell::new(&mut full);
+        let full = std::cell::Cell::new(Some(full));
         let found = lookup_using("LAW_AND_ORDER_SEASON_5", |q| match q {
-            "Law And Order Season 5" => full.borrow_mut().take().unwrap(),
+            "Law And Order Season 5" => full.take().unwrap(),
             q if q == show => Ok(results_for("Law And Order UK", "2009-01-01", "tv")),
             _ => Err(Failure::Stop),
         });
