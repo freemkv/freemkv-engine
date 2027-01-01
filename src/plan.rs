@@ -44,7 +44,7 @@ pub struct Plan {
 }
 
 /// [`KeyParams`] as plain comparable data, so a [`Plan`] can be compared across front ends.
-/// Its `Debug` never prints the bearer token.
+/// Its `Debug` never prints the bearer token or the service's URL.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct KeyParamsData {
     /// The local keydb (already resolved by the front end), or `None` to skip it.
@@ -63,7 +63,7 @@ impl std::fmt::Debug for KeyParamsData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeyParamsData")
             .field("keydb_path", &self.keydb_path)
-            .field("key_url", &self.key_url)
+            .field("key_url", &self.key_url.as_ref().map(|_| "<redacted>"))
             .field("key_auth", &self.key_auth.as_ref().map(|_| "<redacted>"))
             .field("online_only", &self.online_only)
             .field("cert_keydb", &self.cert_keydb)
