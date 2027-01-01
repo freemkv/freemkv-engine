@@ -549,6 +549,17 @@ fn read_span_as(
             );
             ReadHit::Transport
         }
+        // A warm-up sector no key opens: nothing of it is written, so the pass goes on cold.
+        Err(e) if !commit && (matches!(e, Error::DecryptFailed) || super::is_key_stop(&e)) => {
+            tracing::debug!(
+                target: "freemkv::disc",
+                phase = "section_recover.prime_refused",
+                lba,
+                code = e.code(),
+                "a warm-up read was refused; reading on without it"
+            );
+            ReadHit::Bad
+        }
         // Not disc damage: stop the chain now and hand the real error to the
         // caller via `ctx.fatal`.
         Err(e) if !super::is_damage_candidate(&e) => {

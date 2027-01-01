@@ -41,7 +41,8 @@ fn setup_fault(e: Error, halt: &EngineHalt<'_>) -> Error {
 
 /// A read refused because no held key opens it: E7022, or E7032 from a reader that stops on one.
 /// The image passes' own reader does not: it blanks such a unit and counts it (see
-/// [`mapfile::Mapfile::blanked`]). Fatal in every pass: never retried, skipped or counted as damage.
+/// [`mapfile::Mapfile::blanked`]). Fatal in every pass, but for a patch's warm-up read, which
+/// writes nothing: never retried, skipped or counted as damage.
 pub(crate) fn is_key_stop(err: &Error) -> bool {
     matches!(err, Error::NoDiscKey { .. } | Error::WholeDiscKeyMissing)
 }
