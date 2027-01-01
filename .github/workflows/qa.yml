@@ -28,8 +28,10 @@ on:
 
 # An in-progress qa run is never cancelled (that could kill rc-tag mid-push);
 # a newer push waits, and a still-pending run is replaced by the latest one.
+# A version-bump push skips the gates, so it runs in a group of its own: it must
+# not replace the pending run of the code before it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: "${{ github.workflow }}-${{ (github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) && github.sha || github.ref }}"
   cancel-in-progress: false
 
 # Least privilege by default; only rc-tag is granted contents: write.
