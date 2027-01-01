@@ -1212,8 +1212,16 @@ pub(crate) fn refuse_unstaged_opened(
     halt: &libfreemkv::Halt,
     sink: &dyn Sink,
 ) -> crate::Result<()> {
-    let Some(unread) = refuse_unstaged(src, Some(probed.disc()), idx, halt)? else {
-        return Ok(());
+    let unread = match refuse_unstaged(src, Some(probed.disc()), idx, halt)? {
+        Some(e) => e,
+        // The open read a mapfile that is gone now.
+        None if matches!(src, crate::ImageSource::Iso(_))
+            && probed.sidecar().is_some()
+            && !crate::mapfile_path_for(src.path()).exists() =>
+        {
+            std::io::ErrorKind::NotFound.into()
+        }
+        None => return Ok(()),
     };
     if let Some(map) = probed.sidecar() {
         match crate::recovery::titles_staged_in(map, src.path(), probed.disc(), &[idx]) {

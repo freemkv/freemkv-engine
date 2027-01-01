@@ -2094,9 +2094,14 @@ fn an_image_title_is_never_muxed_over_its_image() {
 }
 
 // A remux over an image whose mapfile leaves `unread` sectors unread, staged to title 0
-// when `scoped`: refused (E6022) and the old target kept. With `broken`, the mapfile stops
-// loading once the image is open.
-fn refused_remux_of(title: usize, scoped: bool, unread: Option<u32>, broken: bool) {
+// when `scoped`: refused (E6022) and the old target kept. `after_open` changes the mapfile
+// once the image is open.
+fn refused_remux_of(
+    title: usize,
+    scoped: bool,
+    unread: Option<u32>,
+    after_open: Option<fn(&Path)>,
+) {
     use crate::test_fixtures::{K1, K2, bd_image};
     let fx = bd_image(&[Some(K1), Some(K2)], 2);
     let dir = tempfile::tempdir().unwrap();
@@ -2123,8 +2128,8 @@ fn refused_remux_of(title: usize, scoped: bool, unread: Option<u32>, broken: boo
         title: Some(title),
         ..job(target.clone(), true)
     };
-    if broken {
-        break_sidecar_after_scan(path);
+    if let Some(change) = after_open {
+        after_scan(path, change);
     }
     let r = keyed_remux(&j, &crate::NoopSink, None);
     crate::image::scan_hook::clear();
@@ -2137,20 +2142,30 @@ fn refused_remux_of(title: usize, scoped: bool, unread: Option<u32>, broken: boo
     assert_eq!(std::fs::read(&target).unwrap(), b"old");
 }
 
-// The sidecar at `path` no longer loads once this thread's image scan is done.
-fn break_sidecar_after_scan(path: PathBuf) {
+// Runs `change` on the sidecar at `path` once this thread's image scan is done.
+fn after_scan(path: PathBuf, change: fn(&Path)) {
     crate::image::scan_hook::set(move |at| {
         if at == crate::image::scan_hook::At::Done {
-            std::fs::write(&path, "not a mapfile\n").unwrap();
+            change(&path);
         }
     });
+}
+
+fn break_sidecar(path: &Path) {
+    std::fs::write(path, "not a mapfile\n").unwrap();
 }
 
 #[test]
 fn a_remux_judges_unread_sectors_by_the_mapfile_it_opened_with() {
     use crate::test_fixtures::{K1, K2, bd_image};
     let at = bd_image(&[Some(K1), Some(K2)], 2).clip(0).0;
-    refused_remux_of(0, false, Some(at + 3), true);
+    refused_remux_of(0, false, Some(at + 3), Some(break_sidecar));
+    refused_remux_of(
+        0,
+        false,
+        Some(at + 3),
+        Some(|p| std::fs::remove_file(p).unwrap()),
+    );
 }
 
 #[test]
@@ -2159,7 +2174,7 @@ fn a_remux_says_when_it_could_not_check_for_unread_sectors() {
     let fx = bd_image(&[Some(K1)], 1);
     let dir = tempfile::tempdir().unwrap();
     let iso = fx.write(dir.path(), "d.iso");
-    break_sidecar_after_scan(crate::mapfile_path_for(&iso));
+    after_scan(crate::mapfile_path_for(&iso), break_sidecar);
     let j = RemuxJob {
         iso: ImageSource::Iso(iso),
         title: Some(0),
@@ -2178,14 +2193,14 @@ fn a_remux_says_when_it_could_not_check_for_unread_sectors() {
 
 #[test]
 fn a_remux_of_a_title_the_staging_lacks_is_refused() {
-    refused_remux_of(1, true, None, false);
+    refused_remux_of(1, true, None, None);
 }
 
 #[test]
 fn a_remux_of_a_title_a_stopped_copy_never_read_is_refused() {
     use crate::test_fixtures::{K1, K2, bd_image};
     let at = bd_image(&[Some(K1), Some(K2)], 2).clip(0).0;
-    refused_remux_of(0, false, Some(at + 3), false);
+    refused_remux_of(0, false, Some(at + 3), None);
 }
 
 // Nobody watches a remux: a language the title lacks must not drop its audio.
