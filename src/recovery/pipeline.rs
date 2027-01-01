@@ -201,7 +201,7 @@ pub(super) fn note_teardown<R>(
 
 // A failed image write/seek: earlier records may cover bytes that never reach disk (a
 // latched writeback error surfaces on a LATER write), so the mapfile stops persisting.
-pub(crate) fn image_write_failed(map: &mapfile::Mapfile, e: std::io::Error) -> Error {
+fn image_write_failed(map: &mapfile::Mapfile, e: std::io::Error) -> Error {
     map.disown_handle().disown();
     Error::from(e)
 }
@@ -223,26 +223,76 @@ impl ImageFile for libfreemkv::io::WritebackFile {
 /// crash re-reads at most this much drive time; pass end and `close` always persist.
 pub(crate) const IMAGE_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
-// Records `[pos, pos + len)` as `status` in memory. Once `every` has passed since the last
-// persist, it syncs the image and only then persists the map, so a saved map never marks
-// unsynced bytes Finished. `must_sync: false` (`/dev/null`, a pipe) persists without a sync.
-pub(crate) fn record_durably<F: ImageFile>(
-    file: &mut F,
-    map: &mut mapfile::Mapfile,
-    must_sync: bool,
-    every: std::time::Duration,
-    (pos, len, status): (u64, u64, mapfile::SectorStatus),
-) -> Result<()> {
-    map.record_unpersisted(pos, len, status)?;
-    // Until the sync below, a drop without `close` must not save this record.
-    map.unsynced |= must_sync;
-    if map.persist_due_after(every) {
-        if must_sync {
-            file.sync_all().map_err(|e| image_write_failed(map, e))?;
+// What a sweep or patch consumer writes: the image and its map.
+pub(super) struct ImageOut<F: ImageFile> {
+    pub(super) file: F,
+    pub(super) map: mapfile::Mapfile,
+    /// Whether a failed sync is an error ([`super::output_must_sync`]).
+    pub(super) must_sync: bool,
+    /// Sync-and-persist cadence ([`IMAGE_PERSIST_INTERVAL`]; tests shorten it).
+    pub(super) persist_every: std::time::Duration,
+    /// Where a written buffer goes back to the producer for its next read.
+    pub(super) recycle: BufReturn,
+    /// Blanked units of the next recovered run, counted once its data is written.
+    pub(super) blanked_next: u64,
+}
+
+impl<F: ImageFile> ImageOut<F> {
+    pub(super) fn new(file: F, map: mapfile::Mapfile, must_sync: bool) -> Self {
+        Self {
+            file,
+            map,
+            must_sync,
+            persist_every: IMAGE_PERSIST_INTERVAL,
+            recycle: BufReturn::default(),
+            #[cfg(not(test))]
+            blanked_next: 0,
+            #[cfg(test)]
+            blanked_next: super::FIRST_BLANKED.get(),
         }
-        map.flush()?;
     }
-    Ok(())
+
+    pub(super) fn seek(&mut self, pos: u64) -> Result<()> {
+        let moved = self.file.seek(std::io::SeekFrom::Start(pos)).map(drop);
+        moved.map_err(|e| image_write_failed(&self.map, e))
+    }
+
+    pub(super) fn write(&mut self, data: &[u8]) -> Result<()> {
+        let written = self.file.write_all(data);
+        written.map_err(|e| image_write_failed(&self.map, e))
+    }
+
+    // Writes `buf`, read from the disc, at `pos` and records it `Finished`.
+    pub(super) fn recovered(&mut self, pos: u64, buf: Vec<u8>) -> Result<()> {
+        let len = buf.len() as u64;
+        self.seek(pos)?;
+        self.write(&buf)?;
+        self.recycle.give(buf);
+        self.map.add_blanked(std::mem::take(&mut self.blanked_next));
+        self.record(pos, len, mapfile::SectorStatus::Finished)
+    }
+
+    // Every record goes through here, a fill's included: in memory, until `persist_every` has
+    // passed since the last save. Then the image is synced first, so a saved map never marks
+    // unsynced bytes Finished. `must_sync: false` (`/dev/null`, a pipe) saves without a sync.
+    pub(super) fn record(
+        &mut self,
+        pos: u64,
+        len: u64,
+        status: mapfile::SectorStatus,
+    ) -> Result<()> {
+        self.map.record_unpersisted(pos, len, status)?;
+        // Until the sync below, a drop without `close` must not save this record.
+        self.map.unsynced |= self.must_sync;
+        if self.map.persist_due_after(self.persist_every) {
+            if self.must_sync {
+                let synced = self.file.sync_all();
+                synced.map_err(|e| image_write_failed(&self.map, e))?;
+            }
+            self.map.flush()?;
+        }
+        Ok(())
+    }
 }
 
 // Halt-aware teardown, join-side sibling of `send_bounded`: a wedged-but-alive consumer gets a

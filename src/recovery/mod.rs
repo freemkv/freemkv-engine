@@ -22,13 +22,12 @@ pub(crate) use image_file::{
 };
 pub use image_file::{ensure_titles_staged, ensure_whole_image};
 pub(crate) use pipeline::{
-    BufPool, BufReturn, IMAGE_PERSIST_INTERVAL, ImageFile, SendStall, finish_bounded_disowning,
-    image_write_failed, pass_failure, record_durably, saved_at_stop, send_bounded,
-    sweep_queue_depth,
+    BufPool, ImageFile, SendStall, finish_bounded_disowning, pass_failure, saved_at_stop,
+    send_bounded, sweep_queue_depth,
 };
-use pipeline::{FILL_ITEM_BYTES, note_teardown};
 #[cfg(test)]
-use pipeline::{finish_bounded, send_bounded_within};
+use pipeline::{BufReturn, IMAGE_PERSIST_INTERVAL, finish_bounded, send_bounded_within};
+use pipeline::{FILL_ITEM_BYTES, ImageOut, note_teardown};
 pub(crate) use scope::{
     outside_scope, progress_title, scope_of_pass, sector_scope_to_bytes, sweep_scope,
 };

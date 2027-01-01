@@ -716,7 +716,7 @@ fn patch_linked(
     )?;
     // Spans are at most one handler read (64 KiB); a few spares cover the depth-1 queue.
     let pool = super::BufPool::new(WRITE_THROUGH_DEPTH + 2, 0);
-    sink.recycle_into(pool.returner());
+    sink.out.recycle = pool.returner();
     if let Some(s) = &pass_scope {
         sink.list_within(s.clone());
     }

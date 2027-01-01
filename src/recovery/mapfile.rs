@@ -313,7 +313,7 @@ pub struct Mapfile {
     /// [`MapfileDisown`].
     disowned: Arc<AtomicBool>,
     /// Records are pending whose image data was not synced: [`Drop`] must not save them.
-    /// Set by `super::record_durably`, cleared by [`Mapfile::flush`].
+    /// Set by `super::ImageOut::record`, cleared by [`Mapfile::flush`].
     pub(crate) unsynced: bool,
     /// [`canonical`] of `path`, resolved at the first save or handle: at the start of a pass,
     /// while the output still answers.

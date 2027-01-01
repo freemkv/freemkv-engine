@@ -427,7 +427,7 @@ pub(super) fn sweep_linked(
     let depth = sweep_queue_depth(batch as usize * 2048);
     // Enough spares for every queued batch plus the two in hand; more are dropped.
     let pool = BufPool::new(depth + 2, batch as usize * 2048);
-    sink.recycle_into(pool.returner());
+    sink.out.recycle = pool.returner();
     let pipe: Pipeline<WorkItem, sweep::ConsumerSummary> =
         Pipeline::spawn_named("freemkv-sweep-consumer", depth, sink)?;
 

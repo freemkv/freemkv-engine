@@ -1,16 +1,15 @@
 //! The patch pipeline's two ends: the items the producer sends, the consumer that writes them
 //! and records the mapfile, and the snapshot it publishes.
 
-use std::io::SeekFrom;
 use std::sync::{Arc, Mutex};
 
 use libfreemkv::disc::bytes_bad_in_title;
 use libfreemkv::error::{Error, Result};
 use libfreemkv::io::pipeline::{Flow, Pipeline, Sink};
 
-use super::super::ImageFile;
 use super::super::mapfile::{self, MapStats, Mapfile, SectorStatus};
 use super::super::section_recover::RecoverySink;
+use super::super::{ImageFile, ImageOut};
 
 // Bridges [`RecoverySink`] onto the patch consumer pipe: each recovered span
 // becomes a [`PatchItem::Recovered`]. A dead / stalled consumer is returned as
@@ -199,10 +198,7 @@ pub(in crate::recovery) struct PatchSummary {
 // Consumer-side of the patch pipeline. Owns the ISO writeback file and the mapfile, and
 // publishes the snapshot the producer's progress reports read (see `SharedPatchState`).
 pub(in crate::recovery) struct PatchSink<F: ImageFile = libfreemkv::io::WritebackFile> {
-    pub(super) file: F,
-    pub(super) map: Mapfile,
-    /// Whether a failed sync is an error ([`super::super::output_must_sync`]).
-    must_sync: bool,
+    pub(super) out: ImageOut<F>,
     /// Snapshot the producer reads, at most `REPUBLISH_CADENCE` behind the records applied.
     /// `Mutex` rather than separate atomics because the producer wants stats + drilldown as
     /// a coherent pair.
@@ -215,14 +211,8 @@ pub(in crate::recovery) struct PatchSink<F: ImageFile = libfreemkv::io::Writebac
     /// whole damage set every call, so the per-record path throttles to a time
     /// cadence (`REPUBLISH_CADENCE`); the final close always forces a publish.
     last_republish: Option<std::time::Instant>,
-    /// Sync-and-persist cadence ([`super::super::IMAGE_PERSIST_INTERVAL`]; tests shorten it).
-    pub(super) persist_every: std::time::Duration,
-    /// Where a written span's buffer goes back to the producer.
-    recycle: super::super::BufReturn,
     /// The map's damage epoch the shared snapshot's drilldown was built at.
     published_epoch: Option<u64>,
-    /// Blanked units of the next `Recovered`, counted once its data is written.
-    blanked_next: u64,
     /// The scope the drilldown lists: the map's own, or the run's (`list_within`).
     scope: Option<Vec<(u64, u64)>>,
 }
@@ -258,19 +248,11 @@ impl<F: ImageFile> PatchSink<F> {
         let published_epoch = Some(map.damage_epoch());
         let scope = map.scope().map(<[_]>::to_vec);
         let sink = Self {
-            file,
-            map,
-            must_sync,
+            out: ImageOut::new(file, map, must_sync),
             shared,
             title,
             last_republish: None,
-            persist_every: super::super::IMAGE_PERSIST_INTERVAL,
-            recycle: super::super::BufReturn::default(),
             published_epoch,
-            #[cfg(not(test))]
-            blanked_next: 0,
-            #[cfg(test)]
-            blanked_next: super::super::FIRST_BLANKED.get(),
             scope,
         };
         (sink, shared_clone)
@@ -281,17 +263,6 @@ impl<F: ImageFile> PatchSink<F> {
         self.scope = Some(scope);
         self.published_epoch = None;
         self.publish_now();
-    }
-
-    /// Return each written span's buffer through `recycle` instead of dropping it.
-    pub(in crate::recovery) fn recycle_into(&mut self, recycle: super::super::BufReturn) {
-        self.recycle = recycle;
-    }
-
-    // Every record goes through here: whichever one persists the map syncs the image first.
-    fn record(&mut self, run: (u64, u64, SectorStatus)) -> Result<()> {
-        let every = self.persist_every;
-        super::super::record_durably(&mut self.file, &mut self.map, self.must_sync, every, run)
     }
 
     /// Republish the shared snapshot. When `force` is false the update is
@@ -311,13 +282,14 @@ impl<F: ImageFile> PatchSink<F> {
 
     pub(super) fn publish_now(&mut self) {
         // Damage unchanged since the last publish: only the stats can have moved.
-        let epoch = self.map.damage_epoch();
+        let epoch = self.out.map.damage_epoch();
         if self.published_epoch == Some(epoch) {
-            lock_snapshot(&self.shared).stats = self.map.stats();
+            lock_snapshot(&self.shared).stats = self.out.map.stats();
             return;
         }
         // Build outside the lock (it walks the whole damage set), then swap.
-        let next = SharedPatchState::scoped(&self.map, self.title.as_ref(), self.scope.as_deref());
+        let next =
+            SharedPatchState::scoped(&self.out.map, self.title.as_ref(), self.scope.as_deref());
         *lock_snapshot(&self.shared) = next;
         self.published_epoch = Some(epoch);
     }
@@ -339,22 +311,14 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
 
     fn apply(&mut self, item: PatchItem) -> std::result::Result<Flow, Error> {
         // Abandoned by teardown: a resumed pass or the end-of-copy rename owns the image now.
-        if self.map.is_disowned() {
+        if self.out.map.is_disowned() {
             return Ok(Flow::Stop);
         }
         match item {
-            PatchItem::Recovered { pos, buf } => {
-                let len = buf.len() as u64;
-                let lost = |e| super::super::image_write_failed(&self.map, e);
-                self.file.seek(SeekFrom::Start(pos)).map_err(lost)?;
-                self.file.write_all(&buf).map_err(lost)?;
-                self.recycle.give(buf);
-                self.map.add_blanked(std::mem::take(&mut self.blanked_next));
-                self.record((pos, len, SectorStatus::Finished))?;
-            }
-            PatchItem::Blanked { units } => self.blanked_next = units,
+            PatchItem::Recovered { pos, buf } => self.out.recovered(pos, buf)?,
+            PatchItem::Blanked { units } => self.out.blanked_next = units,
             PatchItem::NonTrimmed { pos, len } => {
-                self.record((pos, len, SectorStatus::NonTrimmed))?;
+                self.out.record(pos, len, SectorStatus::NonTrimmed)?;
             }
             PatchItem::Publish => {}
         }
@@ -365,8 +329,8 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
     fn close(mut self) -> std::result::Result<Self::Output, Error> {
         // Drain in-flight writeback then fsync; failure matters only where the output must
         // sync ([`super::super::output_must_sync`]).
-        if let Err(e) = self.file.sync_all() {
-            if self.must_sync {
+        if let Err(e) = self.out.file.sync_all() {
+            if self.out.must_sync {
                 tracing::warn!(
                     target: "freemkv::disc",
                     phase = "patch.sync.failed",
@@ -376,7 +340,7 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
                     "patch: sync_all failed"
                 );
                 // The data is not durable: the dropped map must not flush it as Finished.
-                self.map.disown_handle().disown();
+                self.out.map.disown_handle().disown();
                 return Err(Error::from(e));
             }
             tracing::warn!(
@@ -386,13 +350,13 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
                 "patch: the output could not be synced; it is no file or block device, so the pass goes on"
             );
         }
-        self.map.flush().map_err(Error::from)?;
+        self.out.map.flush().map_err(Error::from)?;
         // Final republish so anyone reading the shared snapshot after
         // `Pipeline::finish` sees the post-flush state; the snapshot's
         // contract is that it stays current through close.
         self.republish(true);
         Ok(PatchSummary {
-            stats: self.map.stats(),
+            stats: self.out.map.stats(),
         })
     }
 }
