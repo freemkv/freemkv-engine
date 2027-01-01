@@ -1623,6 +1623,16 @@ fn sweep_linked(
         }
     }
 
+    // Leave the drive as fast as the pass found it, however the loop ended (a dead bus takes
+    // no command).
+    if read_ctx.in_damage_zone
+        && !producer_err
+            .as_ref()
+            .is_some_and(|e| e.is_scsi_transport_failure())
+    {
+        reader.set_speed(0xFFFF);
+    }
+
     if tick_owed
         && !halt_requested
         && producer_err.is_none()
