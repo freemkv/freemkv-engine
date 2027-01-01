@@ -175,10 +175,9 @@ jobs:
         shell: bash
         working-directory: freemkv-engine
 
-  # Windows compiles the tests but does not run them, and ci.yml has no Windows
-  # job. The value here is codegen: the #[cfg(windows)] halves of the SCSI
-  # transport and platform layers compile on no other runner, so without this
-  # they are first built at release time.
+  # Nothing runs the tests on Windows, and ci.yml has no Windows job. cross-lint
+  # type-checks the code only Windows builds (cfg(windows), cfg(not(unix))) on
+  # stable; this job adds the release build on the MSRV and links the tests.
   windows-build:
     needs: resolve-msrv
     # Our Macs cross-compile it when CI_NATIVE lists windows-build.
