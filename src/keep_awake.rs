@@ -336,7 +336,7 @@ mod os {
         let (ready, started) = mpsc::channel::<bool>();
         let thread = std::thread::Builder::new()
             .name("freemkv-keep-awake".into())
-            .stack_size(256 * 1024)
+            .stack_size(crate::run::SMALL_STACK)
             .spawn(move || {
                 let _ = ready.send(set(ES_CONTINUOUS | ES_SYSTEM_REQUIRED));
                 // Returns once the sender drops.
