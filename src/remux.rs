@@ -1051,6 +1051,27 @@ impl Beacon {
     }
 }
 
+// Says what a completed mux did not carry over, before it lands on a file that may be whole.
+fn warn_of_loss(outcome: &libfreemkv::MuxOutcome, target: &Path, replaced: bool, sink: &dyn Sink) {
+    let streams = &outcome.undelivered_streams;
+    if outcome.lost_bytes == 0 && outcome.errors == 0 && streams.is_empty() {
+        return;
+    }
+    let line = format!(
+        "the remux is not whole ({} bytes lost, {} errors, streams not written: {streams:?}); \
+         {} {}",
+        outcome.lost_bytes,
+        outcome.errors,
+        if replaced {
+            "it replaces"
+        } else {
+            "it lands at"
+        },
+        target.display()
+    );
+    sink.log(Level::Warn, &crate::mux::log_safe(&line));
+}
+
 // Mux (via `mux`, given the partial file's sink URL), verify, and move into place.
 #[allow(clippy::too_many_arguments)]
 fn land_verified(
@@ -1161,6 +1182,7 @@ fn land_verified(
     if halt.is_cancelled() {
         return Err(libfreemkv::Error::Halted.into());
     }
+    warn_of_loss(&outcome, &job.target, replaced, sink);
     if let Err(e) = land(landing, job, rio) {
         // No publication without replacing: a retry would fail the same way after the whole
         // mux again, so the verified output is kept for a manual publish.
