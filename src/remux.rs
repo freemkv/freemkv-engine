@@ -605,16 +605,20 @@ fn refuse_existing(job: &RemuxJob) -> io::Result<()> {
     Ok(())
 }
 
+// Whether `p` is the file at `other` under any name. A symlink is not: removing it leaves the
+// file it points to.
+fn aliases(p: &Path, other: &Path) -> bool {
+    let link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    !link && file_id(p).is_some_and(|id| file_id(other) == Some(id))
+}
+
 // E9079 when the landing would remove or replace what it reads. Replacing a symlink leaves
 // the file it points to, so only an image's own path or a plain alias of it counts.
 fn refuse_own_source(job: &RemuxJob, staged: Option<&Path>) -> io::Result<()> {
     let partial = partial_path(&job.target);
     let landing = [Some(job.target.as_path()), Some(partial.as_path()), staged];
     let writes = |p: &Path| match &job.iso {
-        ImageSource::Iso(iso) => {
-            let link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-            p == iso || (!link && file_id(p).is_some_and(|id| file_id(iso) == Some(id)))
-        }
+        ImageSource::Iso(iso) => p == iso || aliases(p, iso),
         ImageSource::Dir(root) => crate::plan::writes_over(root, p),
     };
     if landing.into_iter().flatten().any(writes) {
@@ -1058,12 +1062,24 @@ fn land_verified(
     };
     // Checked again: the target may have appeared while this remux waited for the lock.
     refuse_existing(job)?;
+    // `<target>.lock` exists and is held, so it shows a stage that names the target another way
+    // (a linked folder, a second mount, letter case), with or without a file there yet.
+    use libfreemkv::io::artifact_lock::lock_path;
+    if staged_partial.is_some()
+        && (aliases(partial, &job.target) || aliases(&lock_path(partial), &lock_path(&job.target)))
+    {
+        return Err(libfreemkv::Error::RemuxStagingInvalid.into());
+    }
     remove_stale_partial(partial)?;
     cleanup.partials.push(partial.to_path_buf());
     let mut beacon = None;
     if staged_partial.is_some() {
         cleanup.partials.push(target_partial.clone());
         beacon = Beacon::start(partial, &target_partial, timing.lock_beat);
+        // The stage was just removed: a file there now is the beacon under another name.
+        if aliases(partial, &target_partial) {
+            return Err(libfreemkv::Error::RemuxStagingInvalid.into());
+        }
     }
 
     sink.event(&Event::Phase { name: "mux" });
