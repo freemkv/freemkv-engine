@@ -1135,8 +1135,8 @@ fn url_source(
                 (title_index(plan, Some(&disc))?, Some(disc))
             }
         };
-        if let Some(e) = refuse_unstaged(&src, scanned.as_ref(), idx, &halt)? {
-            warn_unreadable_map(e, watch.sink);
+        if let Some(unread) = refuse_unstaged(&src, scanned.as_ref(), idx, &halt)? {
+            warn_unjudged(unread, watch.sink);
         }
         return Ok((idx, None, None));
     }
@@ -1177,15 +1177,23 @@ fn url_source(
     Ok((idx, need_keys.then_some(opened.keys), title))
 }
 
+// What kept a title from being judged by its image's mapfile.
+enum Unjudged {
+    // The mapfile does not load.
+    Map(std::io::Error),
+    // The mapfile does, but the image cannot be measured against it.
+    Image(libfreemkv::Error),
+}
+
 // E6022 when `src` is an image that does not hold all of title `idx`. Only an image whose
-// mapfile leaves room for that is scanned for it (`disc`: the scan in hand); a sidecar that
-// does not load is handed back for the caller to judge or report.
+// mapfile leaves room for that is scanned for it (`disc`: the scan in hand); what could not
+// be read is handed back for the caller to judge or report.
 fn refuse_unstaged(
     src: &crate::ImageSource,
     disc: Option<&libfreemkv::Disc>,
     idx: usize,
     halt: &libfreemkv::Halt,
-) -> crate::Result<Option<std::io::Error>> {
+) -> crate::Result<Option<Unjudged>> {
     let crate::ImageSource::Iso(path) = src else {
         return Ok(None);
     };
@@ -1193,12 +1201,12 @@ fn refuse_unstaged(
     let map = match crate::Mapfile::load(&crate::mapfile_path_for(path)) {
         Ok(map) => map,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Ok(Some(e)),
+        Err(e) => return Ok(Some(Unjudged::Map(e))),
     };
     match crate::recovery::may_lack_titles(&map, path) {
         Ok(true) => {}
         Ok(false) => return Ok(None),
-        Err(e) => return Ok(Some(std::io::Error::other(e))),
+        Err(e) => return Ok(Some(Unjudged::Image(e))),
     }
     let scanned;
     let disc = match disc {
@@ -1210,7 +1218,7 @@ fn refuse_unstaged(
     };
     match crate::recovery::titles_staged_in(&map, path, disc, &[idx]) {
         // The image's length cannot be read any more: nothing to judge by.
-        Err(e @ libfreemkv::Error::IoError { .. }) => Ok(Some(e.into())),
+        Err(e @ libfreemkv::Error::IoError { .. }) => Ok(Some(Unjudged::Image(e))),
         judged => judged.map(|()| None),
     }
 }
@@ -1224,14 +1232,14 @@ pub(crate) fn refuse_unstaged_opened(
     halt: &libfreemkv::Halt,
     sink: &dyn Sink,
 ) -> crate::Result<()> {
-    let unread = match refuse_unstaged(src, Some(probed.disc()), idx, halt)? {
-        Some(e) => e,
+    let mut unread = match refuse_unstaged(src, Some(probed.disc()), idx, halt)? {
+        Some(unread) => unread,
         // The open read a mapfile that is gone now.
         None if matches!(src, crate::ImageSource::Iso(_))
             && probed.sidecar().is_some()
             && !crate::mapfile_path_for(src.path()).exists() =>
         {
-            std::io::ErrorKind::NotFound.into()
+            Unjudged::Map(std::io::ErrorKind::NotFound.into())
         }
         None => return Ok(()),
     };
@@ -1239,22 +1247,29 @@ pub(crate) fn refuse_unstaged_opened(
         match crate::recovery::titles_staged_in(map, src.path(), probed.disc(), &[idx]) {
             Err(e @ libfreemkv::Error::ImageScoped { .. }) => return Err(e),
             Ok(()) => return Ok(()),
-            // The image's length cannot be read either.
+            // The open's mapfile is in hand, so it is the image that cannot be measured.
+            Err(e @ libfreemkv::Error::IoError { .. }) => unread = Unjudged::Image(e),
             Err(_) => {}
         }
     }
-    warn_unreadable_map(unread, sink);
+    warn_unjudged(unread, sink);
     Ok(())
 }
 
-// A mapfile that does not load after the open, or in a run that opens nothing, refuses
-// nothing: say that sectors the copy never read cannot be told from good ones.
-fn warn_unreadable_map(e: std::io::Error, sink: &dyn Sink) {
-    let e = crate::image::sidecar_error(e);
-    let line = format!(
-        "the image's mapfile cannot be read ({e}): sectors its copy never read would be \
-         muxed as zeros"
-    );
+// A title that could not be judged, after the open or in a run that opens nothing, is not
+// refused: say what could not be read, and that sectors the copy never read may be muxed.
+fn warn_unjudged(unread: Unjudged, sink: &dyn Sink) {
+    let what = match unread {
+        Unjudged::Map(e) => {
+            let e = crate::image::sidecar_error(e);
+            format!("the image's mapfile cannot be read ({e})")
+        }
+        Unjudged::Image(e) => {
+            tracing::warn!(target: "freemkv::engine", error = %e, "image length unreadable; its mapfile was not checked");
+            format!("the image's length cannot be read ({e}), so its mapfile was not checked")
+        }
+    };
+    let line = format!("{what}: sectors its copy never read would be muxed as zeros");
     sink.log(crate::Level::Warn, &crate::mux::log_safe(&line));
 }
 
