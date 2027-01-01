@@ -1091,7 +1091,7 @@ impl SectionHandler for Oscillate {
 /// sooner), lower = steadier.
 const SCORE_EWMA_ALPHA: f64 = 0.5;
 
-/// Per-rip handler scorecard: decayed recovery rate ([`SCORE_EWMA_ALPHA`] EWMA of bytes/second)
+/// Per-pass handler scorecard: decayed recovery rate ([`SCORE_EWMA_ALPHA`] EWMA of bytes/second)
 /// so the coordinator runs whoever is winning *now* first. Ephemeral.
 #[derive(Default)]
 pub(super) struct HandlerScoreboard {
@@ -1159,7 +1159,7 @@ impl HandlerScoreboard {
         }
     }
 
-    /// Emit the scorecard to the log so the operator can see, per rip, which
+    /// Emit the scorecard to the log so the operator can see, per patch pass, which
     /// handler is pulling the weight and which is a dud on this drive/disc.
     pub(super) fn log(&self) {
         let mut rows: Vec<_> = self.stats.iter().collect();
@@ -1175,14 +1175,14 @@ impl HandlerScoreboard {
                 attempts = s.attempts,
                 decayed_bytes_per_s = s.ewma_rate.unwrap_or(0.0),
                 mb_per_s = mbps,
-                "handler scorecard (this rip)"
+                "handler scorecard (this pass)"
             );
         }
     }
 }
 
 /// Run the handler chain over one section's still-bad set, ordered
-/// best-first by the rip scorecard. Never-hang: each handler is
+/// best-first by the pass's scorecard. Never-hang: each handler is
 /// deadline-bounded, and `Halted` / `TransportFault` short-circuit.
 pub(super) fn run_handlers(
     ctx: &mut HandlerCtx,

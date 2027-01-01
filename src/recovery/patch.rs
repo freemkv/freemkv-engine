@@ -688,9 +688,8 @@ struct PatchCtx<'a, 'o> {
     lib: &'a libfreemkv::halt::Halt,
     total_bytes: u64,
     state: PatchLoopState,
-    /// Per-rip handler scorecard: grades handlers by recovery rate so the
-    /// coordinator runs the winners first and lets duds fall back. Reset per
-    /// pass (ephemeral, no persistence).
+    /// Per-pass handler scorecard: grades handlers by recovery rate so the coordinator runs the
+    /// winners first and lets duds fall back. Every pass starts with an empty one.
     scoreboard: HandlerScoreboard,
     /// Consecutive wedge-family senses across the WHOLE pass. Seeded into each
     /// per-section `HandlerCtx` and read back after, so a drive fast-fail wedge is
@@ -1011,9 +1010,9 @@ impl PatchCtx<'_, '_> {
             self.reader.set_speed(SPEED_MAX_KBS);
         }
 
-        // Handler roster. FLAT mode: the whole pool in one chain, best-first by
-        // the rip scorecard. TIER mode: just this tier's roster, likewise
-        // scorecard-ordered within the tier. Either way the scorecard re-learns per disc.
+        // Handler roster. FLAT mode: the whole pool in one chain, best-first by the pass's
+        // scorecard. TIER mode: just this tier's roster, ordered the same way. The scorecard
+        // starts empty each pass.
         let mut handlers: Vec<Box<dyn SectionHandler>> = if flat {
             build_flat_pool()
         } else {
