@@ -777,8 +777,6 @@ fn remove_stale_partial(path: &Path) -> io::Result<()> {
     }
 }
 
-// §4.2: remux keeps no resumable state, "so the sidecar is **deleted while held on every
-// exit**" — a panic included.
 // Every exit of a landing, a panic included: the files not published are removed, then
 // `<target>.lock` is deleted while held (§4.2). On a worker, so a hung mount costs the caller
 // `wait` at most; the lock stays held until the removal ends.
@@ -958,6 +956,57 @@ fn create_new_file(path: &Path) -> io::Result<std::fs::File> {
         .open(path)
 }
 
+// A staged remux writes elsewhere, and a waiter on `<target>.lock` watches `<target>.partial`:
+// that file stands in from the start, its mtime following the stage's. Detached: the share
+// may hang.
+struct Beacon {
+    stop: std::sync::mpsc::Sender<()>,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl Beacon {
+    fn start(stage: &Path, beacon: &Path, every: Duration) -> Option<Self> {
+        remove_stale_partial(beacon)
+            .and_then(|()| create_new_file(beacon).map(drop))
+            .inspect_err(|e| {
+                tracing::warn!(
+                    target: "freemkv::engine",
+                    "no progress file for a waiting remux: {e}"
+                );
+            })
+            .ok()?;
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (over, ended) = std::sync::mpsc::channel::<()>();
+        let (stage, beacon) = (stage.to_path_buf(), beacon.to_path_buf());
+        let follow = move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
+            let _over = over;
+            let mut seen = None;
+            while let Err(Timeout) = stopped.recv_timeout(every) {
+                let stat = std::fs::metadata(&stage).ok();
+                let now = stat.map(|m| (m.len(), m.modified().ok()));
+                if now.is_some() && now != seen {
+                    seen = now;
+                    let file = std::fs::OpenOptions::new().write(true).open(&beacon);
+                    let _ = file.and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("freemkv-remux-beacon".into())
+            .stack_size(crate::run::SMALL_STACK)
+            .spawn(follow)
+            .ok()?;
+        Some(Beacon { stop, ended })
+    }
+
+    // Ends it before the copy takes its file over; a hung beat is left behind.
+    fn stop(self) {
+        drop(self.stop);
+        let _ = self.ended.recv_timeout(Duration::from_secs(2));
+    }
+}
+
 // Mux (via `mux`, given the partial file's sink URL), verify, and move into place.
 #[allow(clippy::too_many_arguments)]
 fn land_verified(
@@ -984,9 +1033,8 @@ fn land_verified(
     };
     // §4.2: "`land_verified` … takes `<target>.lock` (the §2.5 acquire loop) **before**
     // creating `.partial`"; "deleted while held on every exit" (dropped last).
-    // libfreemkv's lock watches `<target>.partial` as the holder's T10 progress.
-    let watch: Vec<&Path> = staged_partial.into_iter().collect();
-    let lock = halt.linked(|h| ArtifactLock::acquire(&job.target, &watch, h))?;
+    // A waiter watches `<target>.partial`: this remux's own output, or a staged one's beacon.
+    let lock = halt.linked(|h| ArtifactLock::acquire(&job.target, &[], h))?;
     let mut cleanup = Cleanup {
         partials: Vec::new(),
         lock: Some(lock),
@@ -995,6 +1043,11 @@ fn land_verified(
     };
     remove_stale_partial(partial)?;
     cleanup.partials.push(partial.to_path_buf());
+    let mut beacon = None;
+    if staged_partial.is_some() {
+        cleanup.partials.push(target_partial.clone());
+        beacon = Beacon::start(partial, &target_partial, timing.lock_beat);
+    }
 
     sink.event(&Event::Phase { name: "mux" });
     let dest = format!("mkv://{partial_str}");
@@ -1027,8 +1080,10 @@ fn land_verified(
 
     if staged_partial.is_some() {
         sink.event(&Event::Phase { name: "copy" });
+        if let Some(b) = beacon.take() {
+            b.stop();
+        }
         remove_stale_partial(&target_partial)?;
-        cleanup.partials.push(target_partial.clone());
         copy_staged(partial, &target_partial, halt, sink, rio, timing)?;
         durable_sync(rio, &target_partial, halt, sink, timing)?;
         // Check the NAS copy itself before replacing an existing library file.
