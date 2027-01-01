@@ -8,7 +8,7 @@
 //! chosen from mapfile state, serves only the single-pass paths.
 
 use crate::job::Job;
-use crate::recovery::mapfile::{MapStats, Mapfile, SectorStatus, merge_byte_ranges};
+use crate::recovery::mapfile::{MapStats, Mapfile, SectorStatus, intersect, merge_byte_ranges};
 use crate::recovery::{CopyOptions, PatchOptions, SweepOptions};
 use crate::run::ProgressBridge;
 use crate::sink::{Level, RecoveryEvent, Sink};
@@ -384,13 +384,12 @@ pub fn pre_pass_converged(mux_scope_bad: Option<u64>, bytes_good: u64) -> bool {
     bytes_good > 0 && patch_pass_decision_measured(mux_scope_bad, None) == PatchDecision::Converged
 }
 
-/// The end-of-recovery promotion: after the final patch pass, bytes still in a
-/// "maybe" state across every pass are promoted to `Unreadable` (confirmed
-/// lost) BEFORE the abort/loss gate reads them. Returns the `(from, to)`
-/// statuses the loop applies.
+/// The end-of-recovery promotion: after the final patch pass, bytes still in a "maybe" state
+/// become `Unreadable` (confirmed lost). Returns the `(from, to)` statuses the loop applies.
 ///
-/// BOTH maybe-states are promoted (`NonTrimmed` and `NonScraped`), or a surviving maybe-state
-/// stays invisible to the abort gate.
+/// BOTH maybe-states are promoted (`NonTrimmed` and `NonScraped`). The loop applies it to the
+/// pass's scope (the map's own, else the run's, else the whole disc); what lies outside stays
+/// retryable, and the loss gate counts every damage status either way.
 pub fn end_of_recovery_promotion() -> (&'static [SectorStatus], SectorStatus) {
     (
         &[SectorStatus::NonTrimmed, SectorStatus::NonScraped],
@@ -1229,12 +1228,17 @@ pub(crate) fn recover(
     let (verdict, good_bytes, unreadable_bytes, pending_bytes, bad_sectors, titles_read) =
         match Mapfile::load(&mapfile_path) {
             Ok(mut map) => {
-                // Promotion MAKES the loss visible: the abort gate reads only
-                // Unreadable ranges, so a range that fails to promote out of
-                // NonTrimmed silently drops out — a write error ships as a good rip.
+                // Only the pass's scope is promoted. The gate below counts every damage
+                // status, so what stays retryable never drops out of the loss.
                 let mut promotion_intact = true;
                 let (promote_from, promote_to) = end_of_recovery_promotion();
-                if let Err(e) = map.promote(promote_from, promote_to) {
+                let promoted = match crate::recovery::scope_of_pass(&map, scope.as_deref()) {
+                    None => map.promote(promote_from, promote_to),
+                    Some(within) => intersect(&map.ranges_with(promote_from), &within)
+                        .into_iter()
+                        .try_for_each(|(pos, len)| map.record_unpersisted(pos, len, promote_to)),
+                };
+                if let Err(e) = promoted {
                     promotion_intact = false;
                     sink.log(
                         Level::Warn,
@@ -1258,7 +1262,8 @@ pub(crate) fn recover(
                 let stats = map
                     .stats()
                     .less(&crate::recovery::outside_scope(&map, scope.as_deref()));
-                let bad_ranges = map.ranges_with(&[SectorStatus::Unreadable]);
+                let bad_ranges =
+                    map.ranges_with(&crate::recovery::mapfile::damage_sector_statuses());
                 let mut verdict =
                     loss_verdict(opts.is_iso_output, &titles, &bad_ranges, effective_abort);
                 if !promotion_intact {

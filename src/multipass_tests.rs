@@ -667,9 +667,8 @@ fn end_of_recovery_promotion_covers_every_maybe_state() {
     assert!(from.contains(&SectorStatus::NonTrimmed));
     assert!(
         from.contains(&SectorStatus::NonScraped),
-        "NonScraped survives every patch pass as a failed read; if it is \
-             not promoted it never reaches the abort gate, which reads only \
-             Unreadable, and the loss is delivered as a clean rip"
+        "NonScraped survives every patch pass as a failed read; a surviving \
+             maybe-state would be retried for ever instead of reported as lost"
     );
     assert!(!from.contains(&SectorStatus::Finished));
     assert!(!from.contains(&SectorStatus::NonTried));
