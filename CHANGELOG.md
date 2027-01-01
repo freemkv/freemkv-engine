@@ -170,6 +170,11 @@ project follows semantic versioning.
 - Adding titles to a staged image stops on a drive reset like any other sweep that reads.
 - A USB bridge fault no longer uses up a slow drive's "not ready" retries.
 - A damaged mapfile with a very long line no longer takes gigabytes of memory to refuse.
+- A TMDB lookup gives up after 30 seconds when the DNS server does not answer, instead of waiting for as long as the system does.
+- More language names are understood, among them Greenlandic, Gaelic, Limburgish, Letzeburgesch, Central Khmer, Navaho and Sepedi. They were refused as unknown (E9083).
+- A title run from a staged or partly copied image is no longer refused because its mapfile could not be read a second time.
+- Discs labelled "3-D" with a hyphen (`AVATAR_3-D`) are identified like those labelled `3D`.
+- Episode suggestions no longer spend excessive time on discs with thousands of duplicate playlists.
 
 ## [1.8.15] — 2026-12-30
 
