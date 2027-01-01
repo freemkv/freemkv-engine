@@ -185,7 +185,7 @@ pub(crate) fn pass_failure<R>(
 // What a pass's teardown tells the run, however the pass ends: that its output stopped taking
 // data, and the last saved map's undecryptable units (all, after a clean close). Returns that
 // map's counts.
-fn note_teardown<R>(
+pub(super) fn note_teardown<R>(
     finished: &Result<R>,
     map: &mapfile::MapfileDisown,
     halt: &EngineHalt<'_>,

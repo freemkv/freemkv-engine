@@ -31,7 +31,7 @@ pub(in crate::recovery) struct DiscWitness {
 }
 
 impl DiscWitness {
-    fn unread() -> Self {
+    pub(super) fn unread() -> Self {
         Self {
             image: Vec::new(),
             held: Vec::new(),
