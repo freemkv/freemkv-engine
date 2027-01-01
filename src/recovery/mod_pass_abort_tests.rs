@@ -23,3 +23,43 @@ fn non_read_errors_keep_their_own_code() {
         assert_eq!(classify_pass_abort(e, 9).code(), code);
     }
 }
+
+// A disc changed or taken out (or a reset drive) is a SCSI error with its sense kept, not
+// "clean the disc"; the NOT READY of a bad sector and a medium error still are.
+#[test]
+fn a_changed_or_missing_disc_is_not_a_dirty_disc() {
+    use libfreemkv::ScsiSense;
+    use libfreemkv::error::{E_DISC_READ, E_SCSI_ERROR};
+    let forms = |sense_key, asc, ascq| {
+        let sense = Some(ScsiSense {
+            sense_key,
+            asc,
+            ascq,
+        });
+        [
+            Error::DiscRead {
+                sector: 9,
+                status: Some(0x02),
+                sense,
+            },
+            Error::ScsiError {
+                opcode: 0x28,
+                status: 0x02,
+                sense,
+            },
+        ]
+    };
+    for (key, asc, ascq) in [(0x06, 0x28, 0x00), (0x06, 0x29, 0x00), (0x02, 0x3A, 0x00)] {
+        for e in forms(key, asc, ascq) {
+            let sense = e.scsi_sense();
+            let got = classify_pass_abort(e, 9);
+            assert_eq!(got.code(), E_SCSI_ERROR, "{key}/{asc}: {got:?}");
+            assert_eq!(got.scsi_sense(), sense);
+        }
+    }
+    for (key, asc, ascq) in [(0x02, 0x04, 0x3E), (0x03, 0x11, 0x05)] {
+        for e in forms(key, asc, ascq) {
+            assert_eq!(classify_pass_abort(e, 9).code(), E_DISC_READ);
+        }
+    }
+}

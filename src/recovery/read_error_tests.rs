@@ -974,3 +974,43 @@ fn every_error_and_every_jump_is_counted() {
     ));
     assert_eq!((ctx.total_errors, ctx.jumps_taken), (2, 2));
 }
+
+// An ejected disc is not damage: after the NOT READY retries the pass aborts, with no zone
+// entry and no jump. Its retries are its own, not those a bad sector used.
+#[test]
+fn a_missing_disc_aborts_the_pass_after_the_retries() {
+    let absent = || Error::DiscRead {
+        sector: 100,
+        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+        sense: Some(ScsiSense {
+            sense_key: scsi::SENSE_KEY_NOT_READY,
+            asc: 0x3A,
+            ascq: 0x00,
+        }),
+    };
+    let mut ctx = ReadCtx::for_sweep(32);
+    for _ in 0..3 {
+        let a = handle_read_error(&absent(), &mut ctx);
+        assert_eq!(a, ReadAction::Retry { pause_secs: 3 });
+    }
+    assert_eq!(
+        handle_read_error(&absent(), &mut ctx),
+        ReadAction::AbortPass
+    );
+    assert!(!ctx.in_damage_zone);
+    assert_eq!((ctx.zones_entered, ctx.jumps_taken), (0, 0));
+
+    let mut ctx = ReadCtx::for_sweep(32);
+    for _ in 0..3 {
+        handle_read_error(&not_ready_04_3e_err(), &mut ctx);
+    }
+    let a = handle_read_error(&absent(), &mut ctx);
+    assert_eq!(a, ReadAction::Retry { pause_secs: 3 });
+
+    let mut ctx = ReadCtx::for_sweep(32);
+    for _ in 0..3 {
+        handle_read_error(&not_ready_04_3e_err(), &mut ctx);
+    }
+    let a = handle_read_error(&not_ready_04_3e_err(), &mut ctx);
+    assert_ne!(a, ReadAction::AbortPass);
+}

@@ -876,6 +876,12 @@ pub(crate) fn unread_outside(map: &mapfile::Mapfile, scope: Option<&[(u64, u64)]
     len(&unread) - len(&mapfile::intersect(&unread, &scope))
 }
 
+#[cfg(test)]
+thread_local! {
+    // The longest GapFill this thread's sweeps sent.
+    static LONGEST_FILL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 // Minimum interval between sweep progress reports (patch's PROGRESS_TICK_MS).
 const SWEEP_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -1419,6 +1425,8 @@ fn sweep_linked(
                             // `>= 0` here is an equivalent mutant: a zero-length GapFill is a
                             // no-op end to end.
                             if gap_bytes > 0 {
+                                #[cfg(test)]
+                                LONGEST_FILL.with(|m| m.set(m.get().max(gap_bytes)));
                                 let fill = WorkItem::GapFill {
                                     pos: gap_start,
                                     len: gap_bytes,

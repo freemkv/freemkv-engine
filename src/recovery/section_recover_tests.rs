@@ -1715,3 +1715,42 @@ fn cache_prime_never_reads_past_a_multi_batch_island() {
     assert_eq!(past_end.load(Ordering::Relaxed), 0);
     assert_eq!(h.read_count(), 2);
 }
+
+// A good halved read must not go back to a full batch while the bad sector is still ahead:
+// that re-reads the sector just located, once per success.
+#[test]
+fn bisect_does_not_re_read_a_dead_edge_it_located() {
+    let (h, mut disc) = Harness::build(&[96], None, Duration::from_millis(1));
+    let mut sink = RecordSink::default();
+    let now = h.now_fn();
+    let mut ctx = ctx!(disc, sink, now);
+    let mut bad = SubRanges::from_section(0, 128 * SECTOR);
+    let deadline = (ctx.now)() + Duration::from_secs(60);
+    Bisect {
+        params: ReadParams::fast(),
+    }
+    .recover(&mut ctx, &mut bad, deadline);
+    assert_eq!(bad.total_len(), SECTOR);
+    assert_eq!(h.read_count(), 26);
+}
+
+// The walk grows back to full batches once it is past the failed span.
+#[test]
+fn bisect_returns_to_full_batches_past_a_marginal_sector() {
+    let (h, mut disc) = Harness::build(&[], None, Duration::from_millis(1));
+    disc.fua_need = [(501u32, 6u32)].into_iter().collect();
+    let mut sink = RecordSink::default();
+    let now = h.now_fn();
+    let mut ctx = ctx!(disc, sink, now);
+    let mut bad = SubRanges::from_section(0, 1000 * SECTOR);
+    let deadline = (ctx.now)() + Duration::from_secs(60);
+    Bisect {
+        params: ReadParams {
+            fua: true,
+            ..ReadParams::fast()
+        },
+    }
+    .recover(&mut ctx, &mut bad, deadline);
+    assert!(bad.is_empty());
+    assert!(h.read_count() <= 45, "{} reads", h.read_count());
+}
