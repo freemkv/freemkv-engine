@@ -386,8 +386,17 @@ fn with_run_halt<T>(
 // An opened source: the scanned disc, its raw reader, and the keys the run acquired.
 struct Opened {
     disc: libfreemkv::Disc,
-    reader: Box<dyn libfreemkv::SectorSource>,
+    reader: OwnReader,
     keys: libfreemkv::keys::KeyRing,
+}
+
+// The host over a reader the run opened itself: nothing between passes.
+struct OwnReader(Box<dyn libfreemkv::SectorSource>);
+
+impl PassHost for OwnReader {
+    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+        self.0.as_mut()
+    }
 }
 
 // Open `plan.source` under `ring`, else acquire the keys of `scope` (none for a raw plan): a
@@ -436,6 +445,7 @@ fn open(
                 }
             };
             libfreemkv::keys::check_decryptable(&disc, plan.raw, Some(&keys), &scope)?;
+            let reader = OwnReader(reader);
             Ok(Opened { disc, reader, keys })
         }
         libfreemkv::StreamUrl::Iso { .. } | libfreemkv::StreamUrl::Dir { .. } => {
@@ -478,7 +488,7 @@ fn open(
             )?;
             Ok(Opened {
                 disc: opened.disc,
-                reader: opened.reader,
+                reader: OwnReader(opened.reader),
                 keys: opened.keys,
             })
         }
@@ -506,13 +516,26 @@ fn open_drive(
 
 // What the run reads for an image or tree: what the front end holds, or what `open` opened.
 enum Source<'a> {
-    Held(&'a libfreemkv::Disc, Reading<'a>),
+    Reader(&'a libfreemkv::Disc, crate::ReaderHost<'a>),
+    Host(&'a libfreemkv::Disc, &'a mut dyn PassHost),
     Opened(Box<Opened>),
 }
 
-enum Reading<'a> {
-    Reader(&'a mut dyn libfreemkv::SectorSource),
-    Host(&'a mut dyn PassHost),
+impl Source<'_> {
+    // The disc, what reads it, and the keys the run acquired (none for a held source).
+    fn parts(
+        &mut self,
+    ) -> (
+        &libfreemkv::Disc,
+        &mut dyn PassHost,
+        Option<&libfreemkv::keys::KeyRing>,
+    ) {
+        match self {
+            Source::Reader(disc, r) => (*disc, r, None),
+            Source::Host(disc, h) => (*disc, &mut **h, None),
+            Source::Opened(o) => (&o.disc, &mut o.reader, Some(&o.keys)),
+        }
+    }
 }
 
 // The run's source for a whole-disc output of `scope`: the held one, or `plan.source`
@@ -527,8 +550,8 @@ fn whole_source<'a>(
     sink: &dyn Sink,
 ) -> crate::Result<Source<'a>> {
     match held {
-        Some(Held::Disc { disc, reader }) => Ok(Source::Held(disc, Reading::Reader(reader))),
-        Some(Held::Host { disc, host }) => Ok(Source::Held(disc, Reading::Host(host))),
+        Some(Held::Disc { disc, reader }) => Ok(Source::Reader(disc, crate::ReaderHost(reader))),
+        Some(Held::Host { disc, host }) => Ok(Source::Host(disc, host)),
         Some(Held::Session(_) | Held::Title { .. }) => Err(libfreemkv::Error::StreamUrlInvalid {
             url: plan.dest.clone(),
         }),
@@ -669,20 +692,9 @@ fn image(
         }
     };
     sink.event(&Event::Phase { name: "copy" });
-    let (disc, mut reading, keys): (&libfreemkv::Disc, Reading<'_>, _) = match &mut source {
-        Source::Held(disc, r) => {
-            let r = match r {
-                Reading::Reader(r) => Reading::Reader(&mut **r),
-                Reading::Host(h) => Reading::Host(&mut **h),
-            };
-            (*disc, r, keys)
-        }
-        // A raw copy of what the run opened reads with no keys.
-        Source::Opened(o) => {
-            let keys = keys.or_else(|| (!plan.raw).then(|| o.keys.clone()));
-            (&o.disc, Reading::Reader(o.reader.as_mut()), keys)
-        }
-    };
+    let (disc, host, acquired) = source.parts();
+    // A raw copy of what the run opened reads with no keys.
+    let keys = keys.or_else(|| acquired.filter(|_| !plan.raw).cloned());
     if null {
         fresh_null_map(&disc.mapfile_for(path))?;
     }
@@ -696,31 +708,13 @@ fn image(
     let eh = crate::EngineHalt::new(halt, None).with_watched_sink(sink);
     let (copied, recovery) = match passes {
         Some(opts) => {
-            let r = match &mut reading {
-                Reading::Reader(r) => crate::multipass::recover(
-                    disc,
-                    &mut crate::ReaderHost(&mut **r),
-                    path,
-                    &job,
-                    &opts,
-                    staged,
-                    sink,
-                    &eh,
-                ),
-                Reading::Host(h) => {
-                    crate::multipass::recover(disc, &mut **h, path, &job, &opts, staged, sink, &eh)
-                }
-            };
-            match r {
+            match crate::multipass::recover(disc, host, path, &job, &opts, staged, sink, &eh) {
                 Ok(r) => (Ok(recovered_copy(disc.capacity_bytes, &r)), Some(r)),
                 Err(e) => (Err(e), None),
             }
         }
         None => {
-            let reader: &mut dyn libfreemkv::SectorSource = match &mut reading {
-                Reading::Reader(r) => &mut **r,
-                Reading::Host(h) => h.reader(),
-            };
+            let reader = host.reader();
             let multi = plan.multipass;
             let copied = match staged {
                 Some(s) => scoped_pass(disc, reader, path, &job, multi, s, sink, &eh),
@@ -752,7 +746,7 @@ fn image(
     let copy = copied?;
     let disc = match source {
         Source::Opened(o) => Some(Box::new(o.disc)),
-        Source::Held(..) => None,
+        _ => None,
     };
     Ok(Report::Image {
         copy,
@@ -859,37 +853,19 @@ fn tree(
     let mut source = whole_source(plan, held, scope, keys.as_ref(), sources, halt, sink)?;
     sink.event(&Event::Phase { name: "extract" });
     let mut out = libfreemkv::io::TreeSink::create(path, plan.force)?;
+    let (disc, host, acquired) = source.parts();
+    let keys = keys.as_ref().or(acquired);
     type Extracted = crate::Result<libfreemkv::ExtractResult>;
     let extract = crate::run::with_pass_events(sink, events, halt, |ctx| -> Extracted {
-        match &mut source {
-            Source::Held(disc, r) => {
-                let reader: &mut dyn libfreemkv::SectorSource = match r {
-                    Reading::Reader(r) => &mut **r,
-                    Reading::Host(h) => h.reader(),
-                };
-                let mut prepared = crate::recovery::whole_disc_decrypting_reader(
-                    disc,
-                    reader,
-                    true,
-                    true,
-                    Some(halt),
-                    keys.as_ref(),
-                )?;
-                disc.extract_into(&mut prepared, &mut out, ctx)
-            }
-            Source::Opened(o) => {
-                let keys = keys.as_ref().unwrap_or(&o.keys);
-                let mut prepared = crate::recovery::whole_disc_decrypting_reader(
-                    &o.disc,
-                    o.reader.as_mut(),
-                    true,
-                    true,
-                    Some(halt),
-                    Some(keys),
-                )?;
-                o.disc.extract_into(&mut prepared, &mut out, ctx)
-            }
-        }
+        let mut prepared = crate::recovery::whole_disc_decrypting_reader(
+            disc,
+            host.reader(),
+            true,
+            true,
+            Some(halt),
+            keys,
+        )?;
+        disc.extract_into(&mut prepared, &mut out, ctx)
     })?;
     Ok(Report::Tree { extract })
 }
@@ -1152,27 +1128,25 @@ fn url_source(
         ..crate::OpenImageOptions::resolve(sources.clone())
     };
     opening();
-    let probed = crate::image::probe_image(&src, opts).inspect_err(|_| {
-        keys_event(&Default::default(), None);
-    })?;
-    opened_source(probed.disc());
-    let idx = match explicit {
-        Some(idx) => idx,
-        None => title_index(plan, Some(probed.disc())).inspect_err(|_| {
-            keys_event(&Default::default(), None);
-        })?,
+    let judged = || -> crate::Result<_> {
+        let probed = crate::image::probe_image(&src, opts)?;
+        opened_source(probed.disc());
+        let idx = match explicit {
+            Some(idx) => idx,
+            None => title_index(plan, Some(probed.disc()))?,
+        };
+        match probed.disc().titles.len() {
+            0 => return Err(libfreemkv::Error::NoStreams),
+            count if idx >= count => {
+                return Err(libfreemkv::Error::DiscTitleRange { index: idx, count });
+            }
+            _ => {}
+        }
+        refuse_unstaged_opened(&src, &probed, idx, &halt, watch.sink)?;
+        Ok((idx, probed))
     };
-    let count = probed.disc().titles.len();
-    if idx >= count {
-        keys_event(&Default::default(), None);
-        return Err(match count {
-            0 => libfreemkv::Error::NoStreams,
-            _ => libfreemkv::Error::DiscTitleRange { index: idx, count },
-        });
-    }
-    refuse_unstaged_opened(&src, &probed, idx, &halt, watch.sink).inspect_err(|_| {
-        keys_event(&Default::default(), None);
-    })?;
+    // A source refused before its keys were asked for still reports that step, empty.
+    let (idx, probed) = judged().inspect_err(|_| keys_event(&Default::default(), None))?;
     let scope = match need_keys {
         true => libfreemkv::keys::KeyScope::Titles(vec![idx]),
         false => libfreemkv::keys::KeyScope::None,

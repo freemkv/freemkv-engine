@@ -206,6 +206,20 @@ pub fn multipass_rip(
     opts: &MultipassOpts,
     sink: &dyn Sink,
 ) -> crate::Result<MultipassResult> {
+    multipass_rip_staged(disc, reader, iso_path, job, opts, None, sink)
+}
+
+/// [`multipass_rip`] for an MKV deliverable staged through an image: with `scope`
+/// (from [`mkv_staging_scope`]) the sweep and patch passes read only those sectors.
+pub fn multipass_rip_staged(
+    disc: &libfreemkv::Disc,
+    reader: &mut dyn libfreemkv::SectorSource,
+    iso_path: &std::path::Path,
+    job: &Job,
+    opts: &MultipassOpts,
+    scope: Option<&[(u32, u32)]>,
+    sink: &dyn Sink,
+) -> crate::Result<MultipassResult> {
     // Every recovery primitive sleeps through damage cooldowns, emitting no
     // progress ticks, so `should_cancel` can't be polled while waiting. Run the
     // whole multipass under one halt token so Stop works mid-cooldown too.
@@ -217,7 +231,7 @@ pub fn multipass_rip(
             iso_path,
             job,
             opts,
-            None,
+            scope,
             sink,
             &halt,
         )
@@ -270,53 +284,30 @@ pub fn mkv_staging_scope(
     disc.mkv_staging_ranges(reader, titles).map(Some)
 }
 
-/// [`multipass_rip`] for an MKV deliverable staged through an image: with `scope`
-/// (from [`mkv_staging_scope`]) the sweep and patch passes read only those sectors.
-pub fn multipass_rip_staged(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
-    iso_path: &std::path::Path,
-    job: &Job,
-    opts: &MultipassOpts,
-    scope: Option<&[(u32, u32)]>,
-    sink: &dyn Sink,
-) -> crate::Result<MultipassResult> {
-    crate::run::with_cancel_watcher(sink, |halt| {
-        let halt = crate::EngineHalt::legacy(Some(halt.clone())).with_watched_sink(sink);
-        recover(
-            disc,
-            &mut ReaderHost(reader),
-            iso_path,
-            job,
-            opts,
-            scope,
-            sink,
-            &halt,
-        )
-    })
-}
-
 // The recovery milestone `e`, to the sink.
 fn milestone(sink: &dyn Sink, e: RecoveryEvent<'_>) {
     sink.event(&crate::sink::Event::Recovery(&e));
 }
 
-// A run that a dead bus or a missing disc ended: its damage stays retryable, so it is not
-// promoted, and a resume tries it again.
-fn wedged_result(
+// A run that ended before its verdict, on a Stop or (`wedged`) a dead bus or missing disc: its
+// damage stays retryable, so it is not promoted, and a resume tries it again.
+fn cut_short(
     sink: &dyn Sink,
     halt: &crate::EngineHalt<'_>,
     passes: u32,
     good_bytes: u64,
     unreadable_bytes: u64,
     pending_bytes: u64,
+    wedged: bool,
 ) -> MultipassResult {
-    sink.log(
-        Level::Warn,
-        "multipass_rip: patch pass ended on a transport fault — \
-         the remaining damage is still retryable; power-cycle the \
-         drive and resume from the mapfile",
-    );
+    if wedged {
+        sink.log(
+            Level::Warn,
+            "multipass_rip: patch pass ended on a transport fault — \
+             the remaining damage is still retryable; power-cycle the \
+             drive and resume from the mapfile",
+        );
+    }
     MultipassResult {
         unreadable_bytes,
         pending_bytes,
@@ -326,11 +317,13 @@ fn wedged_result(
             pending_bytes,
         ),
         lost_bytes: unreadable_bytes + halt.retryable(),
+        // From damage actually recorded: a flat Clean made a cancelled rip with 300 MB
+        // unreadable show a "Clean" badge.
         severity: stopped_severity(halt, unreadable_bytes, pending_bytes),
         passes,
         aborted_for_loss: false,
-        halted: false,
-        wedged: true,
+        halted: !wedged,
+        wedged,
         complete: false,
     }
 }
@@ -565,6 +558,7 @@ pub(crate) fn recover(
     );
     // The error of a pass whose output hung.
     let mut hung: Option<std::io::Error> = None;
+    let mut wedged = false;
     if halted {
         milestone(sink, RecoveryEvent::Stopped { pass: 2 });
     } else {
@@ -651,14 +645,8 @@ pub(crate) fn recover(
                 {
                     milestone(sink, RecoveryEvent::PatchFailed { pass, error: &e });
                     halt.mark_wedged();
-                    return Ok(wedged_result(
-                        sink,
-                        halt,
-                        passes,
-                        last_good,
-                        last_unreadable,
-                        last_pending,
-                    ));
+                    wedged = true;
+                    break;
                 }
                 Err(e)
                     if opts.on_patch_failure == OnPatchFailure::Finish
@@ -707,14 +695,8 @@ pub(crate) fn recover(
             // still retryable, and falling through would promote them to
             // permanently Unreadable, so a re-run would skip them forever.
             if exit == PassExit::Wedged && opts.after_wedge == AfterWedge::Stop {
-                return Ok(wedged_result(
-                    sink,
-                    halt,
-                    passes,
-                    last_good,
-                    last_unreadable,
-                    last_pending,
-                ));
+                wedged = true;
+                break;
             }
             sink.log(
                 Level::Info,
@@ -739,27 +721,10 @@ pub(crate) fn recover(
         }
     }
     // A Stop that landed as the last pass ended still keeps the image resumable.
-    halted |= halt.is_cancelled();
-
-    if halted {
-        // Severity comes from damage actually recorded — hard-coding Clean here
-        // made a cancelled rip with 300 MB unreadable show a "Clean" badge.
-        return Ok(MultipassResult {
-            unreadable_bytes: last_unreadable,
-            pending_bytes: last_pending,
-            good_bytes: last_good,
-            main_lost_ms: interrupted_lost_ms(
-                last_unreadable.saturating_add(halt.blanked_bytes()),
-                last_pending,
-            ),
-            lost_bytes: last_unreadable + halt.retryable(),
-            severity: stopped_severity(halt, last_unreadable, last_pending),
-            passes,
-            aborted_for_loss: false,
-            halted: true,
-            wedged: false,
-            complete: false,
-        });
+    if wedged || halted || halt.is_cancelled() {
+        let (good, unreadable, pending) = (last_good, last_unreadable, last_pending);
+        let r = cut_short(sink, halt, passes, good, unreadable, pending, wedged);
+        return Ok(r);
     }
 
     // ── End-of-recovery promotion + abort-on-loss gate. ──
