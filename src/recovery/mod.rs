@@ -8,7 +8,6 @@
 //! and the resume/identity/raw-mode/scope rules live here.
 
 use crate::engine_halt::{EngineHalt, EngineOutcome};
-use libfreemkv::disc::{bytes_bad_in_title, locate_ranges};
 use libfreemkv::error::{Error, Result};
 use libfreemkv::extract_scsi_context;
 use libfreemkv::sector::SectorSource;
@@ -1390,13 +1389,8 @@ fn sweep_linked(
     // Derived from `cached_snapshot.bad_ranges` + the main title only, changing
     // exactly when a new snapshot lands — not once per batch. The old per-iteration
     // recompute ran `bytes_bad_in_title` (O(ranges x extents)) up to 1.6M times/rip.
-    let (mut cached_main_title_bad, mut cached_located) = match main_title {
-        Some(t) => (
-            bytes_bad_in_title(t, &prior_damage),
-            locate_ranges(&prior_damage, t),
-        ),
-        None => (0, libfreemkv::progress::LocatedProgress::default()),
-    };
+    let (mut cached_main_title_bad, mut cached_located) =
+        patch::title_damage(main_title, &prior_damage, pass_scope.as_deref());
     let mut last_tick: Option<std::time::Instant> = None;
     // A tick the throttle skipped: reported once the pass completes, so its bar ends at 100%.
     let mut tick_owed = false;
@@ -1605,9 +1599,9 @@ fn sweep_linked(
             // Drain any consumer-side stats snapshot.
             // A snapshot without ranges means the damage is unchanged: keep what was derived.
             if let Some(mut snap) = try_recv_progress(&prog_rx) {
-                if let (Some(t), Some(ranges)) = (main_title, &snap.bad_ranges) {
-                    cached_main_title_bad = bytes_bad_in_title(t, ranges);
-                    cached_located = locate_ranges(ranges, t);
+                if let Some(ranges) = &snap.bad_ranges {
+                    (cached_main_title_bad, cached_located) =
+                        patch::title_damage(main_title, ranges, pass_scope.as_deref());
                 }
                 snap.stats = snap.stats.less(&outside);
                 cached_snapshot = Some(snap);
@@ -1986,8 +1980,7 @@ pub fn progress_snapshot_from_mapfile(
     // MAYBE set = not-yet-good (NonTrimmed/NonScraped/Unreadable), excluding
     // NonTried (the unread remainder) — same set the live patch emitter uses.
     let maybe = map.ranges_with(&mapfile::damage_sector_statuses());
-    let located = title.map(|t| locate_ranges(&maybe, t)).unwrap_or_default();
-    let main_bad = title.map(|t| bytes_bad_in_title(t, &maybe)).unwrap_or(0);
+    let (main_bad, located) = patch::title_damage(title, &maybe, map.scope());
     Some(libfreemkv::progress::PassProgress {
         kind,
         work_done: 0,

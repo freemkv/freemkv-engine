@@ -91,8 +91,8 @@ pub(super) struct SharedPatchState {
     /// The rendered drilldown — located ranges, section count, "+N more" tail,
     /// at-risk movie time — computed over the COMPLETE damage set.
     pub located: libfreemkv::progress::LocatedProgress,
-    /// Damage bytes inside the map's scope (all of it for an unscoped map): what is still
-    /// bad of the pass's `work_total`.
+    /// Damage bytes inside the map's own scope (all of it for a map without one). A run with a
+    /// narrower scope takes its `skipped` bytes off.
     pub damage_in_scope: u64,
 }
 
@@ -100,14 +100,17 @@ impl SharedPatchState {
     /// `title` is the main feature (`patch_titled`'s `main_title`, else title 0); `None` on a disc
     /// with no titles, where there is nothing to locate damage against.
     fn from_map(map: &Mapfile, title: Option<&libfreemkv::DiscTitle>) -> Self {
+        Self::scoped(map, title, map.scope())
+    }
+
+    // `from_map` listing only the damage inside `scope`.
+    fn scoped(
+        map: &Mapfile,
+        title: Option<&libfreemkv::DiscTitle>,
+        scope: Option<&[(u64, u64)]>,
+    ) -> Self {
         let bad_ranges = map.ranges_with(&mapfile::damage_sector_statuses());
-        let (bad_bytes_in_title, located) = match title {
-            Some(t) => (
-                bytes_bad_in_title(t, &bad_ranges),
-                libfreemkv::disc::locate_ranges(&bad_ranges, t),
-            ),
-            None => (0, libfreemkv::progress::LocatedProgress::default()),
-        };
+        let (bad_bytes_in_title, located) = title_damage(title, &bad_ranges, scope);
         let damage_in_scope = match map.scope() {
             Some(scope) => mapfile::intersect(&bad_ranges, scope),
             None => bad_ranges,
@@ -122,6 +125,39 @@ impl SharedPatchState {
             damage_in_scope,
         }
     }
+}
+
+// Bytes of `bad` in `title`. One with no extents (a failed clip mapping) cannot place them: all
+// of them may be its own, up to its size when that is known.
+fn bad_in_title(title: &libfreemkv::DiscTitle, bad: &[(u64, u64)]) -> u64 {
+    if !title.extents.is_empty() {
+        return bytes_bad_in_title(title, bad);
+    }
+    let all = bad.iter().map(|r| r.1).fold(0, u64::saturating_add);
+    match title.size_bytes {
+        0 => all,
+        size => all.min(size),
+    }
+}
+
+// The damage in `title` and its drilldown. `scope` limits the ranges listed to the pass's own;
+// the bytes and time at risk stay the title's, wherever its extents lie.
+pub(super) fn title_damage(
+    title: Option<&libfreemkv::DiscTitle>,
+    bad: &[(u64, u64)],
+    scope: Option<&[(u64, u64)]>,
+) -> (u64, libfreemkv::progress::LocatedProgress) {
+    let Some(t) = title else {
+        return Default::default();
+    };
+    let inside = scope.map(|s| mapfile::intersect(bad, s));
+    let listed = inside.as_deref().unwrap_or(bad);
+    let bytes = bad_in_title(t, if t.extents.is_empty() { listed } else { bad });
+    let mut located = libfreemkv::disc::locate_ranges(listed, t);
+    if t.duration_secs > 0.0 && t.size_bytes > 0 {
+        located.main_at_risk_ms = bytes as f64 * 1000.0 / (t.size_bytes as f64 / t.duration_secs);
+    }
+    (bytes, located)
 }
 
 // A pass's result from its producer run and consumer teardown: the producer's error wins,
@@ -182,6 +218,8 @@ pub(super) struct PatchSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     recycle: super::BufReturn,
     /// The map's damage epoch the shared snapshot's drilldown was built at.
     published_epoch: Option<u64>,
+    /// The scope the drilldown lists: the map's own, or the run's (`list_within`).
+    scope: Option<Vec<(u64, u64)>>,
 }
 
 /// Minimum interval between per-record snapshot republishes.
@@ -213,6 +251,7 @@ impl<F: ImageFile> PatchSink<F> {
         let shared = Arc::new(Mutex::new(SharedPatchState::from_map(&map, title.as_ref())));
         let shared_clone = shared.clone();
         let published_epoch = Some(map.damage_epoch());
+        let scope = map.scope().map(<[_]>::to_vec);
         let sink = Self {
             file,
             map,
@@ -223,8 +262,16 @@ impl<F: ImageFile> PatchSink<F> {
             persist_every: super::IMAGE_PERSIST_INTERVAL,
             recycle: super::BufReturn::default(),
             published_epoch,
+            scope,
         };
         (sink, shared_clone)
+    }
+
+    /// List only the damage inside `scope`, the run's own when the map records none.
+    pub(super) fn list_within(&mut self, scope: Vec<(u64, u64)>) {
+        self.scope = Some(scope);
+        self.published_epoch = None;
+        self.publish_now();
     }
 
     /// Return each written span's buffer through `recycle` instead of dropping it.
@@ -261,7 +308,7 @@ impl<F: ImageFile> PatchSink<F> {
             return;
         }
         // Build outside the lock (it walks the whole damage set), then swap.
-        let next = SharedPatchState::from_map(&self.map, self.title.as_ref());
+        let next = SharedPatchState::scoped(&self.map, self.title.as_ref(), self.scope.as_deref());
         *lock_snapshot(&self.shared) = next;
         self.published_epoch = Some(epoch);
     }
@@ -355,7 +402,8 @@ pub(super) struct InitialState {
     pub stats: MapStats,
     pub total_bytes: u64,
     pub bad_ranges: Vec<(u64, u64)>,
-    pub work_total: u64,
+    /// All damage in the map's scope; the pass narrows it to its own work.
+    pub damage_total: u64,
     pub is_regular: bool,
 }
 
@@ -383,7 +431,7 @@ pub(super) fn compute_initial_state(
         stats: initial_stats,
         total_bytes,
         bad_ranges,
-        work_total,
+        damage_total: work_total,
         is_regular,
     })
 }
@@ -820,6 +868,20 @@ struct PatchCtx<'a, 'o> {
     drive_speed: Option<u16>,
     /// The image's volume descriptors (see [`DiscWitness`]).
     witness: Option<DiscWitness>,
+    /// When the pass last reported; `None` until its first read.
+    last_tick: std::cell::Cell<Option<std::time::Instant>>,
+}
+
+// Whether a report is due at `now`, at most one each `PROGRESS_TICK_MS` over the whole pass.
+fn tick_due(last: &std::cell::Cell<Option<std::time::Instant>>, now: std::time::Instant) -> bool {
+    let every = std::time::Duration::from_millis(PROGRESS_TICK_MS);
+    let due = last
+        .get()
+        .is_none_or(|prev| now.duration_since(prev) >= every);
+    if due {
+        last.set(Some(now));
+    }
+    due
 }
 
 // Build the handler chain for one breadth-first tier (0 fast scouts, 1 slow-deep, 2 marginal
@@ -1174,10 +1236,8 @@ impl PatchCtx<'_, '_> {
             let shared = self.shared;
             let total_bytes = self.total_bytes;
             let state = &self.state;
-            // `None` = no tick yet, so the FIRST read ticks immediately instead of
-            // waiting out PROGRESS_TICK_MS — makes a cancel observable on read 1
-            // and gets the progress bar moving at section start, not a quarter-second later.
-            let last_tick: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
+            // The pass's first read reports at once, so a cancel is seen on read 1.
+            let last_tick = &self.last_tick;
             let cancel = &pass_cancel;
             let ext_halt = self.halt;
             let pipe = self.pipe;
@@ -1187,15 +1247,7 @@ impl PatchCtx<'_, '_> {
                 if ext_halt.is_cancelled() || pipe.consumer_failed() {
                     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                let t = now_ptr();
-                let due = match last_tick.get() {
-                    None => true,
-                    Some(prev) => {
-                        t.duration_since(prev) >= std::time::Duration::from_millis(PROGRESS_TICK_MS)
-                    }
-                };
-                if due {
-                    last_tick.set(Some(t));
+                if tick_due(last_tick, now_ptr()) {
                     // Best effort: a full queue means a record is on its way, which
                     // republishes too.
                     let _ = pipe.try_send(PatchItem::Publish);
@@ -1282,14 +1334,25 @@ impl PatchCtx<'_, '_> {
             }
         }
 
-        if report_patch_progress(
-            super::progress_title(self.disc, self.main_title),
-            &self.state,
-            self.opts,
-            self.total_bytes,
-            self.shared,
-            self.halt,
-        ) {
+        // A section that ends the pass is always reported; the pass's own last report covers
+        // the rest.
+        let ends = !matches!(
+            outcome,
+            HandlerOutcome::Complete | HandlerOutcome::Remaining
+        );
+        let stop = if ends || tick_due(&self.last_tick, now_ptr()) {
+            report_patch_progress(
+                super::progress_title(self.disc, self.main_title),
+                &self.state,
+                self.opts,
+                self.total_bytes,
+                self.shared,
+                self.halt,
+            )
+        } else {
+            self.halt.is_cancelled()
+        };
+        if stop {
             self.state.halted = true;
             return Ok(RegionOutcome::Halted);
         }
@@ -1344,9 +1407,9 @@ pub(super) fn report_patch_progress(
         )
     };
     let kind = pass_kind(state.initial_batch, opts.reverse);
-    // Progress = bytes RECOVERED, not a per-range counter, since breadth-first
-    // tiers bring back readable bulk before any range "finishes". `still_bad_work` is the
-    // damage inside the scope, as `work_total` is.
+    // Progress = bytes RECOVERED, not a per-range counter: breadth-first tiers bring back
+    // readable bulk before any range finishes. `still_bad_work` covers the map's own scope;
+    // `skipped` takes out of it the damage this run does not work on.
     let recovered = state
         .work_total
         .saturating_sub(still_bad_work.saturating_sub(state.skipped));
@@ -1376,7 +1439,8 @@ pub(super) fn report_patch_progress(
 ///
 /// Front ends call this after a rip pass to determine
 /// how much damage affects a particular title — useful for showing
-/// "42s lost (12s in main movie)" in the UI.
+/// "42s lost (12s in main movie)" in the UI. A map that cannot be read gives the
+/// whole title; `u64::MAX` when its size is not known either.
 pub fn bytes_bad_in_title_from_mapfile(
     mapfile_path: &std::path::Path,
     title: &libfreemkv::DiscTitle,
@@ -1394,30 +1458,20 @@ pub fn bytes_bad_in_title_from_mapfile(
                 error = %e,
                 "bytes_bad_in_title: mapfile load failed; reporting whole title bad (fail-safe: cannot confirm clean)"
             );
-            // No extents to measure (a failed clip mapping): the title's size is all we know.
-            if title.extents.is_empty() {
-                return title.size_bytes;
-            }
-            return bytes_bad_in_title(title, &[(0, u64::MAX)]);
+            return bad_in_title(title, &[(0, u64::MAX)]);
         }
     };
     // The CONVERGENCE set (includes NonTried), not the damage set: a
     // front-end asking "how much of the main title is still bad" must count
     // the unread remainder too, or an interrupted rip reports as clean.
-    let bad_ranges = map.ranges_with(&mapfile::bad_sector_statuses());
-    // No extents to place the damage in (a failed clip mapping): all of it may be the title's.
-    if title.extents.is_empty() {
-        let bad = match map.scope() {
-            Some(scope) => mapfile::intersect(&bad_ranges, scope),
-            None => bad_ranges,
-        };
-        let bad: u64 = bad.iter().map(|r| r.1).sum();
-        return match title.size_bytes {
-            0 => bad,
-            size => bad.min(size),
-        };
+    let mut bad_ranges = map.ranges_with(&mapfile::bad_sector_statuses());
+    // A title that cannot place the damage is not charged with what lies outside the scope.
+    if title.extents.is_empty()
+        && let Some(scope) = map.scope()
+    {
+        bad_ranges = mapfile::intersect(&bad_ranges, scope);
     }
-    bytes_bad_in_title(title, &bad_ranges)
+    bad_in_title(title, &bad_ranges)
 }
 
 /// [`patch()`] under the op token `op` (stop design v5 §4.2), OR'd with `opts.halt`; the
@@ -1513,12 +1567,11 @@ fn patch_linked(
         stats: initial_stats,
         total_bytes,
         bad_ranges,
-        work_total,
+        damage_total,
         is_regular,
     } = compute_initial_state(path, &mapfile_path)?;
     let pass_scope = super::scope_of_pass(&map, scope);
     let outside = super::outside_scope(&map, scope);
-    let all_damage = work_total;
     let mut bad_ranges = match &pass_scope {
         Some(scope) => mapfile::intersect(&bad_ranges, scope),
         None => bad_ranges,
@@ -1527,7 +1580,7 @@ fn patch_linked(
         bad_ranges = mapfile::subtract(&bad_ranges, &skip);
     }
     let work_total: u64 = bad_ranges.iter().map(|r| r.1).sum();
-    let skipped = all_damage - work_total;
+    let skipped = damage_total - work_total;
     // AACS BD Pre-recorded 0.953 §3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV
     // stream file". A scoped (MKV-staging) pass only re-reads its scope, where none is lost.
     if pass_scope.is_none() {
@@ -1634,12 +1687,15 @@ fn patch_linked(
     // Spans are at most one handler read (64 KiB); a few spares cover the depth-1 queue.
     let pool = super::BufPool::new(WRITE_THROUGH_DEPTH + 2, 0);
     sink.recycle_into(pool.returner());
+    if let Some(s) = &pass_scope {
+        sink.list_within(s.clone());
+    }
     // WRITE_THROUGH_DEPTH (=1): patch reads one sector per recovery decision and
     // checks consumer-published stats inline. A deeper queue (sweep holds about 8 MiB) would
     // let recovered sectors queue between decisions, breaking this per-sector lockstep.
     let pipe = Pipeline::<PatchItem, _>::spawn(WRITE_THROUGH_DEPTH, sink)?;
-    // Halt token for the teardown below: the op's, as `run`'s `pass_halt`; with none wired,
-    // a never-cancelled token leaves the join's no-progress window as its only bound (T7).
+    // Halt token for the teardown below: the op's, as `recover_section`'s `pass_halt`; with none
+    // wired, a never-cancelled token leaves the join's no-progress window as its only bound (T7).
     let finish_halt = lib.clone();
 
     // Log ISO file size at patch start for write monitoring
@@ -1702,6 +1758,7 @@ fn patch_linked(
         wedge_streak: 0,
         drive_speed: None,
         witness,
+        last_tick: std::cell::Cell::new(None),
     };
     // Hold the pass result rather than `?`-ing it: the teardown below runs
     // `PatchSink::close` (sync_all + mapfile.flush), and returning early here
@@ -1711,7 +1768,7 @@ fn patch_linked(
     let PatchCtx { mut state, .. } = ctx;
 
     // Drain the consumer unconditionally: drop tx, wait for `close`, take final
-    // stats. Bounded by the SAME Stop bit `run`'s sends use — a plain
+    // stats. Bounded by the SAME Stop bit `recover_section`'s sends use — a plain
     // `Pipeline::finish` once hung joining a wedged consumer and swallowed a halt.
     let consumer_failed = pipe.consumer_failed();
     let mut finish_result = super::finish_bounded_disowning(pipe, &finish_halt, &map_disown);
