@@ -197,6 +197,17 @@ pub struct MapStats {
     pub main_lost_ms: f64,
 }
 
+impl MapStats {
+    // These stats without the damage and unread bytes `out` counts.
+    pub(crate) fn less(mut self, out: &MapStats) -> MapStats {
+        self.bytes_unreadable = self.bytes_unreadable.saturating_sub(out.bytes_unreadable);
+        self.bytes_pending = self.bytes_pending.saturating_sub(out.bytes_pending);
+        self.bytes_nontried = self.bytes_nontried.saturating_sub(out.bytes_nontried);
+        self.bytes_retryable = self.bytes_retryable.saturating_sub(out.bytes_retryable);
+        self
+    }
+}
+
 // Revokes a `Mapfile`'s right to write its path, so an ABANDONED writer thread (see
 // `super::finish_bounded`) can't rewrite the file from a stale snapshot after a resume.
 #[derive(Clone)]

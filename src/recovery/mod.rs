@@ -764,7 +764,7 @@ fn patch_internal(
         keys: opts.keys.clone(),
         ..PatchOptions::for_patch_pass(opts.decrypt, opts.progress, opts.halt.clone())
     };
-    let pr = patch::patch_titled(disc, reader, path, &patch_opts, halt, main_title)?;
+    let pr = patch::patch_titled(disc, reader, path, &patch_opts, halt, main_title, None)?;
     if pr.wedged_exit {
         tracing::warn!(
             target: "freemkv::disc",
@@ -932,17 +932,46 @@ pub(crate) fn sector_scope_to_bytes(scope: &[(u32, u32)]) -> Vec<(u64, u64)> {
         .collect()
 }
 
-// The NonTried bytes a pass limited to `scope` leaves out of an unscoped `map` (a staging over
-// a partly swept whole-disc image): not that pass's work, so not pending in its result.
-// A scoped map's own stats already leave them out: 0.
-pub(crate) fn unread_outside(map: &mapfile::Mapfile, scope: Option<&[(u64, u64)]>) -> u64 {
-    let (Some(scope), None) = (scope, map.scope()) else {
-        return 0;
+// The byte ranges a pass over `map` works on: the map's own scope, else the scope the run
+// asked for (a staging over a partly swept whole-disc image), else `None`, the whole disc.
+pub(crate) fn scope_of_pass(
+    map: &mapfile::Mapfile,
+    asked: Option<&[(u64, u64)]>,
+) -> Option<Vec<(u64, u64)>> {
+    match map.scope() {
+        Some(own) => Some(own.to_vec()),
+        None => asked.map(|a| mapfile::merge_byte_ranges(&mut a.to_vec())),
+    }
+}
+
+// The damage and unread bytes of `map` outside [`scope_of_pass`]: not that pass's work, so in
+// none of its figures (see `MapStats::less`).
+pub(crate) fn outside_scope(
+    map: &mapfile::Mapfile,
+    asked: Option<&[(u64, u64)]>,
+) -> mapfile::MapStats {
+    use mapfile::SectorStatus as S;
+    let Some(scope) = scope_of_pass(map, asked) else {
+        return mapfile::MapStats::default();
     };
-    let scope = mapfile::merge_byte_ranges(&mut scope.to_vec());
-    let unread = map.ranges_with(&[mapfile::SectorStatus::NonTried]);
     let len = |ranges: &[(u64, u64)]| ranges.iter().map(|r| r.1).sum::<u64>();
-    len(&unread) - len(&mapfile::intersect(&unread, &scope))
+    let outside = |statuses: &[S]| {
+        let all = map.ranges_with(statuses);
+        len(&all) - len(&mapfile::intersect(&all, &scope))
+    };
+    // A scoped map's own stats already leave its unread rest out.
+    let bytes_nontried = match map.scope() {
+        Some(_) => 0,
+        None => outside(&[S::NonTried]),
+    };
+    let bytes_retryable = outside(&[S::NonTrimmed, S::NonScraped]);
+    mapfile::MapStats {
+        bytes_unreadable: outside(&[S::Unreadable]),
+        bytes_pending: bytes_nontried + bytes_retryable,
+        bytes_nontried,
+        bytes_retryable,
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -1262,7 +1291,7 @@ fn sweep_linked(
     // sweep over a scoped mapfile fills the rest (the gate above passed). A scoped pass
     // resuming a whole-disc map with progress reads its scope but leaves the map whole.
     let resumes_whole =
-        resume && map.scope().is_none() && map.stats().bytes_pending != map.total_size();
+        resume && map.scope().is_none() && map.stats().bytes_nontried != map.total_size();
     let pass_scope = match scope {
         Some(mut s) if resumes_whole => Some(mapfile::merge_byte_ranges(&mut s)),
         Some(mut s) => {
@@ -1275,7 +1304,7 @@ fn sweep_linked(
             None
         }
     };
-    let elsewhere = unread_outside(&map, pass_scope.as_deref());
+    let outside = outside_scope(&map, pass_scope.as_deref());
 
     // Pre-compute NonTried regions before handing the mapfile to the consumer
     // thread. Producer processes them in order; consumer mutates the mapfile
@@ -1294,7 +1323,7 @@ fn sweep_linked(
     };
     let todo: u64 = regions.iter().map(|&(p, n)| snap_to_sectors(p, n).1).sum();
     let bar = SweepBar {
-        base: map.stats(),
+        base: map.stats().less(&outside),
         done_before: domain.saturating_sub(todo),
         domain,
         total_bytes,
@@ -1573,11 +1602,12 @@ fn sweep_linked(
 
             // Drain any consumer-side stats snapshot.
             // A snapshot without ranges means the damage is unchanged: keep what was derived.
-            if let Some(snap) = try_recv_progress(&prog_rx) {
+            if let Some(mut snap) = try_recv_progress(&prog_rx) {
                 if let (Some(t), Some(ranges)) = (main_title, &snap.bad_ranges) {
                     cached_main_title_bad = bytes_bad_in_title(t, ranges);
                     cached_located = locate_ranges(ranges, t);
                 }
+                snap.stats = snap.stats.less(&outside);
                 cached_snapshot = Some(snap);
             }
 
@@ -1706,7 +1736,7 @@ fn sweep_linked(
     // A Stop after the last read can still have left queued batches unwritten.
     halt_requested |= summary.cut_short;
 
-    let stats = summary.stats;
+    let stats = summary.stats.less(&outside);
     tracing::debug!(
         target: "freemkv::disc",
         phase = "sweep_done",
@@ -1742,7 +1772,7 @@ fn sweep_linked(
         total_bytes,
         stats.bytes_good,
         stats.bytes_unreadable,
-        stats.bytes_pending.saturating_sub(elsewhere),
+        stats.bytes_pending,
         0,
         halt_requested,
     ))

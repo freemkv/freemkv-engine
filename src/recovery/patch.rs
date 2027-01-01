@@ -565,7 +565,7 @@ pub(super) fn build_outcome(
     num_ranges: usize,
     wedged_threshold: u64,
 ) -> PatchOutcome {
-    let stats = summary.stats;
+    let stats = summary.stats.less(&state.outside);
 
     // Not after a Stop: asking a hung output for its size would hold it up.
     if !state.halted
@@ -618,8 +618,10 @@ pub(super) struct PatchLoopState {
     pub bytes_good_before: u64,
     pub initial_batch: u16,
     pub work_total: u64,
-    // Damage bytes left out of `work_total` (an unsettled rename undo's): still bad, not work.
+    // Damage bytes left out of `work_total` (outside the scope, or an unsettled rename undo's).
     pub skipped: u64,
+    // Damage and unread bytes outside the pass's scope: in none of its figures.
+    pub outside: MapStats,
 }
 
 impl PatchLoopState {
@@ -649,6 +651,7 @@ impl PatchLoopState {
             initial_batch,
             work_total,
             skipped: 0,
+            outside: MapStats::default(),
         }
     }
 }
@@ -1214,7 +1217,7 @@ pub(super) fn report_patch_progress(
     let (s, main_title_bad, located, still_bad_work) = {
         let g = lock_snapshot(shared);
         (
-            g.stats,
+            g.stats.less(&state.outside),
             g.bad_bytes_in_title,
             g.located.clone(),
             g.damage_in_scope,
@@ -1331,11 +1334,12 @@ pub(crate) fn patch_in(
     opts: &PatchOptions,
     halt: &EngineHalt<'_>,
 ) -> Result<PatchOutcome> {
-    patch_titled(disc, reader, path, opts, halt, None)
+    patch_titled(disc, reader, path, opts, halt, None, None)
 }
 
 // `patch_in` reporting `main_title` (an index into `disc.titles`; `None`: title 0) as the
 // main title in its progress.
+// `scope` limits it to a staging's sectors when the map records none (see `scope_of_pass`).
 pub(crate) fn patch_titled(
     disc: &libfreemkv::Disc,
     reader: &mut dyn SectorSource,
@@ -1343,12 +1347,14 @@ pub(crate) fn patch_titled(
     opts: &PatchOptions,
     halt: &EngineHalt<'_>,
     main_title: Option<usize>,
+    scope: Option<&[(u64, u64)]>,
 ) -> Result<PatchOutcome> {
     let _awake = crate::KeepAwake::acquire();
-    halt.linked(|lib| patch_linked(disc, reader, path, opts, halt, lib, main_title))
+    halt.linked(|lib| patch_linked(disc, reader, path, opts, halt, lib, main_title, scope))
 }
 
 // `patch_in` with `lib`, the libfreemkv token that follows `halt`.
+#[allow(clippy::too_many_arguments)]
 fn patch_linked(
     disc: &libfreemkv::Disc,
     reader: &mut dyn SectorSource,
@@ -1357,6 +1363,7 @@ fn patch_linked(
     halt: &EngineHalt<'_>,
     lib: &libfreemkv::halt::Halt,
     main_title: Option<usize>,
+    scope: Option<&[(u64, u64)]>,
 ) -> Result<PatchOutcome> {
     use libfreemkv::io::pipeline::{Pipeline, WRITE_THROUGH_DEPTH};
 
@@ -1377,17 +1384,21 @@ fn patch_linked(
         work_total,
         is_regular,
     } = compute_initial_state(path, &mapfile_path)?;
-    let (bad_ranges, work_total, skipped) = match skip.is_empty() {
-        true => (bad_ranges, work_total, 0),
-        false => {
-            let left = mapfile::subtract(&bad_ranges, &skip);
-            let total = left.iter().map(|r| r.1).sum();
-            (left, total, work_total - total)
-        }
+    let pass_scope = super::scope_of_pass(&map, scope);
+    let outside = super::outside_scope(&map, scope);
+    let all_damage = work_total;
+    let mut bad_ranges = match &pass_scope {
+        Some(scope) => mapfile::intersect(&bad_ranges, scope),
+        None => bad_ranges,
     };
+    if !skip.is_empty() {
+        bad_ranges = mapfile::subtract(&bad_ranges, &skip);
+    }
+    let work_total: u64 = bad_ranges.iter().map(|r| r.1).sum();
+    let skipped = all_damage - work_total;
     // AACS BD Pre-recorded 0.953 §3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV
-    // stream file". A scoped (MKV-staging) map only re-reads its scope, where none is lost.
-    if map.scope().is_none() {
+    // stream file". A scoped (MKV-staging) pass only re-reads its scope, where none is lost.
+    if pass_scope.is_none() {
         libfreemkv::sector::bus_removal::ensure_image_debussable(reader)?;
     }
     // Same reasoning as the decrypt gate: `copy`/`sweep` verify the mapfile
@@ -1549,6 +1560,7 @@ fn patch_linked(
         total_bytes,
         state: PatchLoopState {
             skipped,
+            outside,
             ..PatchLoopState::new(bytes_good_before, initial_batch, work_total)
         },
         scoreboard: HandlerScoreboard::default(),

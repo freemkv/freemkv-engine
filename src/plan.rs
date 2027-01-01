@@ -733,14 +733,13 @@ fn scoped_pass(
             keys: job.keys.clone(),
             ..crate::PatchOptions::for_patch_pass(decrypt, Some(&bridge), None)
         };
-        let p = crate::recovery::patch_titled(disc, reader, path, &opts, eh, main_title)?;
-        let map = crate::Mapfile::load(&map_path).map_err(libfreemkv::Error::from)?;
-        let unread = crate::recovery::unread_outside(&map, Some(&scope));
+        let p =
+            crate::recovery::patch_titled(disc, reader, path, &opts, eh, main_title, Some(&scope))?;
         return Ok(CopyResult::new(
             p.bytes_total,
             p.bytes_good,
             p.bytes_unreadable,
-            p.bytes_pending.saturating_sub(unread),
+            p.bytes_pending,
             p.bytes_recovered_this_pass,
             p.halted,
         ));
