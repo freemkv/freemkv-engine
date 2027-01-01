@@ -1138,7 +1138,9 @@ fn selection(
             url: plan.source.clone(),
         }
     })?;
-    plan.streams.resolve(title).map_err(libfreemkv::Error::from)
+    plan.streams
+        .resolve_or_keep(title, sink)
+        .map_err(libfreemkv::Error::from)
 }
 
 // A title mux's bridge to the front end: the Sink's progress and cancel, its own token and

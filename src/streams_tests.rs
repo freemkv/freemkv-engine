@@ -976,3 +976,24 @@ fn withdrawn_three_letter_codes_are_their_current_language() {
         }
     }
 }
+
+// Subtitles are never widened: an unwanted forced one would be shown. The miss is logged.
+#[test]
+fn an_absent_subtitle_language_is_logged_and_keeps_none() {
+    #[derive(Default)]
+    struct Warns(std::sync::Mutex<Vec<String>>);
+    impl crate::Sink for Warns {
+        fn log(&self, level: crate::Level, msg: &str) {
+            if level == crate::Level::Warn {
+                self.0.lock().unwrap().push(msg.to_string());
+            }
+        }
+    }
+    let mut t = libfreemkv::DiscTitle::empty();
+    t.streams = vec![sub(0x1200, "fra")];
+    let german = StreamFilter::Langs(vec!["deu".into()]);
+    let sink = Warns::default();
+    let kept = choice(StreamFilter::All, german).resolve_or_keep(&t, &sink);
+    assert_eq!(kept.unwrap().subtitle, PidFilter::Only(Vec::new()));
+    assert_eq!(sink.0.into_inner().unwrap().len(), 1);
+}

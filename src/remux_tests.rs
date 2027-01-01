@@ -905,7 +905,7 @@ fn an_unknown_stream_language_is_its_code() {
         audio: crate::job::StreamFilter::Langs(vec!["Klingonish".into()]),
         subtitles: crate::job::StreamFilter::All.into(),
     };
-    let e = title_selection(&title(60.0), &streams).unwrap_err();
+    let e = title_selection(&title(60.0), &streams, &crate::NoopSink).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     let code = libfreemkv::error::E_STREAM_LANGUAGE_UNKNOWN;
     assert_eq!(crate::error_code(&e), Some(code), "{e}");

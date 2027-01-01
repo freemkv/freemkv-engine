@@ -543,7 +543,7 @@ fn remux_opening(
     };
     let (opened, idx, keys) = halt.linked(open)?;
     let title = &opened.disc.titles[idx];
-    let selection = title_selection(title, &job.streams)?;
+    let selection = title_selection(title, &job.streams, sink)?;
     let mut options = mux_options(false);
     options.default_audio_language =
         crate::streams::canonical_or_raw(job.default_audio_language.as_deref());
@@ -563,11 +563,13 @@ fn remux_opening(
 fn title_selection(
     title: &libfreemkv::DiscTitle,
     streams: &StreamChoice,
+    sink: &dyn Sink,
 ) -> io::Result<libfreemkv::StreamSelection> {
     if streams.is_all() {
         return Ok(libfreemkv::StreamSelection::default());
     }
-    crate::streams::resolve_stream_selection_forced(title, &streams.audio, &streams.subtitles)
+    streams
+        .resolve_or_keep(title, sink)
         .map_err(|e| io::Error::from(libfreemkv::Error::from(e)))
 }
 

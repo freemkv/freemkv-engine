@@ -55,6 +55,33 @@ impl StreamChoice {
         resolve_stream_selection_forced(title, &self.audio, &self.subtitles)
     }
 
+    /// [`resolve`](Self::resolve) for a run nobody is watching: a language no stream of
+    /// `title` has is logged, and for audio every track is kept, never none.
+    pub(crate) fn resolve_or_keep(
+        &self,
+        title: &libfreemkv::DiscTitle,
+        sink: &dyn crate::Sink,
+    ) -> Result<StreamSelection, StreamSelError> {
+        let mut selection = self.resolve(title)?;
+        for miss in self.unmatched(title) {
+            let kept = match miss.class {
+                "audio" => {
+                    selection.audio = PidFilter::All;
+                    "every audio track is kept"
+                }
+                _ => "none is kept",
+            };
+            let (class, has) = (miss.class, miss.available.join(", "));
+            let asked = match miss.requested.is_empty() {
+                true => "no language".to_string(),
+                false => miss.requested.join(", "),
+            };
+            let line = format!("no {class} stream in {asked} (the title has {has}): {kept}");
+            sink.log(crate::Level::Warn, &crate::mux::log_safe(&line));
+        }
+        Ok(selection)
+    }
+
     /// Report the language-filtered classes that matched NO stream on `title`
     /// while the title HAS streams of that class — i.e. the user asked for a
     /// language that isn't present, so an unguarded rip would ship a file
