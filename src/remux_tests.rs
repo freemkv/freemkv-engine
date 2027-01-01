@@ -1816,7 +1816,7 @@ fn a_partial_file_guard_removes_its_file_unless_disarmed() {
     std::fs::write(&path, b"x").unwrap();
     let guard = || Cleanup {
         partials: vec![path.clone()],
-        lock: None,
+        locks: Vec::new(),
         remove: OsRemuxIo.remover(),
         wait: Duration::from_secs(5),
     };

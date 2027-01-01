@@ -513,7 +513,9 @@ pub fn remux_iso_with(
 /// beside the target before the atomic replacement. The caller owns the
 /// staging location; the engine removes both partial files on every exit but the
 /// unsupported publish [`remux_iso`] describes, which keeps the verified one beside the target.
-/// A folder that does not answer is also as [`remux_iso`] describes.
+/// A folder that does not answer is also as [`remux_iso`] describes. It holds
+/// `<staged_partial>.lock` while it runs, so two remuxes given one path take turns; the
+/// caller must not hold that lock.
 pub fn remux_iso_staged(
     job: &RemuxJob,
     keys: &KeyParams,
@@ -919,12 +921,12 @@ fn remove_stale_partial(path: &Path) -> io::Result<()> {
     }
 }
 
-// Every exit of a landing, a panic included: the files not published are removed, then
-// `<target>.lock` is deleted while held (§4.2). On a worker, so a hung mount costs the caller
-// `wait` at most; the lock stays held until the removal ends.
+// Every exit of a landing, a panic included: the files not published are removed, then the
+// locks are deleted while held (§4.2). On a worker, so a hung mount costs the caller `wait`
+// at most; a lock stays held until the removals it covers end.
 struct Cleanup {
     partials: Vec<PathBuf>,
-    lock: Option<ArtifactLock>,
+    locks: Vec<ArtifactLock>,
     remove: fn(&Path) -> io::Result<()>,
     wait: Duration,
 }
@@ -935,10 +937,16 @@ impl Cleanup {
     }
 }
 
-// What the cleanup worker takes: the files to remove and the lock to delete after them.
-type Work = (Vec<PathBuf>, Option<ArtifactLock>);
+// What the cleanup worker takes: the files to remove and the locks to delete after them.
+type Work = (Vec<PathBuf>, Vec<ArtifactLock>);
 
-fn clean((partials, lock): Work, remove: fn(&Path) -> io::Result<()>) {
+fn delete_lock(lock: ArtifactLock) {
+    if let Err(e) = lock.delete() {
+        tracing::warn!(target: "freemkv::engine", "could not delete the artifact lock: {e}");
+    }
+}
+
+fn clean((partials, mut locks): Work, remove: fn(&Path) -> io::Result<()>) {
     for p in partials {
         match remove(&p) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => tracing::warn!(
@@ -948,15 +956,21 @@ fn clean((partials, lock): Work, remove: fn(&Path) -> io::Result<()>) {
             ),
             _ => {}
         }
+        // The stage's lock goes with the stage: removing the next file may hang on its share.
+        let own = libfreemkv::io::artifact_lock::lock_path(&p);
+        if let Some(i) = locks.iter().position(|l| l.path() == own) {
+            delete_lock(locks.remove(i));
+        }
     }
-    if let Some(Err(e)) = lock.map(ArtifactLock::delete) {
-        tracing::warn!(target: "freemkv::engine", "could not delete the artifact lock: {e}");
-    }
+    locks.into_iter().for_each(delete_lock);
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let work = (std::mem::take(&mut self.partials), self.lock.take());
+        let work = (
+            std::mem::take(&mut self.partials),
+            std::mem::take(&mut self.locks),
+        );
         let (slot, remove) = (Arc::new(std::sync::Mutex::new(Some(work))), self.remove);
         // Captures only a fn pointer, so it is `Copy`: run here if no thread starts.
         let run = move |slot: &std::sync::Mutex<Option<Work>>| {
@@ -1123,19 +1137,24 @@ impl Beacon {
                 );
             })
             .ok()?;
+        Self::follow(stage, beacon, every)
+    }
+
+    // The mtime of `to` follows every change of `from`.
+    fn follow(from: &Path, to: &Path, every: Duration) -> Option<Self> {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let (over, ended) = std::sync::mpsc::channel::<()>();
-        let (stage, beacon) = (stage.to_path_buf(), beacon.to_path_buf());
+        let (from, to) = (from.to_path_buf(), to.to_path_buf());
         let follow = move || {
             use std::sync::mpsc::RecvTimeoutError::Timeout;
             let _over = over;
             let mut seen = None;
             while let Err(Timeout) = stopped.recv_timeout(every) {
-                let stat = std::fs::metadata(&stage).ok();
+                let stat = std::fs::metadata(&from).ok();
                 let now = stat.map(|m| (m.len(), m.modified().ok()));
                 if now.is_some() && now != seen {
                     seen = now;
-                    let file = std::fs::OpenOptions::new().write(true).open(&beacon);
+                    let file = std::fs::OpenOptions::new().write(true).open(&to);
                     let _ = file.and_then(|f| f.set_modified(std::time::SystemTime::now()));
                 }
             }
@@ -1206,7 +1225,7 @@ fn land_verified(
     let lock = halt.linked(|h| ArtifactLock::acquire(&job.target, &[], h))?;
     let mut cleanup = Cleanup {
         partials: Vec::new(),
-        lock: Some(lock),
+        locks: vec![lock],
         remove: rio.remover(),
         wait: timing.cleanup_wait,
     };
@@ -1219,6 +1238,17 @@ fn land_verified(
         && (aliases(partial, &job.target) || aliases(&lock_path(partial), &lock_path(&job.target)))
     {
         return Err(libfreemkv::Error::RemuxStagingInvalid.into());
+    }
+    // Two remuxes may be given one stage: its own lock keeps the second off it until the
+    // first is done.
+    if staged_partial.is_some() {
+        match halt.linked(|h| ArtifactLock::acquire(partial, &[partial], h)) {
+            Ok(l) => cleanup.locks.push(l),
+            Err(e @ (libfreemkv::Error::Halted | libfreemkv::Error::TimedOut { .. })) => {
+                return Err(e.into());
+            }
+            Err(e) => tracing::warn!(target: "freemkv::engine", "no lock on the staged file: {e}"),
+        }
     }
     remove_stale_partial(partial)?;
     cleanup.partials.push(partial.to_path_buf());
@@ -1267,9 +1297,14 @@ fn land_verified(
             b.stop();
         }
         remove_stale_partial(&target_partial)?;
+        // Another remux may wait on the stage's lock: the stage's mtime follows the copy.
+        let relay = Beacon::follow(&target_partial, partial, timing.lock_beat);
         copy_staged(partial, &target_partial, halt, sink, rio, timing)?;
         // Check the NAS copy itself before replacing an existing library file.
         verify(&target_partial)?;
+        if let Some(r) = relay {
+            r.stop();
+        }
     }
 
     sink.event(&Event::Phase { name: "replace" });
