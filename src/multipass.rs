@@ -592,15 +592,28 @@ thread_local! {
 }
 
 // Unread or damaged bytes of the ripped titles in the map at `map_path`; `None`: it cannot be
-// read. A scope narrower than its titles must not hide what they miss.
+// read, which `sink` is told. A scope narrower than its titles must not hide what they miss.
 pub(crate) fn titles_missing(
     disc: &libfreemkv::Disc,
     job: &Job,
     map_path: &std::path::Path,
+    sink: &dyn Sink,
 ) -> Option<u64> {
     #[cfg(test)]
     TITLES_READS.with(|n| n.set(n.get() + 1));
-    let map = Mapfile::load(map_path).ok()?;
+    let map = match Mapfile::load(map_path) {
+        Ok(map) => map,
+        Err(e) => {
+            tracing::warn!(target: "freemkv::disc", error = %e, "the mapfile could not be loaded to check the ripped titles");
+            sink.log(
+                Level::Error,
+                &format!(
+                    "the mapfile could not be loaded to check the ripped titles — not reported complete ({e})"
+                ),
+            );
+            return None;
+        }
+    };
     let empty = libfreemkv::DiscTitle::empty();
     Some(missing_in(&map, &measured_titles(disc, job, &empty)))
 }
@@ -1712,7 +1725,7 @@ fn single_pass(
     // covers (the disc, or its scope), so what is pending is retryable damage.
     let missing = match scope {
         // A stopped pass is not complete whatever its map says, and its output may hang.
-        Some(_) if !cr.halted => titles_missing(disc, job, &disc.mapfile_for(iso_path)),
+        Some(_) if !cr.halted => titles_missing(disc, job, &disc.mapfile_for(iso_path), sink),
         Some(_) => None,
         None => Some(0),
     };
