@@ -43,7 +43,7 @@ use beats::{Activity, LockBeat};
 #[cfg(test)]
 use cleanup::Cleanup;
 #[cfg(test)]
-use copy::{StagedDst, activity, copy_all, copy_staged, file_speed, rated};
+use copy::{StagedDst, copy_all, copy_staged};
 #[cfg(all(test, unix))]
 use landing::target_present;
 #[cfg(test)]
@@ -60,6 +60,8 @@ use verify::{check_probe, watch_worker};
 
 #[cfg(test)]
 use crate::sink::Level;
+#[cfg(test)]
+use crate::speed::{activity, file_speed, rated};
 #[cfg(test)]
 use libfreemkv::halt::{Stall, StallTimer};
 #[cfg(test)]

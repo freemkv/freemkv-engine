@@ -1,4 +1,4 @@
-//! The staged copy to the target's folder, and the `sync` / `verify` / `copy` progress values.
+//! The staged copy to the target's folder.
 
 use super::beats::LockBeat;
 use super::landing::durable_sync;
@@ -6,6 +6,7 @@ use super::rio::{RemuxIo, RemuxTiming};
 use super::verify::watch_worker;
 use crate::engine_halt::EngineHalt;
 use crate::sink::Sink;
+use crate::speed::{file_speed, rated};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -147,40 +148,4 @@ fn copy_buffered(
     }
     dst.flush()?;
     Ok(done)
-}
-
-// A `Sink::progress` of `pass` (§4.4 "`Progress.pass` values are stable keys").
-pub(super) fn activity(
-    pass: &'static str,
-    bytes_done: u64,
-    bytes_total: u64,
-) -> crate::sink::Progress {
-    crate::sink::Progress {
-        pass: std::borrow::Cow::Borrowed(pass),
-        bytes_done,
-        bytes_total,
-        ..Default::default()
-    }
-}
-
-// The estimator of one `sync`, `verify` or `copy` pass.
-pub(super) fn file_speed() -> crate::SpeedEstimator {
-    let mut speed = crate::SpeedEstimator::new();
-    speed.set_between_files(true);
-    speed
-}
-
-// [`activity`] with the speed and time left derived by `speed`.
-pub(super) fn rated(
-    speed: &mut crate::SpeedEstimator,
-    pass: &'static str,
-    done: u64,
-    total: u64,
-) -> crate::sink::Progress {
-    let (speed_bps, eta_secs) = speed.sample(done, total);
-    crate::sink::Progress {
-        speed_bps,
-        eta_secs,
-        ..activity(pass, done, total)
-    }
 }

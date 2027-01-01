@@ -218,6 +218,42 @@ impl Default for SpeedEstimator {
     }
 }
 
+// A `Sink::progress` of `pass` (§4.4 "`Progress.pass` values are stable keys").
+pub(crate) fn activity(
+    pass: &'static str,
+    bytes_done: u64,
+    bytes_total: u64,
+) -> crate::sink::Progress {
+    crate::sink::Progress {
+        pass: std::borrow::Cow::Borrowed(pass),
+        bytes_done,
+        bytes_total,
+        ..Default::default()
+    }
+}
+
+// The estimator of one `mux`, `sync`, `verify` or `copy` pass.
+pub(crate) fn file_speed() -> SpeedEstimator {
+    let mut speed = SpeedEstimator::new();
+    speed.set_between_files(true);
+    speed
+}
+
+// [`activity`] with the speed and time left derived by `speed`.
+pub(crate) fn rated(
+    speed: &mut SpeedEstimator,
+    pass: &'static str,
+    done: u64,
+    total: u64,
+) -> crate::sink::Progress {
+    let (speed_bps, eta_secs) = speed.sample(done, total);
+    crate::sink::Progress {
+        speed_bps,
+        eta_secs,
+        ..activity(pass, done, total)
+    }
+}
+
 #[cfg(test)]
 #[path = "speed_tests.rs"]
 mod tests;

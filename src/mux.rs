@@ -10,6 +10,7 @@
 
 use crate::job::{Selection, StreamFilter};
 use crate::sink::{Level, Sink};
+use crate::speed::{activity, file_speed, rated};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -171,8 +172,20 @@ pub enum RipOutcome {
     Halted,
 }
 
+impl RipOutcome {
+    // Title `title_index` ended the rip with `error`.
+    pub(crate) fn failed(title_index: usize, error: &std::io::Error) -> Self {
+        RipOutcome::Failed {
+            title_index,
+            code: crate::error_code(error),
+            kind: error.kind(),
+            data: error_data(error),
+        }
+    }
+}
+
 /// The data of a libfreemkv error's `E<code>: <data>` form; empty when it has none.
-pub(crate) fn error_data(e: &std::io::Error) -> String {
+fn error_data(e: &std::io::Error) -> String {
     let text = e.to_string();
     crate::parse_error_code(&text).map_or_else(String::new, |(_, d)| d.to_string())
 }
@@ -265,33 +278,18 @@ where
             return RipOutcome::Halted;
         }
 
-        let is_feature = idx == 0;
-        // The failure as the log lines and `RipOutcome::Failed` carry it; `failure` keeps the
-        // error itself for `TitleFailed`.
-        let mut fail_detail = String::new();
-        let mut fail_code = None;
-        let mut fail_kind = std::io::ErrorKind::Other;
-        let mut fail_data = String::new();
-        let mut failure: Option<std::io::Error> = None;
-        let result = match mux_one(idx) {
-            Ok(()) => TitleResult::Ok,
-            Err(TitleError { result, error: e }) => {
-                fail_detail = e.to_string();
-                fail_code = crate::error_code(&e)
-                    .or_else(|| crate::parse_error_code(&fail_detail).map(|(c, _)| c));
-                fail_data = error_data(&e);
-                fail_kind = e.kind();
-                failure = Some(e);
-                result
+        let TitleError { result, error } = match mux_one(idx) {
+            Ok(()) => {
+                titles_written += 1;
+                continue;
             }
+            Err(e) => e,
         };
-        let failed = |sink: &dyn Sink| {
-            if let Some(e) = &failure {
-                sink.event(&crate::Event::TitleFailed { idx, error: e });
-            }
-        };
-
-        match decide_title(&result, is_feature, multi_title, explicit_selection) {
+        let action = decide_title(&result, idx == 0, multi_title, explicit_selection);
+        if !matches!(action, TitleAction::Continue | TitleAction::Skip) {
+            sink.event(&crate::Event::TitleFailed { idx, error: &error });
+        }
+        match action {
             TitleAction::Continue => titles_written += 1,
             TitleAction::Skip => {
                 sink.log(
@@ -300,58 +298,37 @@ where
                 );
                 sink.event(&crate::Event::TitleSkipped {
                     idx,
-                    empty: fail_code == Some(libfreemkv::error::E_MKV_INVALID),
+                    empty: crate::error_code(&error) == Some(libfreemkv::error::E_MKV_INVALID),
                 });
             }
             TitleAction::StopHalt => {
-                failed(sink);
                 sink.log(Level::Info, "cancelled — stopping the whole rip");
                 return RipOutcome::Halted;
             }
             TitleAction::StopNoKey => {
-                failed(sink);
                 sink.log(
                     Level::Error,
                     "disc has no decryption key — every title would fail; stopping",
                 );
                 return RipOutcome::NoKey;
             }
-            TitleAction::StopFatal if keep_going => {
-                failed(sink);
-                sink.log(
-                    Level::Error,
-                    &format!(
-                        "title {} failed — continuing with the rest: {}",
-                        idx + 1,
-                        log_safe(&fail_detail)
-                    ),
-                );
-                last_failure = Some(RipOutcome::Failed {
-                    title_index: idx,
-                    code: fail_code,
-                    kind: fail_kind,
-                    data: fail_data,
-                });
-            }
             TitleAction::StopFatal => {
-                failed(sink);
-                // Unlike every other arm here, this one used to return silently,
-                // so a hard failure (disk full, permission denied) reached the
-                // front-end as a bare title index with no diagnostic anywhere.
+                // Never silent: a hard failure (disk full, permission denied) must not reach
+                // the front-end as a bare title index with no diagnostic anywhere.
+                let then = match keep_going {
+                    true => "continuing with the rest",
+                    false => "stopping the rip",
+                };
+                let (title, why) = (idx + 1, log_safe(&error.to_string()));
                 sink.log(
                     Level::Error,
-                    &format!(
-                        "title {} failed — stopping the rip: {}",
-                        idx + 1,
-                        log_safe(&fail_detail)
-                    ),
+                    &format!("title {title} failed — {then}: {why}"),
                 );
-                return RipOutcome::Failed {
-                    title_index: idx,
-                    code: fail_code,
-                    kind: fail_kind,
-                    data: fail_data,
-                };
+                let failure = RipOutcome::failed(idx, &error);
+                if !keep_going {
+                    return failure;
+                }
+                last_failure = Some(failure);
             }
         }
     }
@@ -559,10 +536,8 @@ pub(crate) fn with_mux_watcher_for<T>(
         let watcher = s.spawn(move || {
             // The engine's ONE speed/ETA derivation for the mux stage. Owned by
             // this single watcher thread, so a plain `mut` — no lock needed.
-            let mut speed = crate::speed::SpeedEstimator::new();
-            speed.set_between_files(true);
-            let mut flush_speed = crate::speed::SpeedEstimator::new();
-            flush_speed.set_between_files(true);
+            let mut speed = file_speed();
+            let mut flush_speed = file_speed();
             let mut last_tick = None;
             loop {
                 // Read `done` BEFORE draining (Acquire pairs with SignalDone's Release): once
@@ -579,28 +554,16 @@ pub(crate) fn with_mux_watcher_for<T>(
                 }
                 if let Some((done_b, total_b)) = tick {
                     last_tick = tick;
-                    let (speed_bps, eta_secs) = speed.sample(done_b, total_b);
-                    let p = crate::sink::Progress {
-                        pass: std::borrow::Cow::Borrowed("mux"),
-                        bytes_done: done_b,
-                        bytes_total: total_b,
-                        sectors_bad: 0,
-                        speed_bps,
-                        eta_secs,
-                    };
-                    sink.progress(&p);
+                    sink.progress(&rated(&mut speed, "mux", done_b, total_b));
                 }
                 // One sample per drain, as for the mux ticks; still one call per event.
                 let rate = flushed.last().map(|&(d, t)| flush_speed.sample(d, t));
                 let (speed_bps, eta_secs) = rate.unwrap_or_default();
                 for (done_b, total_b) in flushed {
                     sink.progress(&crate::sink::Progress {
-                        pass: std::borrow::Cow::Borrowed("sync"),
-                        bytes_done: done_b,
-                        bytes_total: total_b,
-                        sectors_bad: 0,
                         speed_bps,
                         eta_secs,
+                        ..activity("sync", done_b, total_b)
                     });
                 }
                 if finished {

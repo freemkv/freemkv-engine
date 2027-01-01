@@ -175,12 +175,12 @@ pub(super) fn refused_up_front(
     let refused = format!("keys refused before any output: {e}");
     let io: io::Error = e.into();
     let first = plan.titles.first().copied().unwrap_or(0);
-    let (verdict, code, kind) = (classify_title_error(&io), crate::error_code(&io), io.kind());
+    let verdict = classify_title_error(&io);
     match verdict {
         TitleResult::Halted => sink.log(Level::Info, "cancelled — stopping the whole rip"),
         _ => sink.log(Level::Error, &refused),
     }
-    let data = crate::mux::error_data(&io);
+    let failed = RipOutcome::failed(first, &io);
     if verdict != TitleResult::Halted && !plan.titles.is_empty() {
         let dest = dest(first);
         sink.event(&Event::TitleStart {
@@ -200,12 +200,7 @@ pub(super) fn refused_up_front(
     match verdict {
         TitleResult::Halted => RipOutcome::Halted,
         TitleResult::DiscLevelNoKey => RipOutcome::NoKey,
-        _ => RipOutcome::Failed {
-            title_index: first,
-            code,
-            kind,
-            data,
-        },
+        _ => failed,
     }
 }
 
