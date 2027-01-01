@@ -575,17 +575,31 @@ fn parity_engine_policies() {
         format_args!("{:?}", run(&[0, 1, 2], false, &[])),
     );
     g.kv(
-        "loop stub skipped",
+        "loop no-streams is fatal",
         format_args!(
             "{:?}",
             run(&[0, 1, 2], false, &[(1, libfreemkv::Error::NoStreams)])
         ),
     );
     g.kv(
-        "loop stub explicit",
+        "loop no-streams explicit",
         format_args!(
             "{:?}",
             run(&[0, 1], true, &[(1, libfreemkv::Error::NoStreams)])
+        ),
+    );
+    g.kv(
+        "loop stub skipped",
+        format_args!(
+            "{:?}",
+            run(&[0, 1, 2], false, &[(1, libfreemkv::Error::MkvInvalid)])
+        ),
+    );
+    g.kv(
+        "loop stub explicit",
+        format_args!(
+            "{:?}",
+            run(&[0, 1], true, &[(1, libfreemkv::Error::MkvInvalid)])
         ),
     );
     g.kv(
@@ -620,6 +634,7 @@ fn coded(code: u16) -> std::io::Error {
     use libfreemkv::Error as E;
     match code {
         c if c == E::NoStreams.code() => E::NoStreams.into(),
+        c if c == E::MkvInvalid.code() => E::MkvInvalid.into(),
         c if c == E::DecryptFailed.code() => E::DecryptFailed.into(),
         _ => E::NoDiscKey {
             disc_hash: String::new(),

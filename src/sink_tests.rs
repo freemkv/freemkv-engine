@@ -48,12 +48,32 @@ fn every_emitted_phase_is_documented() {
         .expect("the Phase doc")
         .0;
     let mut emitted = Vec::new();
-    for src in [include_str!("plan.rs"), include_str!("remux.rs")] {
-        for piece in src.split("Event::Phase { name: \"").skip(1) {
-            emitted.push(piece.split('"').next().unwrap());
+    let mut elsewhere = 0;
+    let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let test = name.ends_with("tests.rs") || name == "test_fixtures.rs";
+            if test || !name.ends_with(".rs") {
+                continue;
+            }
+            elsewhere += usize::from(name != "plan.rs" && name != "remux.rs");
+            let src = std::fs::read_to_string(&path).unwrap();
+            for piece in src.split("Event::Phase {").skip(1) {
+                let piece: String = piece.split_whitespace().collect::<Vec<_>>().join("");
+                if let Some(rest) = piece.strip_prefix("name:\"") {
+                    emitted.push(rest.split('"').next().unwrap().to_string());
+                }
+            }
         }
     }
     assert!(emitted.len() >= 8, "parsed {emitted:?}");
+    assert!(elsewhere > 0, "the whole source tree is read");
     for name in emitted {
         assert!(
             doc.contains(&format!("`\"{name}\"`")),

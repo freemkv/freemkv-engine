@@ -675,10 +675,16 @@ fn an_image_title_run_scans_the_image_once() {
             seen.set(seen.get() + 1)
         }
     });
-    for source in [
-        format!("iso://{}", iso.display()),
-        format!("dir://{}", folder.display()),
-    ] {
+    // Once more with the image's sweep record beside it, which finds nothing unread.
+    let sources = [
+        (format!("iso://{}", iso.display()), false),
+        (format!("dir://{}", folder.display()), false),
+        (format!("iso://{}", iso.display()), true),
+    ];
+    for (source, swept) in sources {
+        if swept {
+            swept_sidecar(&fx.disc, &iso, None);
+        }
         for keying in KEYINGS.into_iter().chain([Keying::HeldAll]) {
             for titles in [
                 Selection::MainMovie,
@@ -1295,6 +1301,29 @@ fn a_stopped_or_wedged_copy_is_never_renamed() {
     assert!(image_names(&copy(false), None, &eh, &path, &fx.disc).is_some());
     eh.mark_wedged();
     assert!(image_names(&copy(false), None, &eh, &path, &fx.disc).is_none());
+    // A recovery has its own verdict, which outranks the run's wedge latch.
+    let recovery = |wedged, halted| crate::MultipassResult {
+        unreadable_bytes: 0,
+        pending_bytes: 0,
+        good_bytes: 0,
+        main_lost_ms: 0.0,
+        lost_bytes: 0,
+        severity: crate::DamageSeverity::Clean,
+        passes: 1,
+        aborted_for_loss: false,
+        halted,
+        wedged,
+        complete: !wedged && !halted,
+    };
+    for (wedged, halted, named) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let r = recovery(wedged, halted);
+        let got = image_names(&copy(false), Some(&r), &eh, &path, &fx.disc);
+        assert_eq!(got.is_some(), named, "wedged {wedged} halted {halted}");
+    }
     drop(writer);
 }
 
@@ -1838,5 +1867,91 @@ fn a_title_never_read_by_a_stopped_copy_is_refused() {
         let r = image_title_run(&fx, &source, &out, titles, keying, None).0;
         assert_eq!(verdict(r), sound(keying), "{keying:?}");
         let _ = std::fs::remove_file(&out);
+    }
+}
+
+// A folder that holds something is written into only when forced.
+#[test]
+fn force_decides_a_non_empty_folder() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let src = fx.write(dir.path(), "src.iso");
+    let out = dir.path().join("tree");
+    std::fs::create_dir(&out).unwrap();
+    let kept = out.join("note.txt");
+    std::fs::write(&kept, b"mine").unwrap();
+    for force in [false, true] {
+        let p = Plan {
+            force,
+            ..plan(
+                &format!("iso://{}", src.display()),
+                &format!("dir://{}", out.display()),
+            )
+        };
+        let keyed = with(factory(&[(Answer::Keydb, &[K1])], &Calls::default()));
+        let r = run_with(&p, keyed, &crate::NoopSink);
+        if force {
+            r.expect("forced");
+        } else {
+            assert!(matches!(r, Err(libfreemkv::Error::DirNotEmpty)), "{r:?}");
+            assert_eq!(std::fs::read(&kept).unwrap(), b"mine");
+        }
+    }
+}
+
+// A caller that holds the image's lock itself runs without taking it again.
+#[test]
+fn a_locked_run_does_not_wait_for_the_lock_its_caller_holds() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let src = fx.write(dir.path(), "src.iso");
+    let dst = dir.path().join("o.iso");
+    let halt = libfreemkv::Halt::new();
+    let _held = libfreemkv::io::artifact_lock::ArtifactLock::acquire(&dst, &[], &halt).unwrap();
+    let p = plan(
+        &format!("iso://{}", src.display()),
+        &format!("iso://{}", dst.display()),
+    );
+    let run = RunWith {
+        locked: true,
+        ..with(factory(&[(Answer::Keydb, &[K1])], &Calls::default()))
+    };
+    run_with(&p, run, &crate::NoopSink).expect("runs under the caller's lock");
+}
+
+// `skip_errors` decides whether a title mux goes past an unreadable read.
+#[test]
+fn skip_errors_reaches_the_mux() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let keys = whole_disc_keys(&fx);
+    let dir = tempfile::tempdir().unwrap();
+    let (at, _) = fx.clip(0);
+    for skip_errors in [true, false] {
+        let drive = Drive::new(&fx.img.image);
+        drive.set(Damage::Range(at + 12, at + 15));
+        let out = dir.path().join(format!("{skip_errors}.mkv"));
+        let p = plan("disc://", &format!("mkv://{}", out.display()));
+        let run = RunWith {
+            keys: Some(keys.clone()),
+            held: Some(Held::Title {
+                reader: Box::new(drive),
+                title: Box::new(libfreemkv::ScannedTitle::of(&fx.disc, 0).unwrap()),
+            }),
+            title: TitleOptions {
+                skip_errors,
+                batch_sectors: 60,
+                ..TitleOptions::default()
+            },
+            ..RunWith::default()
+        };
+        let r = run_with(&p, run, &crate::NoopSink);
+        if skip_errors {
+            let Ok(Report::Title { outcome }) = r else {
+                panic!("the read is skipped")
+            };
+            assert!(outcome.errors > 0, "{outcome:?}");
+        } else {
+            assert!(r.is_err(), "the read fails the mux");
+        }
     }
 }

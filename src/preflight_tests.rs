@@ -67,20 +67,19 @@ fn every_emitted_reason_key_is_documented() {
         .0;
 
     let mut keys: Vec<&str> = Vec::new();
-    for marker in ["Reason::new(\"", "Reason::with_detail(\""] {
-        for (i, part) in src.split(marker).enumerate() {
-            // The first split part is what precedes the first marker.
-            if i == 0 {
-                continue;
+    for marker in ["Reason::new(", "Reason::with_detail("] {
+        // A call may wrap, so the key is whatever literal opens its arguments.
+        for part in src.split(marker).skip(1) {
+            if let Some(rest) = part.trim_start().strip_prefix('"') {
+                keys.push(rest.split('"').next().expect("a closed string literal"));
             }
-            keys.push(part.split('"').next().expect("a closed string literal"));
         }
     }
     keys.sort_unstable();
     keys.dedup();
     assert!(
-        keys.len() >= 5,
-        "fixture check: expected at least the five known keys, found {keys:?}"
+        keys.len() >= 8,
+        "fixture check: expected at least the eight known keys, found {keys:?}"
     );
 
     for key in keys {
@@ -199,6 +198,14 @@ fn a_set_that_does_not_cover_the_selection_is_not_keyed() {
             "{sel:?} reaches a title the set does not key: {pf:?}"
         );
     }
+    // A multipass image is the whole disc, whatever titles are selected.
+    let mut multi = job(Selection::Titles(vec![0]));
+    multi.mode = RipMode::Multi;
+    let pf = preflight(&fx.disc, &multi);
+    assert!(
+        pf.reasons().iter().any(|r| r.key == "encrypted-no-key"),
+        "{pf:?}"
+    );
 }
 
 // `is_ready` is the accessor a front-end greys out Start on; assert both directions against

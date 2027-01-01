@@ -12,7 +12,7 @@ use crate::image::open_image_with;
 use libfreemkv::halt::Liveness as Counter;
 use libfreemkv::io::artifact_lock::lock_path as sidecar_for;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 const WINDOW: Duration = Duration::from_secs(1);
 // §5.0 (B): "Tests assert **≤ 1 s** wall beyond the injected in-flight time."
@@ -60,6 +60,8 @@ struct WritePlan {
     zeros: bool,
     // How long closing the destination takes (a share flushing on close).
     slow_close: Duration,
+    // The delay before each write that completes another MiB.
+    delay: Duration,
 }
 
 struct FakeIo {
@@ -190,6 +192,7 @@ impl RemuxIo for FakeIo {
             short: self.write.short,
             zeros: self.write.zeros,
             slow_close: self.write.slow_close,
+            delay: self.write.delay,
             written: 0,
             release: self.release.clone(),
         }))
@@ -211,6 +214,7 @@ struct Faulty {
     short: bool,
     zeros: bool,
     slow_close: Duration,
+    delay: Duration,
     written: u64,
     release: Arc<AtomicBool>,
 }
@@ -242,6 +246,9 @@ impl Write for Faulty {
             buf[..n].to_vec()
         };
         let kept = if self.short { n - 1 } else { n };
+        if (self.written + n as u64) >> 20 != self.written >> 20 {
+            std::thread::sleep(self.delay);
+        }
         self.inner.write_all(&data[..kept])?;
         self.written += n as u64;
         Ok(n)
@@ -289,6 +296,7 @@ impl Seek for Throttled {
 struct Watch {
     progress: Mutex<Vec<(String, u64, u64, Instant)>>,
     phases: Mutex<Vec<String>>,
+    verdicts: AtomicUsize,
     cancel: AtomicBool,
 }
 
@@ -301,6 +309,9 @@ impl Sink for Watch {
     fn event(&self, e: &Event<'_>) {
         if let Event::Phase { name } = e {
             self.phases.lock().unwrap().push(name.to_string());
+        }
+        if matches!(e, Event::Verify { .. }) {
+            self.verdicts.fetch_add(1, Ordering::SeqCst);
         }
     }
     fn should_cancel(&self) -> bool {
@@ -639,6 +650,7 @@ fn remux_should_cancel_still_cancels_everywhere() {
     let e = run(&target, &*w, &Halt::new(), &rio, writes(good(), true)).unwrap_err();
     lands(&at, "(d) the Stop waited out the verify");
     assert!(libfreemkv::is_halt(&e), "(d) {e}");
+    assert_eq!(w.verdicts.load(Ordering::SeqCst), 0, "(d) no verdict");
     untouched(&target, mtime);
 }
 
@@ -1322,4 +1334,44 @@ fn a_staged_remux_shows_its_progress_beside_the_target() {
     assert!(seen.iter().all(Option::is_some), "{seen:?}");
     assert!(seen.windows(2).any(|w| w[0] != w[1]), "{seen:?}");
     assert!(!beside.exists());
+}
+
+// A partial file left on the share by a killed run does not fail the next staged remux.
+#[test]
+fn a_staged_remux_replaces_a_leftover_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("Movie.mkv");
+    let stage = dir.path().join("7.mkv.partial");
+    std::fs::write(partial_path(&target), b"junk").unwrap();
+    let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    let mux = writes(good(), true);
+    run_staged(&target, &stage, &Events::default(), &Halt::new(), &rio, mux).expect("lands");
+    assert_eq!(std::fs::read(&target).unwrap(), good());
+}
+
+// The copy to the share reports how fast it goes and how long is left.
+#[test]
+fn a_staged_copy_reports_speed_and_time_left() {
+    #[derive(Default)]
+    struct Copying(AtomicBool);
+    impl Sink for Copying {
+        fn progress(&self, p: &crate::sink::Progress) {
+            if p.pass == "copy" && p.speed_bps > 0 && p.eta_secs.is_some() {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("Movie.mkv");
+    let stage = dir.path().join("7.mkv.partial");
+    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    rio.write.delay = Duration::from_millis(20);
+    rio.timing.activity_every = Duration::from_millis(10);
+    let mut bytes = good();
+    bytes.resize(16 << 20, 0);
+    let sink = Copying::default();
+    // Only the copy's ticks matter, not whether the padded file then verifies.
+    let mux = writes(bytes, true);
+    let _ = run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux);
+    assert!(sink.0.load(Ordering::SeqCst));
 }

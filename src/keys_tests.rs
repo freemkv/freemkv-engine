@@ -81,7 +81,7 @@ fn ssrf_rejected_url_is_dropped() {
 }
 
 #[test]
-fn won_source_picks_first_resolved_step() {
+fn won_source_is_the_source_that_resolved() {
     use libfreemkv::aacs::trace::{KeyNode, KeyOutcome, KeyStep, ResolutionTrace};
 
     let trace = ResolutionTrace {

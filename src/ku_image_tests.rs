@@ -1374,10 +1374,10 @@ fn a_title_failing_before_output_keeps_the_existing_file() {
 #[test]
 fn a_stop_during_the_last_title_is_halted_not_written() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    struct StopOnStart(AtomicBool);
-    impl crate::Sink for StopOnStart {
+    struct StopOnOpen(AtomicBool);
+    impl crate::Sink for StopOnOpen {
         fn event(&self, e: &crate::Event<'_>) {
-            if matches!(e, crate::Event::TitleStart { .. }) {
+            if matches!(e, crate::Event::OutputOpened { .. }) {
                 self.0.store(true, Ordering::SeqCst);
             }
         }
@@ -1385,18 +1385,20 @@ fn a_stop_during_the_last_title_is_halted_not_written() {
             self.0.load(Ordering::SeqCst)
         }
     }
-    let fx = bd_image(&[Some(K1)], 1);
+    // Long enough that the mux outlasts the watcher's 100 ms poll.
+    let fx = crate::test_fixtures::bd_image_sized(&[(Some(K1), 6000)], 1);
     let dir = tempfile::tempdir().unwrap();
     let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
     let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
     let opened = open_image_with(&src, OpenImageOptions::resolve(f)).unwrap();
-    let sink = StopOnStart(AtomicBool::new(false));
+    let sink = StopOnOpen(AtomicBool::new(false));
     let out = mux_image_titles(
         &opened,
         &MuxPlan::new(vec![0]),
         &mkv_dest(dir.path()),
         &sink,
     );
+    assert!(sink.0.load(Ordering::SeqCst), "the output was opened");
     assert_eq!(out, RipOutcome::Halted);
     assert!(
         !dir.path().join("t0.mkv").exists(),

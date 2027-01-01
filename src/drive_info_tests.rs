@@ -1,5 +1,4 @@
-//! Privacy-masking, Debug and feature-table tests. `capture_drive_data` needs a
-//! real SCSI device; only its pure signature check (`is_renesas_sat`) is tested.
+//! Privacy-masking, Debug and feature-table tests, and the capture over a fake transport.
 //!
 //! `mask_string` / `mask_bytes` redact identifying characters before
 //! a drive capture leaves the machine: every ASCII letter → 'A',
@@ -260,4 +259,68 @@ fn read_window_sends_a_read_buffer_for_the_window_and_returns_its_bytes() {
     assert_eq!(read_window(&mut f4, RB_F4).map(|v| v.len()), Some(256));
     let (mut bad, _) = session(2, 0, 164, false);
     assert_eq!(read_window(&mut bad, RB_B0_04), None);
+}
+
+// Answers by CDB: READ BUFFER 0xF1 returns 48 bytes, signed `SAT` or not; every other
+// command is GOOD and filled.
+struct Vendor {
+    sat: bool,
+    seen: Seen,
+}
+
+impl libfreemkv::ScsiTransport for Vendor {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: libfreemkv::scsi::DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> libfreemkv::Result<libfreemkv::scsi::ScsiResult> {
+        self.seen.lock().unwrap().push(cdb.to_vec());
+        data.fill(0x5A);
+        if cdb.starts_with(&[0x3C, 0x02, 0xF1]) && self.sat {
+            data[16..19].copy_from_slice(b"SAT");
+        }
+        Ok(libfreemkv::scsi::ScsiResult {
+            status: 0,
+            bytes_transferred: data.len(),
+            sense: [0; 32],
+        })
+    }
+}
+
+// The knock is a WRITE BUFFER: only a drive that signs itself Renesas is ever sent it.
+#[test]
+fn the_vendor_windows_are_read_only_on_a_renesas_drive() {
+    for sat in [false, true] {
+        let seen = Seen::default();
+        let mut drive = Drive::from_transport(Box::new(Vendor {
+            sat,
+            seen: seen.clone(),
+        }));
+        let got = capture_drive_data(&mut drive).unwrap();
+        let cdbs = seen.lock().unwrap().clone();
+        let windows = [
+            &got.rb_b0_04,
+            &got.rb_b0_500000,
+            &got.wb_41,
+            &got.rb_b0_04_postknock,
+            &got.rb_b0_500000_postknock,
+            &got.rb_f4,
+        ];
+        if !sat {
+            assert!(cdbs.iter().all(|c| c[0] != 0x3B), "{cdbs:02X?}");
+            assert!(windows.iter().all(|w| w.is_none()));
+            continue;
+        }
+        assert!(windows.iter().all(|w| w.is_some()));
+        let knocks: Vec<usize> = (0..cdbs.len())
+            .filter(|&i| cdbs[i] == KNOCK.as_slice())
+            .collect();
+        assert_eq!(knocks.len(), 1, "{cdbs:02X?}");
+        let window = |c: &Vec<u8>| c.starts_with(&[0x3C, 0x02, 0xB0]);
+        let (before, after) = cdbs.split_at(knocks[0]);
+        assert_eq!(before.iter().filter(|c| window(c)).count(), 2);
+        assert_eq!(after.iter().filter(|c| window(c)).count(), 2);
+    }
 }

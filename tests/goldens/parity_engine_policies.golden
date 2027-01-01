@@ -45,8 +45,10 @@ decide_title(Halted, feature=true, multi=false, explicit=false) = StopHalt
 decide_title(Halted, feature=false, multi=true, explicit=false) = StopHalt
 decide_title(Halted, feature=false, multi=true, explicit=true) = StopHalt
 loop all ok = Ok { titles_written: 3 }
-loop stub skipped = Failed { title_index: 1, code: Some(6009), kind: InvalidData, data: "" }
-loop stub explicit = Failed { title_index: 1, code: Some(6009), kind: InvalidData, data: "" }
+loop no-streams is fatal = Failed { title_index: 1, code: Some(6009), kind: InvalidData, data: "" }
+loop no-streams explicit = Failed { title_index: 1, code: Some(6009), kind: InvalidData, data: "" }
+loop stub skipped = Ok { titles_written: 2 }
+loop stub explicit = Failed { title_index: 1, code: Some(6008), kind: InvalidData, data: "" }
 loop feature fails = Failed { title_index: 0, code: Some(7013), kind: PermissionDenied, data: "" }
 loop no key = NoKey
 loop empty = Ok { titles_written: 0 }

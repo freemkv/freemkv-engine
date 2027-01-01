@@ -1133,6 +1133,9 @@ fn disc_text_in_a_log_line_has_no_control_characters() {
     let path = std::path::Path::new("/r/d.iso");
     let mut lines = sink.0.into_inner().unwrap();
     lines.push(iso_mux_line(path, evil));
+    let started = Lines::default();
+    log_mux_start(&started, evil, "mkv:///o.mkv", 0);
+    lines.extend(started.0.into_inner().unwrap());
     for l in &lines {
         assert!(!l.chars().any(char::is_control), "{l:?}");
     }

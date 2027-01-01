@@ -1109,7 +1109,8 @@ fn staged_copy_speed_comes_from_the_speed_estimator() {
         ..RemuxTiming::default()
     };
     let _ = copy_staged(&source, &destination, &halt, &sink, &DroppingIo, timing);
-    let ticks = sink.0.lock().unwrap();
+    let mut ticks = sink.0.lock().unwrap().clone();
+    ticks.retain(|t| t.pass == "copy");
     assert!(!ticks.is_empty(), "the copy reports its progress");
     assert_eq!(ticks[0].speed_bps, 0, "one sample is no speed yet");
     assert!(ticks.iter().all(|t| t.speed_bps <= 1024 << 20), "{ticks:?}");
@@ -2212,4 +2213,43 @@ fn a_failed_titles_file_that_cannot_be_removed_is_named() {
     let warned = sink.0.lock().unwrap().clone();
     let path = out.display().to_string();
     assert!(warned.iter().any(|l| l.contains(&path)), "{warned:?}");
+}
+
+// The remux writes the streams its job asks for, and every one with no choice.
+#[test]
+fn a_remux_keeps_only_the_streams_asked_for() {
+    use crate::test_fixtures::{Answer, Calls, K1, add_german_audio, bd_image, default_flags};
+    let mut fx = bd_image(&[Some(K1)], 1);
+    let keydb = [(Answer::Keydb, &[K1][..])];
+    let scope = KeyScope::Titles(vec![0]);
+    let keys = crate::test_fixtures::resolve(&fx, scope, &keydb, &Calls::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "d.iso");
+    add_german_audio(&mut fx.disc.titles[0]);
+    let english = StreamChoice {
+        audio: StreamFilter::Langs(vec!["eng".into()]),
+        ..StreamChoice::default()
+    };
+    for (n, (streams, german)) in [(english, false), (StreamChoice::default(), true)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut disc = bd_image(&[Some(K1)], 1).disc;
+        disc.titles = fx.disc.titles.clone();
+        let opts = OpenImageOptions {
+            disc: Some(disc),
+            ..OpenImageOptions::known(keys.clone())
+        };
+        let target = dir.path().join(format!("{n}.mkv"));
+        let job = RemuxJob {
+            iso: ImageSource::Iso(iso.clone()),
+            title: Some(0),
+            streams,
+            ..job(target.clone(), false)
+        };
+        remux_opening(&job, opts, &Events::default(), &Halt::new(), None).expect("remuxes");
+        let tracks: Vec<String> = default_flags(&target).into_iter().map(|t| t.0).collect();
+        let want: &[&str] = if german { &["eng", "deu"] } else { &["eng"] };
+        assert_eq!(tracks, want, "{n}");
+    }
 }
