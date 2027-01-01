@@ -64,12 +64,12 @@ impl RecoverySink for PatchRecoverySink<'_> {
     }
 }
 
-/// Item the producer hands to the patch consumer. One per per-sector
-/// recovery decision.
+/// Item the producer hands to the patch consumer: a recovered span, a range left bad, or a
+/// request to publish.
 pub(super) enum PatchItem {
-    /// Sector / small batch successfully recovered (and decrypted on the
-    /// producer side if `opts.decrypt` was set). Consumer seeks to
-    /// `pos`, writes `buf`, records the range as `Finished`.
+    /// A span one handler read recovered (up to 64 KiB, decrypted on the producer side if
+    /// `opts.decrypt` was set). Consumer seeks to `pos`, writes `buf`, records the range as
+    /// `Finished`.
     Recovered { pos: u64, buf: Vec<u8> },
 
     /// Producer marks `[pos, pos+len)` as `NonTrimmed`: a range's residue after its final
@@ -1790,9 +1790,8 @@ fn patch_linked(
         );
     }
 
-    // Read sizing / fast-vs-deep recovery are owned by the handler chain now, not
-    // the old adaptive current_batch loop. `block_sectors`/`full_recovery` survive
-    // only as informational PassKind labels; clamp to ≥1 to avoid underflow.
+    // The handler chain sizes the reads. `block_sectors` (at least 1) and `reverse` only pick the
+    // reported PassKind; `full_recovery` is only logged.
     let initial_batch = initial_batch_of(opts);
     let recovery = opts.full_recovery;
 

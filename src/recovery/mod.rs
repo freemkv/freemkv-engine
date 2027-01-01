@@ -1341,9 +1341,6 @@ fn sweep_linked(
             Err(e) => return Err(Error::from(e)),
         }
     }
-    // ISO file: resume + Finished ranges opens existing; otherwise creates fresh,
-    // pre-sized to total_bytes. `is_regular` MUST come from the open handle, not a
-    // pre-create `metadata(path)` stat error, which unwrap_or(false) would truncate.
     let existing_len = match iso_len_from_metadata(std::fs::metadata(path))? {
         IsoLen::Missing => None,
         IsoLen::Len(n) => Some(n),
@@ -1432,7 +1429,9 @@ fn sweep_linked(
     // cannot write into it, while one still alive may at any moment, so the pass never trusts
     // the image to read zero.
     let late_writer = abandoned_writer_alive(&mapfile_path);
-    // `fresh`: a regular image this pass truncated and sized, so it reads zero until written.
+    // A resume opens the image as it is; any other pass empties and pre-sizes it. `is_regular` MUST
+    // come from the open handle: a failed `metadata(path)` would pass for a pipe. `fresh`: a regular
+    // image this pass emptied, so it reads zero until written.
     let (file, is_regular, fresh) = if resume && existing_len.is_some_and(|len| len > 0) {
         if late_writer {
             tracing::warn!(
