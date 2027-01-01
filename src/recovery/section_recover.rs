@@ -1007,6 +1007,11 @@ impl SectionHandler for Oscillate {
                     return HandlerOutcome::Remaining;
                 }
                 let pos = rp + off;
+                // The last sector's prime from above may have recovered this one.
+                if !bad.contains(pos) {
+                    off += SECTOR;
+                    continue;
+                }
                 // Forward-into: prime from the sector below, then read the target. A
                 // successful prime must be claimed via bad.remove — read_span already
                 // handed the bytes to the sink; left in `bad` it reports false loss.
