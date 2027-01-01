@@ -25,7 +25,7 @@ const MAX_WINDOW_SECS: f64 = 60.0;
 // noisy: small denominator, first-sample artefacts).
 const ETA_WARMUP_SECS: f64 = 10.0;
 
-// Sanity cap on computed MB/s: real optical drives top out ~70-140 MB/s, so >=1 GB/s is a
+// Sanity cap in MiB/s: real optical drives top out at ~70-140 MB/s, so >=1 GiB/s is a
 // measurement artefact (clock jitter, mapfile replay) to drop rather than display.
 const MAX_PLAUSIBLE_MBS: f64 = 1024.0;
 
@@ -84,15 +84,13 @@ impl SpeedEstimator {
         self.responsive = responsive;
     }
 
-    /// Feed a fresh sample; returns the windowed **display** speed in MB/s.
-    /// Also anchors the pass-start clock + byte counter on the first
-    /// observation so [`eta_speed_mbs`](Self::eta_speed_mbs) can compute a
-    /// stable running average.
+    /// Feed a fresh sample; returns the windowed **display** speed in MiB/s (2^20 bytes).
+    /// The first observation also anchors the pass clock and byte counter that
+    /// [`eta_speed_mbs`](Self::eta_speed_mbs) averages over.
     ///
-    /// Drops samples older than the current window size, pushes the new one,
-    /// then computes `(newest_bytes - oldest_bytes) / (newest_t - oldest_t)`.
-    /// Returns 0 when the window holds fewer than 2 samples. A `bytes_done`
-    /// below the pass-start baseline re-anchors as a fresh pass.
+    /// Drops samples older than the current window, pushes the new one, then computes
+    /// `(newest_bytes - oldest_bytes) / (newest_t - oldest_t)`: 0 with fewer than 2
+    /// samples. A `bytes_done` below the pass-start baseline re-anchors as a fresh pass.
     pub fn observe(&mut self, now: Instant, bytes_done: u64) -> f64 {
         match self.pass_start {
             None => self.pass_start = Some((now, bytes_done)),
@@ -141,7 +139,7 @@ impl SpeedEstimator {
         mbs.min(MAX_PLAUSIBLE_MBS)
     }
 
-    /// Long-average rate for **ETA** — bytes ripped this pass divided by
+    /// Long-average rate for **ETA**, in MiB/s: bytes ripped this pass divided by
     /// elapsed-this-pass. Stable; transient stalls barely move it (a 12 s stall
     /// after 5 minutes of healthy ripping shifts it by < 5 %). Falls back to
     /// `display_speed` during the first [`ETA_WARMUP_SECS`] while the running
@@ -181,7 +179,7 @@ impl SpeedEstimator {
         let display_mbs = self.observe(now, bytes_done);
         let eta_mbs = self.eta_speed_mbs(now, display_mbs);
         let speed_bps = (display_mbs * BYTES_PER_MIB) as u64;
-        // 0.0001 MB/s (~0.1 KB/s) floor: any real forward motion yields an ETA, but a dead
+        // 0.0001 MiB/s (~0.1 KiB/s) floor: any real forward motion yields an ETA, but a dead
         // stall doesn't divide toward a multi-year number. Strict: exactly the floor is a stall.
         let eta_secs = if eta_mbs > 0.0001 && bytes_total > bytes_done {
             let rem_mb = (bytes_total - bytes_done) as f64 / BYTES_PER_MIB;
