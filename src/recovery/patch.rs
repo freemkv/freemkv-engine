@@ -285,7 +285,10 @@ impl<F: ImageFile> PatchSink<F> {
             persist_every: super::IMAGE_PERSIST_INTERVAL,
             recycle: super::BufReturn::default(),
             published_epoch,
+            #[cfg(not(test))]
             blanked_next: 0,
+            #[cfg(test)]
+            blanked_next: super::FIRST_BLANKED.get(),
             scope,
         };
         (sink, shared_clone)

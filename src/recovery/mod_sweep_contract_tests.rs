@@ -1372,6 +1372,20 @@ fn a_mapfile_that_ends_before_its_image_does_not_make_it_whole() {
 
     pair(&whole, image + 512);
     ensure_whole_image(&iso).expect("a tail shorter than a sector");
+    pair(&whole, image - 1);
+    let cut = ensure_whole_image(&iso);
+    assert!(
+        matches!(
+            cut,
+            Err(Error::ImageTruncated {
+                have: 0x1FFFF,
+                want: 0x20000
+            })
+        ),
+        "{cut:?}"
+    );
+    pair("0x0 0x20200 +\n", image + 512);
+    ensure_whole_image(&iso).expect("an image as long as its map, in 512-byte blocks");
     pair(&whole, image + (1 << 20));
     ensure_whole_image(&iso).expect("zero padding");
     pair(&whole, image + (33 << 20));
@@ -1607,5 +1621,112 @@ fn a_full_volume_leaves_no_image_without_its_map() {
             "{full}: the map was changed"
         );
         drop(writer);
+    }
+}
+
+// A Stop that gives up on the output reports the undecryptable units of the map it last saved.
+#[test]
+fn a_stop_on_an_abandoned_output_reports_the_blanked_units_it_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("abandoned.iso");
+    let op = libfreemkv::Halt::new();
+    let stop = op.clone();
+    let mut r = reader(64, move |_| {
+        stop.cancel();
+        None
+    });
+    let halt = EngineHalt::new(&op, None);
+    FIRST_BLANKED.set(40);
+    TEARDOWN_ERROR.set(Some(|| Error::Halted));
+    let res = sweep_in(&disc(64), &mut r, &iso, &opts(false, true), None, &halt);
+    FIRST_BLANKED.set(0);
+    TEARDOWN_ERROR.set(None);
+    let res = res.expect("a stop is not an error");
+    assert!(res.halted && res.bytes_good > 0, "{res:?}");
+    assert_eq!(halt.blanked(), 40);
+}
+
+// A Stop pressed while a read fails ends the sweep as a Stop, and the block stays unread.
+#[test]
+fn a_stop_during_a_failed_read_ends_the_sweep_halted() {
+    for (skip_on_error, sense_key, asc) in [(false, 0x03u8, 0x11u8), (true, 0x06, 0x28)] {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("failed.iso");
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let raised = flag.clone();
+        let mut r = reader(64, move |lba| {
+            raised.store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(Error::DiscRead {
+                sector: u64::from(lba),
+                status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+                sense: Some(libfreemkv::scsi::ScsiSense {
+                    sense_key,
+                    asc,
+                    ascq: 0,
+                }),
+            })
+        });
+        let mut o = opts(false, skip_on_error);
+        o.halt = Some(flag);
+        let res = sweep(&disc(64), &mut r, &iso, &o);
+        assert!(res.as_ref().is_ok_and(|r| r.halted), "{res:?}");
+        let map = mapfile::Mapfile::load(&disc(64).mapfile_for(&iso)).unwrap();
+        assert_eq!(
+            map.ranges_with(&[mapfile::SectorStatus::NonTried]),
+            vec![(0, 64 * 2048)]
+        );
+    }
+}
+
+// A Stop while a copy with no pass to run checks the disc ends it as a Stop.
+#[test]
+fn a_stop_ends_a_copy_that_has_nothing_to_read() {
+    use mapfile::SectorStatus as S;
+    for (multipass, bad) in [
+        (false, None),
+        (true, Some(S::Unreadable)),
+        (false, Some(S::NonTrimmed)),
+    ] {
+        for early in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let iso = dir.path().join("done.iso");
+            let d = disc(8192);
+            let mut image = vec![0u8; 8192 * 2048];
+            image[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'A'));
+            std::fs::write(&iso, &image).unwrap();
+            let mut m =
+                mapfile::Mapfile::create(&d.mapfile_for(&iso), d.capacity_bytes, "t").unwrap();
+            m.record(0, d.capacity_bytes, S::Finished).unwrap();
+            if let Some(status) = bad {
+                m.record(100 * 2048, 2048, status).unwrap();
+            }
+            m.flush().unwrap();
+            drop(m);
+            let op = libfreemkv::Halt::new();
+            if early {
+                op.cancel();
+            }
+            let stop = op.clone();
+            let mut r = Labelled {
+                label: b'A',
+                sectors: 8192,
+                before: Box::new(move |_, _| {
+                    stop.cancel();
+                    None
+                }),
+            };
+            let o = CopyOptions {
+                multipass,
+                ..Default::default()
+            };
+            let out = copy_with(&op, &d, &mut r, &iso, &o);
+            assert!(out.is_stopped(), "multipass={multipass} early={early}");
+            assert!(
+                out.value().is_some_and(|r| r.halted && !r.complete),
+                "multipass={multipass} early={early}: {:?}",
+                out.value()
+            );
+            assert!(std::fs::read(&iso).unwrap() == image, "the image changed");
+        }
     }
 }

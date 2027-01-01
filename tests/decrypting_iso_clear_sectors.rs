@@ -1089,7 +1089,8 @@ fn a_recovery_reports_its_blanked_units_once() {
     let said = lines
         .iter()
         .filter(|(level, line)| {
-            *level == Level::Warn && line.contains("1 unit(s) of 6144 bytes could not be decrypted")
+            *level == Level::Warn
+                && line.contains("1 unit(s) of up to 6144 bytes could not be decrypted")
         })
         .count();
     assert_eq!(said, 1, "{lines:?}");

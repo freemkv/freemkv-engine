@@ -735,6 +735,11 @@ pub(crate) fn finish_bounded<I: Send + 'static, R: Send + 'static>(
     pipe: libfreemkv::io::pipeline::Pipeline<I, R>,
     halt: &libfreemkv::halt::Halt,
 ) -> Result<R> {
+    #[cfg(test)]
+    if let Some(e) = TEARDOWN_ERROR.get() {
+        let _ = pipe.finish_with_halt(Some(halt));
+        return Err(e());
+    }
     // `Some(halt)` even with no Stop bit wired (a never-cancelled default) still arms the
     // join's `JOIN_TIMEOUT_SECS` window: 600 s with no consumer progress, not a total (T7).
     pipe.finish_with_halt(Some(halt))
@@ -1099,6 +1104,11 @@ pub(crate) fn outside_scope(
 thread_local! {
     // The longest gap fill this thread's sweeps sent.
     static LONGEST_FILL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // The error this thread's passes get from a teardown that did end: an abandoned output.
+    pub(crate) static TEARDOWN_ERROR: std::cell::Cell<Option<fn() -> Error>> =
+        const { std::cell::Cell::new(None) };
+    // Undecryptable units in the first batch each of this thread's passes writes.
+    pub(crate) static FIRST_BLANKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 // Minimum interval between sweep progress reports (patch's PROGRESS_TICK_MS).

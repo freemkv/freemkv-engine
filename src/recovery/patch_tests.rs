@@ -1974,3 +1974,29 @@ fn a_count_dropped_by_a_stop_takes_its_data_with_it() {
     pipe.finish().expect("the consumer ends");
     assert_eq!(recovered.load(Ordering::SeqCst), 0);
 }
+
+// A Stop that gives up on the output reports the undecryptable units of the map it last saved.
+#[test]
+fn a_stopped_patch_on_an_abandoned_output_reports_the_blanked_units_it_saved() {
+    let disc = guard_disc(2000);
+    let (_dir, iso) = scratch_patch(&disc, &vec![0u8; 2000 * 2048], |map| bad_at(map, &[100]));
+    let op = libfreemkv::halt::Halt::new();
+    let stop = op.clone();
+    let mut reader = Scripted {
+        fill: 0x5A,
+        before: move |_: u32, _: u16| {
+            stop.cancel();
+            None
+        },
+    };
+    let halt = crate::EngineHalt::new(&op, None);
+    let opts = PatchOptions::for_patch_pass(false, None, None);
+    crate::recovery::FIRST_BLANKED.set(40);
+    crate::recovery::TEARDOWN_ERROR.set(Some(|| Error::Halted));
+    let out = patch_in(&disc, &mut reader, &iso, &opts, &halt);
+    crate::recovery::FIRST_BLANKED.set(0);
+    crate::recovery::TEARDOWN_ERROR.set(None);
+    let out = out.expect("a stop is not an error");
+    assert!(out.halted);
+    assert_eq!(halt.blanked(), 40);
+}
