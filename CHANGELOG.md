@@ -9,6 +9,18 @@ project follows semantic versioning.
 ### Fixed
 
 - A folder run (`Output::Tree`, `extract_tree`, `extract_tree_with`) reports its progress: `Sink::progress` with pass `"extract"`, and the raw passes as `Event::Pass`. It reported nothing until it ended.
+- One mistyped audio language no longer drops the others when the main title is picked; the mistyped one is logged.
+- A request for Norwegian or Chinese also takes tracks tagged Bokmål, Nynorsk, Mandarin or Cantonese when none has the exact code, and the other way round.
+- Tracks tagged with the withdrawn codes `scr` (Croatian), `scc` (Serbian) and `mol` (Romanian) match their language.
+- `OFFSEASON_3` and similar labels are no longer read as a TV season.
+- A film whose title ends like a season ("Open Season 2") is looked up under its whole title and stays a film.
+- TMDB: in an all-capitals disc label, a match found by dropping short words is a guess for review, no longer a confident match.
+- Episode numbering by runtime ignores positions where few runtimes are known, and keeps the expected position when none is known there.
+- The log line for a rejected TMDB key no longer names one app's settings page.
+- Long episode names keep their file extension and episode number.
+- Titles without Latin letters no longer share one `untitled` library path: the TMDB id, or for films the file's name, tells them apart. Such episode names are left out instead of shown as `untitled`.
+- Windows device names (`Con`, `Nul`, `Com1`) get an underscore in library names.
+- Episode suggestions are faster on discs with hundreds of long playlists.
 
 ## [1.8.15] — 2026-12-30
 

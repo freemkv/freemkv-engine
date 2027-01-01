@@ -66,8 +66,8 @@ same rule for every format). A cut with more exact tags ranks first and displace
 even when both cover as many wanted languages. Where no track has the exact code, a general
 language and its specific ones match (`no` with `nob`/`nno`, `zh` with `cmn`/`yue`). Ties go
 to the earlier title. Exact aliases qualify; so does an extended cut built by seamless
-branching. Logo-sharing extras, reordered decoys and separate full copies do not. An episode of a play-all qualifies only when it is
-itself more than half of the play-all's content (one episode of three or more
+branching. Logo-sharing extras, reordered decoys and separate full copies do not. An
+episode of a play-all qualifies only when it is itself more than half of the play-all's content (one episode of three or more
 comparable ones is not); the rule is about shared weight, not about what the title is.
 MainMovie never holds for review on language: an unknown or unmatched language keeps
 title 0, so front ends validate language tags at input.
