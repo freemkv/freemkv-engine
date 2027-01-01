@@ -51,7 +51,7 @@ const WEDGE_FASTFAIL_MS: u64 = 500;
 
 /// Max read speed sentinel for `SET CD SPEED` (0xFFFF = "as fast as the drive
 /// will go"). The default for every read; a handler that wants to slow the
-/// spindle passes [`SpeedPref::Min`] and [`read_span`] restores this on exit.
+/// spindle passes [`SpeedPref::Min`]; [`run_handlers`] restores this after each handler.
 pub(super) const SPEED_MAX_KBS: u16 = 0xFFFF;
 
 /// Min read speed (~DVD 1x). Slower rotation gives the servo more dwell and
@@ -852,7 +852,7 @@ impl SectionHandler for SpeedSweep {
     }
 }
 
-/// CachePrime: read the good run immediately preceding a residual island to lock the drive's
+/// CachePrime: read the one sector just before a residual island to lock the drive's
 /// PLL/servo, then read the island while the channel is warm.
 pub(super) struct CachePrime {
     pub params: ReadParams,

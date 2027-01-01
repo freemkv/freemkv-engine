@@ -2,7 +2,8 @@
 //! `_with` entries (§2.6).
 //!
 //! [`EngineHalt`] is the op token OR'd with an optional narrower flag (the option structs'
-//! `halt` fields, unchanged) and, on the remux path, the Sink's `should_cancel` probe.
+//! `halt` fields, unchanged) and, on the entries that take a Sink (remux, multipass, recovery),
+//! its `should_cancel` probe.
 //! Every cancellation read in engine production code goes through
 //! [`EngineHalt::is_cancelled`]; the patch pass latch is exempt (§4.2).
 
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// The op token, an optional narrower flag, and (remux) the Sink probe.
+/// The op token, an optional narrower flag, and the Sink probe where the entry has one.
 ///
 /// §4.2: "`EngineHalt { op, extra }`, with `is_cancelled() = op || extra`". The op token
 /// is always observed, so Stop never depends on `extra` being linked.

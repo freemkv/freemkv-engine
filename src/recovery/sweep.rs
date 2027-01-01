@@ -4,7 +4,7 @@
 //! file-write + mapfile fsync on the generic [`libfreemkv::io::Pipeline`] +
 //! [`libfreemkv::io::Sink`] primitive. This module is the sweep-specific
 //! `Sink` impl; the producer-side state machine stays with the producer —
-//! `sweep_internal` in `recovery/mod.rs`.
+//! `sweep_linked` in `recovery/mod.rs`.
 
 use std::io::SeekFrom;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};

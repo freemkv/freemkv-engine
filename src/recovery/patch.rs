@@ -462,13 +462,14 @@ impl SubRanges {
         &self.ranges
     }
 
-    /// Remove the recovered byte-range `[pos, pos+len)` from the bad set,
-    /// splitting any sub-range it bisects and trimming any it overlaps. A
-    /// range fully covered is dropped; a removal landing in a gap is a no-op.
+    /// Whether the byte at `pos` is still bad.
     pub(super) fn contains(&self, pos: u64) -> bool {
         self.ranges.iter().any(|&(p, n)| pos >= p && pos - p < n)
     }
 
+    /// Remove the recovered byte-range `[pos, pos+len)` from the bad set,
+    /// splitting any sub-range it bisects and trimming any it overlaps. A
+    /// range fully covered is dropped; a removal landing in a gap is a no-op.
     pub(super) fn remove(&mut self, pos: u64, len: u64) {
         if len == 0 {
             return;
@@ -496,9 +497,9 @@ impl SubRanges {
     }
 }
 
-// Pre-loop diagnostic dump: emits `patch_mapfile_snapshot` plus the
+// Pre-loop diagnostic dump: emits `patch.mapfile.snapshot` plus the
 // first/last 10 entries (info + per-entry debug). Pure logging, no state
-// mutation. Keeps the operator's existing `[disc] patch_mapfile_*` grep patterns.
+// mutation. Operators grep the `patch.mapfile.*` phases.
 pub(super) fn log_patch_start_snapshot(
     initial_entries: &[mapfile::MapEntry],
     initial_stats: &mapfile::MapStats,
@@ -555,7 +556,7 @@ pub(super) fn log_patch_start_snapshot(
 
 // Bundles final mapfile stats + accumulated loop counters into the public
 // `PatchOutcome` the caller consumes, also emitting the post-loop tracing
-// (`patch_iso_size_end`, `patch_done`).
+// (`patch.iso_size.end`, `patch.done`).
 pub(super) fn build_outcome(
     state: &PatchLoopState,
     summary: &PatchSummary,
@@ -808,9 +809,8 @@ fn build_flat_pool() -> Vec<Box<dyn SectionHandler>> {
     pool
 }
 
-/// The batch label carried through the pass. `block_sectors` no longer sizes
-/// any read (the handler chain owns read sizing); it survives ONLY as this
-/// label, and the clamp keeps `Some(0)` from reading as "scrape".
+/// The batch label carried through the pass. `block_sectors` no longer sizes any read (the
+/// handler chain does); it survives ONLY as this label. `Some(0)` counts as 1, a scrape.
 pub(super) fn initial_batch_of(opts: &PatchOptions) -> u16 {
     opts.block_sectors.unwrap_or(1).max(1)
 }
@@ -1001,9 +1001,9 @@ impl PatchCtx<'_, '_> {
             "entering patch range"
         );
 
-        // Enter at max read speed (handlers pick their own via `ReadParams`, and `read_span`
-        // restores max after each). Programmed only when the drive's speed is unknown or
-        // was left lower, not on every range.
+        // Enter at max read speed (handlers pick their own via `ReadParams`, `run_handlers`
+        // restores max after each). Programmed only when the drive's speed is unknown or was
+        // left lower, not on every range.
         if self.drive_speed != Some(SPEED_MAX_KBS) {
             self.reader.set_speed(SPEED_MAX_KBS);
         }
@@ -1100,9 +1100,9 @@ impl PatchCtx<'_, '_> {
                 cur_speed: SPEED_MAX_KBS,
                 witness: self.witness.as_deref(),
             };
-            // Per-handler time budget. FLAT is EXPLORE-first: a short slice per handler
-            // so all 16 get a quick turn and the scorecard learns which land bytes.
-            // TIER keeps the full 60 s window. Both tunable via `FREEMKV_PATCH_FLAT_BUDGET`.
+            // Per-handler time budget. FLAT is EXPLORE-first: a short slice each, so all 16 get a
+            // turn. TIER keeps the full 60 s window. `FREEMKV_PATCH_FLAT_BUDGET` tunes the flat
+            // slice only.
             let budget_secs = if flat {
                 flat_handler_budget_secs()
             } else {
