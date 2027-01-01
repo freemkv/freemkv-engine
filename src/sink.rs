@@ -47,7 +47,8 @@ pub struct Progress {
     /// Estimated seconds remaining for the current operation, engine-computed. `None` until
     /// a rate is measurable (the first tick) and when nothing is left. For the first 10 s it
     /// follows `speed_bps`, then the pass's running average, so it stays `Some` through a
-    /// later stall: show a stall from `speed_bps == 0`.
+    /// later stall: show a stall from `speed_bps == 0`. Always `None` for `"verify"`, which
+    /// reads only part of the file.
     pub eta_secs: Option<u64>,
 }
 

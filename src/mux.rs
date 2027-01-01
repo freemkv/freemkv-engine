@@ -559,6 +559,8 @@ pub(crate) fn with_mux_watcher_for<T>(
             // this single watcher thread, so a plain `mut` — no lock needed.
             let mut speed = crate::speed::SpeedEstimator::new();
             speed.set_between_files(true);
+            let mut flush_speed = crate::speed::SpeedEstimator::new();
+            flush_speed.set_between_files(true);
             let mut last_tick = None;
             loop {
                 // Read `done` BEFORE draining (Acquire pairs with SignalDone's Release): once
@@ -584,12 +586,18 @@ pub(crate) fn with_mux_watcher_for<T>(
                     };
                     sink.progress(&p);
                 }
-                for (done_b, total_b) in flush_rx.try_iter() {
+                // One sample per drain, as for the mux ticks; still one call per event.
+                let flushed: Vec<(u64, u64)> = flush_rx.try_iter().collect();
+                let rate = flushed.last().map(|&(d, t)| flush_speed.sample(d, t));
+                let (speed_bps, eta_secs) = rate.unwrap_or_default();
+                for (done_b, total_b) in flushed {
                     sink.progress(&crate::sink::Progress {
                         pass: std::borrow::Cow::Borrowed("sync"),
                         bytes_done: done_b,
                         bytes_total: total_b,
-                        ..Default::default()
+                        sectors_bad: 0,
+                        speed_bps,
+                        eta_secs,
                     });
                 }
                 if finished {

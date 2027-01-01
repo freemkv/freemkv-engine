@@ -1185,15 +1185,8 @@ fn copy_staged(
             let _ = tx.send(result);
             drop((src, dst));
         })?;
-    let speed = std::cell::RefCell::new(crate::SpeedEstimator::new());
-    let report = |done: u64| {
-        let (speed_bps, eta_secs) = speed.borrow_mut().sample(done, total);
-        crate::sink::Progress {
-            speed_bps,
-            eta_secs,
-            ..activity("copy", done, total)
-        }
-    };
+    let speed = std::cell::RefCell::new(file_speed());
+    let report = |done: u64| rated(&mut speed.borrow_mut(), "copy", done, total);
     let beat = LockBeat::new(None, timing.lock_beat);
     let watched = watch_worker(
         &rx,
@@ -1311,6 +1304,28 @@ fn activity(pass: &'static str, bytes_done: u64, bytes_total: u64) -> crate::sin
     }
 }
 
+// The estimator of one `sync`, `verify` or `copy` pass.
+fn file_speed() -> crate::SpeedEstimator {
+    let mut speed = crate::SpeedEstimator::new();
+    speed.set_between_files(true);
+    speed
+}
+
+// [`activity`] with the speed and time left derived by `speed`.
+fn rated(
+    speed: &mut crate::SpeedEstimator,
+    pass: &'static str,
+    done: u64,
+    total: u64,
+) -> crate::sink::Progress {
+    let (speed_bps, eta_secs) = speed.sample(done, total);
+    crate::sink::Progress {
+        speed_bps,
+        eta_secs,
+        ..activity(pass, done, total)
+    }
+}
+
 // §4.4: "on **every** increase of `bytes_done`, rate-limited to one call per 250 ms";
 // "No synthetic heartbeats: every call means real forward progress".
 struct Activity {
@@ -1385,12 +1400,13 @@ fn durable_sync(
         .write(true)
         .open(partial)?;
     let mut every = Activity::new(timing.activity_every);
+    let mut speed = file_speed();
     let mut beat = LockBeat::new(file.try_clone().ok(), timing.lock_beat);
     let synced = halt.linked(|h| {
         rio.sync(&file, h, &mut |done, total| {
             beat.progressed();
             if every.due(done, done >= total) {
-                sink.progress(&activity("sync", done, total));
+                sink.progress(&rated(&mut speed, "sync", done, total));
             }
         })
     });
@@ -1463,7 +1479,12 @@ fn verify_watched(
         })?;
     let beat_file = std::fs::OpenOptions::new().write(true).open(path).ok();
     let beat = LockBeat::new(beat_file, timing.lock_beat);
-    let report = |done| activity("verify", done, total);
+    let speed = std::cell::RefCell::new(file_speed());
+    // The probe reads the header and the index only, never `total` bytes: no time left.
+    let report = |done: u64| crate::sink::Progress {
+        eta_secs: None,
+        ..rated(&mut speed.borrow_mut(), "verify", done, total)
+    };
     let probe = watch_worker(
         &rx,
         &read,
