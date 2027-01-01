@@ -47,7 +47,7 @@ pub struct RipFile {
 pub struct Outcome {
     /// Files written (usually one per selected title).
     pub files: Vec<RipFile>,
-    /// Total bytes the drive could never read (0 = perfect rip).
+    /// Total bytes the drive could never read. Units that could not be decrypted are not in it.
     pub unreadable_bytes: u64,
     /// Milliseconds of main-feature video affected by unreadable sectors.
     pub lost_ms: f64,
@@ -61,7 +61,7 @@ pub struct Outcome {
 
 impl Outcome {
     /// True when nothing was lost — the 100%-readable outcome freemkv exists to
-    /// achieve.
+    /// achieve. Units that could not be decrypted are not looked at.
     pub fn is_perfect(&self) -> bool {
         self.unreadable_bytes == 0
     }

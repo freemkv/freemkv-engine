@@ -1638,7 +1638,7 @@ fn sweep_linked(
         batch,
         skip_on_error = opts.skip_on_error,
         regions = regions.len(),
-        "Disc::sweep entered (producer/consumer)"
+        "sweep entered (producer/consumer)"
     );
 
     // Request the drive's max read speed up front — removes riplock. BD/UHD get
@@ -1876,7 +1876,7 @@ fn sweep_linked(
                         bytes_good = snap.stats.bytes_good,
                         bytes_pending = snap.stats.bytes_pending,
                         copy_elapsed_ms = copy_t0.elapsed().as_millis() as u64,
-                        "Disc::sweep inner iter"
+                        "sweep inner iter"
                     );
                 } else {
                     tracing::debug!(
@@ -1889,7 +1889,7 @@ fn sweep_linked(
                         pos,
                         region_end,
                         copy_elapsed_ms = copy_t0.elapsed().as_millis() as u64,
-                        "Disc::sweep inner iter"
+                        "sweep inner iter"
                     );
                 }
                 // Throttled stats refresh — best-effort try_send so a busy consumer
@@ -2001,7 +2001,7 @@ fn sweep_linked(
         bytes_pending = stats.bytes_pending,
         halted = halt_requested,
         copy_elapsed_ms = copy_t0.elapsed().as_millis() as u64,
-        "Disc::sweep returning"
+        "sweep returning"
     );
 
     // End-of-pass diagnostic: one INFO line per sweep letting a post-mortem

@@ -1754,11 +1754,7 @@ fn iso_damage_outside_the_main_title_is_not_reported_as_main_title_loss() {
         crate::DamageSeverity::Cosmetic,
         "a handful of off-title bad sectors is Cosmetic, not Serious"
     );
-    assert!(
-        result.aborted_for_loss,
-        "an ISO deliverable still refuses ANY unreadable byte — the honest \
-             millisecond figure must not weaken the whole-disc gate"
-    );
+    assert!(result.aborted_for_loss, "an ISO tolerates no damaged byte");
     assert!(!result.complete, "a rip the gate refused is never complete");
 }
 

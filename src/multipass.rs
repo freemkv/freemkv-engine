@@ -159,9 +159,10 @@ pub fn should_abort_for_loss(lost_ms: f64, abort_threshold_ms: f64) -> bool {
     lost_ms.is_finite() && lost_ms > abort_threshold_ms
 }
 
-/// An ISO-image output is a whole-disc backup and always requires 100% (the
-/// `abort_on_lost_secs` tolerance is a muxed-output setting). Front-ends that
-/// target an ISO pass their configured value through this to force 0.
+/// The loss tolerance in force: an ISO output is a whole-disc backup and tolerates no damaged
+/// byte, so its configured value becomes 0 (`abort_on_lost_secs` is a muxed-output setting).
+/// Units that could not be decrypted never abort: see [`MultipassOpts::abort_on_lost_secs`].
+/// Front-ends that target an ISO pass their configured value through this.
 pub fn effective_abort_secs(is_iso_output: bool, configured: u64) -> u64 {
     if is_iso_output { 0 } else { configured }
 }
@@ -689,7 +690,7 @@ fn titles_lost_ms(
 /// The result of a multipass run.
 #[derive(Clone, Debug)]
 pub struct MultipassResult {
-    /// Total bytes the drive could never read (0 = perfect).
+    /// Total bytes the drive could never read. 0 alone is not a perfect rip: see [`Self::complete`].
     pub unreadable_bytes: u64,
     /// Bytes still pending (un-attempted or retryable) when the loop stopped.
     pub pending_bytes: u64,
