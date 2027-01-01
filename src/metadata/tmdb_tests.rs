@@ -1666,7 +1666,7 @@ fn a_number_of_the_packaging_is_still_peeled() {
     for (label, title, year) in [
         ("FRIDAY_THE_13TH", "Friday the 13th", 1980),
         ("THE_WIZARD_OF_OZ_75TH", "The Wizard of Oz", 1939),
-        ("APOLLO_13_20TH_UPB1", "Apollo 13", 1995),
+        ("APOLLO_13_20TH", "Apollo 13", 1995),
         ("BLADE_RUNNER_30TH_CE", "Blade Runner", 1982),
         ("PARANORMAN_3D2D_G72", "ParaNorman", 2012),
     ] {
