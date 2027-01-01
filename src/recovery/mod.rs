@@ -1304,9 +1304,11 @@ fn sweep_linked(
     let mut resume = opts.resume && mapfile_path.try_exists().map_err(Error::from)?;
     // Whether the drive's disc may be recorded as the image's.
     let mut proven = true;
-    // Whether bytes past the disc's end may go: the image was shown to be of this disc, or this
-    // pass writes into it anyway.
+    // Whether bytes past the disc's end may go now: the image was shown to be of this disc, or
+    // its map claims nothing read.
     let mut may_cut = true;
+    // Not shown: they go once this pass has written into the image.
+    let mut cut_after = false;
     if resume {
         match mapfile::Mapfile::load(&mapfile_path) {
             Ok(mut existing) => {
@@ -1354,8 +1356,8 @@ fn sweep_linked(
                         let check =
                             patch::refuse_another_disc(path, &existing, reader, halt, reads)?;
                         proven = check != patch::DiscCheck::Open;
-                        may_cut =
-                            check == patch::DiscCheck::Same || (reads && !halt.is_cancelled());
+                        may_cut = check == patch::DiscCheck::Same;
+                        cut_after = reads && !may_cut;
                     }
                     if image.is_short() && claims_progress {
                         let kept = image.len / 2048 * 2048;
@@ -2005,6 +2007,13 @@ fn sweep_linked(
     };
     // A Stop after the last read can still have left queued batches unwritten.
     halt_requested |= summary.cut_short;
+    // The image holds the whole pass either way: a cut that fails does not fail it.
+    if cut_after && !halt_requested && bytes_good_done > 0 {
+        let cut = image_state(path, total_bytes).and_then(|i| cut_if_checked(path, &i, true));
+        if let Err(e) = cut {
+            tracing::warn!(target: "freemkv::disc", error = %e, "the image's excess could not be cut");
+        }
+    }
 
     let stats = summary.stats.less(&outside);
     halt.note_retryable(stats.bytes_retryable);
