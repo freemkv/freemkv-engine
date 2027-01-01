@@ -126,7 +126,12 @@ fn mux_image_titles_then(
         inner: sink,
         halt: &halt,
     };
-    let keys = match halt.linked(|h| opened.keys_for(&plan.titles, Some(h))) {
+    // A raw mux reads the ciphertext: no key is asked for or needed.
+    let keys = match plan.mux.raw {
+        true => Ok(opened.keys.clone()),
+        false => halt.linked(|h| opened.keys_for(&plan.titles, Some(h))),
+    };
+    let keys = match keys {
         Ok(keys) => keys,
         Err(e) => return refused_up_front(e, plan, dest, sink),
     };
