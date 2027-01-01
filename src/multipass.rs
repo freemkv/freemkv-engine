@@ -742,7 +742,7 @@ pub enum OnPatchFailure {
     Fail,
     /// The passes end and the recovery finishes with what was read (promotion, loss gate);
     /// the failure is reported as [`RecoveryEvent::PatchFailed`]. A missing key (E7022,
-    /// E7032) still fails the run: it is not disc damage.
+    /// E7032) or a disc change (UNIT ATTENTION) still fails the run: it is not disc damage.
     Finish,
 }
 
@@ -873,8 +873,9 @@ pub trait PassHost {
     fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource;
 
     /// Sweep attempt `attempt` failed on a transport fault `e` (a bridge crash): bring the
-    /// drive back and return `true` to sweep again, resuming the mapfile, while
-    /// [`MultipassOpts::max_sweep_attempts`] allows. Default: `false`, the run fails with `e`.
+    /// drive back and return `true` to sweep again, resuming what the failed attempt wrote,
+    /// while [`MultipassOpts::max_sweep_attempts`] allows. Default: `false`, the run fails
+    /// with `e`.
     fn recover_transport(&mut self, _attempt: u32, _e: &libfreemkv::Error) -> bool {
         false
     }
@@ -960,10 +961,15 @@ pub(crate) fn recover(
 
     // ── Pass 1: the sweep over a mapfile this version wrote (or as the host decides): it
     // refuses another disc's map, sweeps the other raw/decrypt mode fresh, else re-reads
-    // NonTried. A transport fault the host recovers from sweeps again, resuming. ──
+    // NonTried. A recovered transport fault sweeps again, resuming what that attempt wrote. ──
     let resume = opts.resume_sweep.unwrap_or(map_mode.is_some());
     let resumed = match (&prior, resume && map_mode == Some(job.raw)) {
-        (Some(m), true) => m.stats(),
+        (Some(m), true) => {
+            let mut stats = m.stats();
+            let elsewhere = crate::recovery::unread_outside(m, scope.as_deref());
+            stats.bytes_pending = stats.bytes_pending.saturating_sub(elsewhere);
+            stats
+        }
         _ => MapStats::default(),
     };
     let mut passes = 0u32;
@@ -995,7 +1001,7 @@ pub(crate) fn recover(
             let bridge = ProgressBridge::new(sink);
             let sweep_opts = SweepOptions {
                 decrypt: pass_should_decrypt(job.raw),
-                resume: resume || (attempt > 1 && map_file() != before),
+                resume: resume || (attempt > 1 && map_file().is_some_and(|m| Some(m) != before)),
                 batch_sectors: None,
                 skip_on_error: true,
                 progress: Some(&bridge),
@@ -1122,7 +1128,8 @@ pub(crate) fn recover(
                 }
                 Err(e)
                     if opts.on_patch_failure == OnPatchFailure::Finish
-                        && !crate::recovery::is_key_stop(&e) =>
+                        && !crate::recovery::is_key_stop(&e)
+                        && !e.scsi_sense().is_some_and(|s| s.is_unit_attention()) =>
                 {
                     milestone(sink, RecoveryEvent::PatchFailed { pass, error: &e });
                     break;
@@ -1276,6 +1283,15 @@ pub(crate) fn recover(
                         verdict.lost_bytes
                     ),
                 );
+                if verdict.aborts && effective_abort > 0 {
+                    sink.log(
+                        Level::Warn,
+                        &format!(
+                            "multipass_rip: the loss timed in the other titles already exceeds \
+                             {effective_abort} seconds"
+                        ),
+                    );
+                }
             }
             (
                 verdict,
@@ -1364,8 +1380,8 @@ pub(crate) fn one_pass(
     crate::recovery::copy_titled(disc, reader, iso_path, &opts, halt, main_title)
 }
 
-// The single-pass recovery (`max_passes == 0`): one `copy` dispatch (sweep-or-resume via
-// mapfile state), no retry loop, no ISO-multipass semantics, no abort gate.
+// The single-pass recovery (`max_passes == 0`): one `copy` dispatch, or one sweep for a
+// scoped pass or `resume_sweep: Some(false)`. No retry loop, no abort gate.
 #[allow(clippy::too_many_arguments)]
 fn single_pass(
     disc: &libfreemkv::Disc,
@@ -1395,7 +1411,12 @@ fn single_pass(
         (scope, resume) => {
             let sweep_opts = SweepOptions {
                 decrypt: copy_opts.decrypt,
-                resume: resume.unwrap_or_else(|| disc.mapfile_for(iso_path).exists()),
+                // With no map there is nothing to resume; a failed stat must not say so.
+                resume: resume.unwrap_or(true)
+                    && disc
+                        .mapfile_for(iso_path)
+                        .try_exists()
+                        .map_err(libfreemkv::Error::from)?,
                 batch_sectors: None,
                 skip_on_error: false,
                 progress: copy_opts.progress,
