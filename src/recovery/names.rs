@@ -449,13 +449,11 @@ fn remove_undo(undo: &Path) -> io::Result<()> {
         return Err(io::Error::other("remove"));
     }
     match std::fs::remove_file(undo) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => sync_parent(undo),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
-}
-
-fn sync_parent(p: &Path) -> io::Result<()> {
-    if let Some(parent) = mapfile::parent_dir(p) {
+    // Best effort: a failed folder sync is logged by `dir`, never returned.
+    if let Some(parent) = mapfile::parent_dir(undo) {
         libfreemkv::io::fsync::dir(parent);
     }
     Ok(())

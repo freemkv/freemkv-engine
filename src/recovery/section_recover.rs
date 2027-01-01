@@ -39,7 +39,11 @@ const WEDGE_ABORT_STREAK: u32 = 16;
 const MEDIUM_ABSENT_STREAK: u32 = WEDGE_ABORT_STREAK / 4;
 
 /// Pass 1's pause after a "no disc" reply (none in unit tests).
-const ABSENT_PAUSE_MS: u64 = if cfg!(test) { 0 } else { 3000 };
+const ABSENT_PAUSE_MS: u64 = if cfg!(test) {
+    0
+} else {
+    super::read_error::NOT_READY_PAUSE_SECS * 1000
+};
 
 /// A wedge-family failure only counts toward WEDGE_ABORT_STREAK if it came back faster than
 /// this, so slow genuine ECC recovery doesn't false-trip the wedge abort.
