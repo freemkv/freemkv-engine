@@ -1105,8 +1105,8 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
         let inside = before.matches(['(', '[']).count() > before.matches([')', ']']).count();
         // "(US)" tells two shows of one name apart, and "Us?" ends a title: only a guess.
         let guess = (inside || word != tok) && REGION_WORDS.contains(&word.to_lowercase().as_str());
-        (is_known_junk(word) && !(sure && guess))
-            || (!(sure && caps_label) && is_trailing_junk(tok))
+        !(sure && guess)
+            && (is_known_junk(word) || (!(sure && caps_label) && is_trailing_junk(tok)))
     };
     let mut variants: Vec<String> = Vec::new();
     let mut end = toks.len();
