@@ -75,6 +75,10 @@ pub(super) enum PatchItem {
     /// tier (tried, still failing). It stays "hopeful" — a later pass retries it; promotion
     /// to true `Unreadable` is the orchestrator's job, applied once after all retry passes.
     NonTrimmed { pos: u64, len: u64 },
+
+    /// Producer is about to report progress: republish the snapshot if it is due, so records
+    /// the cadence held back are seen while no new ones arrive.
+    Publish,
 }
 
 // Mapfile snapshot the sink republishes after every record so the producer can drive stall /
@@ -292,6 +296,7 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
             PatchItem::NonTrimmed { pos, len } => {
                 self.record((pos, len, SectorStatus::NonTrimmed))?;
             }
+            PatchItem::Publish => {}
         }
         self.republish(false);
         Ok(Flow::Continue)
@@ -1052,10 +1057,11 @@ impl PatchCtx<'_, '_> {
             let last_tick: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
             let cancel = &pass_cancel;
             let ext_halt = self.halt;
+            let pipe = self.pipe;
             let mut tick = move || {
-                // Mirror the op's cancel on EVERY read, not just on a throttled tick, so a
-                // wired caller is not made less responsive by routing through this latch.
-                if ext_halt.is_cancelled() {
+                // Mirror the op's cancel, and a consumer that can no longer write, on EVERY read,
+                // not just on a throttled tick: the pass is over either way.
+                if ext_halt.is_cancelled() || pipe.consumer_failed() {
                     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 let t = now_ptr();
@@ -1067,6 +1073,9 @@ impl PatchCtx<'_, '_> {
                 };
                 if due {
                     last_tick.set(Some(t));
+                    // Best effort: a full queue means a record is on its way, which
+                    // republishes too.
+                    let _ = pipe.try_send(PatchItem::Publish);
                     if report_patch_progress(main_title, state, opts, total_bytes, shared, ext_halt)
                     {
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1110,6 +1119,11 @@ impl PatchCtx<'_, '_> {
         // the pass with it, before any residue is recorded NonTrimmed as damage.
         if let Some(e) = fatal {
             return Err(e);
+        }
+        // The chain ended because the image can no longer be written; `settle` puts the
+        // consumer's own error in place of this one.
+        if self.pipe.consumer_failed() {
+            return Err(super::SendStall::ConsumerGone.into_error());
         }
 
         tracing::info!(
@@ -1192,7 +1206,7 @@ pub(super) fn report_patch_progress(
     halt: &EngineHalt<'_>,
 ) -> bool {
     let Some(reporter) = opts.progress else {
-        return false;
+        return halt.is_cancelled();
     };
     // Both figures come from the snapshot, derived over the COMPLETE damage set.
     // They used to be computed from a range list capped at 8192 entries, which
@@ -1257,6 +1271,10 @@ pub fn bytes_bad_in_title_from_mapfile(
                 error = %e,
                 "bytes_bad_in_title: mapfile load failed; reporting whole title bad (fail-safe: cannot confirm clean)"
             );
+            // No extents to measure (a failed clip mapping): the title's size is all we know.
+            if title.extents.is_empty() {
+                return title.size_bytes;
+            }
             return bytes_bad_in_title(title, &[(0, u64::MAX)]);
         }
     };
@@ -1555,6 +1573,11 @@ fn patch_linked(
         state.halted = true;
     }
     let summary = settle(run_result, finish_result, consumer_failed)?;
+    // `close` published the final state: end the pass's bar on it.
+    if work_total > 0 && !state.halted && !state.wedged_exit {
+        let title = super::progress_title(disc, main_title);
+        let _ = report_patch_progress(title, &state, opts, total_bytes, &shared, halt);
+    }
 
     let outcome = build_outcome(
         &state,
