@@ -1547,6 +1547,46 @@ fn a_run_over_a_folder_sources_own_files_is_refused() {
     assert!(out.exists());
 }
 
+// An HD DVD folder's playlists are part of the source; a like-named folder elsewhere is not.
+#[test]
+fn a_run_over_an_hd_dvd_folders_playlists_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("hd");
+    hddvd_folder(&folder);
+    let file = |rel: &str| {
+        let p = dir.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"playlist").unwrap();
+        p
+    };
+    let xpl = file("hd/ADV_OBJ/VPLST000.XPL");
+    for own in [
+        &xpl,
+        &folder.join("ADV_OBJ"),
+        &folder.join("HVDVD_TS/FEATURE.EVO"),
+    ] {
+        assert!(writes_over(&folder, own), "{}", own.display());
+    }
+    for other in [
+        "hd/Movie.mkv",
+        "hd/rips/ADV_OBJ/a.iso",
+        "hd/ADV_OBJ_rips/a.iso",
+        "ADV_OBJ/a.iso",
+    ] {
+        assert!(!writes_over(&folder, &file(other)), "{other}");
+    }
+    let p = plan(
+        &format!("dir://{}", folder.display()),
+        &format!("iso://{}", xpl.display()),
+    );
+    let r = run_with(&p, RunWith::default(), &crate::NoopSink);
+    assert!(
+        matches!(r, Err(libfreemkv::Error::StreamUrlInvalid { .. })),
+        "{r:?}"
+    );
+    assert_eq!(std::fs::read(&xpl).unwrap(), b"playlist");
+}
+
 // A held title with no batch size reads with the default one.
 #[test]
 fn a_held_title_with_no_batch_size_muxes() {

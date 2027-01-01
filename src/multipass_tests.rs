@@ -2471,6 +2471,59 @@ fn a_finished_raw_image_rerun_as_a_decrypted_copy_is_read_again() {
     assert!(sink.logged(Level::Warn, "other raw/decrypt mode"));
 }
 
+// The user is told an other-mode image is overwritten when it is, once, and only then.
+#[test]
+fn an_other_mode_image_is_said_to_be_overwritten_only_when_it_is() {
+    let (disc_a, disc_b) = (disc_with_hash('a'), disc_with_hash('b'));
+    // (disc in the drive, resume_sweep, image there, stopped) -> (written, said)
+    let cases = [
+        ((&disc_b, None, true, false), (false, 0)),
+        ((&disc_b, Some(true), true, false), (false, 0)),
+        ((&disc_b, Some(false), true, false), (true, 1)),
+        ((&disc_a, None, true, false), (true, 1)),
+        ((&disc_a, Some(true), true, false), (true, 1)),
+        ((&disc_a, None, false, false), (true, 0)),
+        ((&disc_a, None, true, true), (false, 0)),
+    ];
+    for max_passes in [0, 3] {
+        for (n, ((disc, resume_sweep, image, stopped), (written, said))) in
+            cases.iter().copied().enumerate()
+        {
+            let (_dir, iso) = scratch_iso("other-mode-said");
+            finished_image(&disc_a, &iso, Some(false));
+            let path = disc_a.mapfile_for(&iso);
+            let mut map = Mapfile::load(&path).unwrap();
+            crate::recovery::mapfile::stamp_identity(&mut map, &disc_a, None);
+            map.flush().unwrap();
+            drop(map);
+            if !image {
+                std::fs::remove_file(&iso).unwrap();
+            }
+            let opts = MultipassOpts {
+                max_passes,
+                resume_sweep,
+                is_iso_output: true,
+                ..Default::default()
+            };
+            let op = libfreemkv::Halt::new();
+            if stopped {
+                op.cancel();
+            }
+            let (mut r, _) = stamp_reader(0xB2);
+            let sink = HookSink::new("never-logged-trigger", false, Box::new(|| {}));
+            let out = multipass_rip_with(&op, disc, &mut r, &iso, &raw_job(&iso), &opts, &sink);
+            let case = format!("max_passes {max_passes}, case {n}: {out:?}");
+            let marker = if written { 0xB2 } else { 0xA1 };
+            assert_eq!(marker_at(&iso, 3000), marker, "{case}");
+            let logs = sink.logs.lock().unwrap();
+            let lines = logs
+                .iter()
+                .filter(|(l, m)| *l == Level::Warn && m.contains("other raw/decrypt mode"));
+            assert_eq!(lines.count(), said, "{case}");
+        }
+    }
+}
+
 fn assert_source_lba_coverage(reads: &[u32], sectors: u32) {
     let observed: std::collections::BTreeSet<_> = reads.iter().copied().collect();
     assert_eq!(observed.first(), Some(&0), "first source LBA");
@@ -4576,6 +4629,68 @@ fn what_titles_miss_outside_a_scope_is_summed_on_every_path() {
         assert!(!r.complete, "{r:?}");
         let serious = crate::DamageSeverity::Serious;
         assert_eq!(r.severity, serious, "max_passes {max_passes}: {r:?}");
+    }
+}
+
+// A scoped run is scored by its scope's bad sectors and what its titles miss outside, each
+// sector once.
+#[test]
+fn a_scoped_runs_severity_counts_each_bad_sector_once() {
+    use crate::DamageSeverity::{Cosmetic, Moderate, Serious};
+    const SCOPE: &[(u32, u32)] = &[(0, 20)];
+    let cases = [
+        // 499 missing outside the scope and one bad sector in it, outside the title: 500.
+        (vec![(10, 509)], Some(5u32), Some(SCOPE), Serious),
+        // 498 missing outside and one bad sector of the title in the scope: 499, not 500.
+        (vec![(10, 508)], Some(12), Some(SCOPE), Moderate),
+        // Two titles share the 300 sectors they miss: 300, not 600.
+        (vec![(10, 310), (15, 305)], None, Some(SCOPE), Moderate),
+        // A whole-disc pass counts its own damage only.
+        (vec![(10, 509)], Some(5), None, Cosmetic),
+    ];
+    for max_passes in [0, 1] {
+        for (titles, bad, scope, severity) in &cases {
+            let (_dir, iso) = scratch_iso("scoped-score");
+            let picked = titles.iter().map(|&(lba, n)| test_title(lba, n)).collect();
+            let disc = test_disc(4096, picked);
+            std::fs::write(&iso, vec![0u8; disc.capacity_bytes as usize]).unwrap();
+            let path = disc.mapfile_for(&iso);
+            let mut map = Mapfile::create(&path, disc.capacity_bytes, "t").unwrap();
+            map.set_raw(true);
+            let held = if scope.is_some() { 20 } else { 4096 };
+            map.record(0, held * 2048, SectorStatus::Finished).unwrap();
+            if let Some(lba) = bad {
+                map.record(u64::from(*lba) * 2048, 2048, SectorStatus::NonTrimmed)
+                    .unwrap();
+            }
+            map.flush().unwrap();
+            drop(map);
+            let mut reader = MultiSpotReader {
+                capacity: 4096,
+                spots: bad
+                    .iter()
+                    .map(|&lba: &u32| Spot {
+                        lba,
+                        heal_after: u32::MAX,
+                        attempts: 0,
+                    })
+                    .collect(),
+            };
+            let job = Job {
+                selection: crate::Selection::Titles((0..titles.len()).collect()),
+                ..raw_job(&iso)
+            };
+            let opts = MultipassOpts {
+                max_passes,
+                ..Default::default()
+            };
+            let sink = crate::sink::NoopSink;
+            let r = multipass_rip_staged(&disc, &mut reader, &iso, &job, &opts, *scope, &sink)
+                .expect("a rip");
+            let case = format!("max_passes {max_passes} {titles:?} {bad:?}: {r:?}");
+            assert_eq!(r.severity, *severity, "{case}");
+            assert!(!r.complete, "{case}");
+        }
     }
 }
 
