@@ -39,11 +39,22 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(1000);
 // past any real damage map, so a wrong or planted file fails fast instead of filling memory.
 const MAX_MAPFILE_BYTES: u64 = 256 << 20;
 
+// The same bound in runs: short lines would fit tens of millions under the byte cap. Above
+// what our own writer can save in [`MAX_MAPFILE_BYTES`].
+const MAX_MAPFILE_ENTRIES: usize = 9 << 20;
+
 #[cfg(test)]
 thread_local! {
     // A smaller entry cap for this thread's loads.
-    #[allow(dead_code)]
     static ENTRY_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn max_entries() -> usize {
+    #[cfg(test)]
+    if let Some(n) = ENTRY_CAP.with(|c| c.get()) {
+        return n;
+    }
+    MAX_MAPFILE_ENTRIES
 }
 
 /// Mapfile path for a regular output file: appends `.mapfile` to the output
@@ -350,6 +361,7 @@ impl Mapfile {
         let text = read_capped(path)?;
         let mut entries = Vec::new();
         let mut saw_current_line = false;
+        let cap = max_entries();
         let mut version = String::from("unknown");
         let mut disc_hash: Option<String> = None;
         let mut vidfp: Option<[u8; 32]> = None;
@@ -440,6 +452,9 @@ impl Mapfile {
             let status = single_char(fields[2])
                 .and_then(SectorStatus::from_char)
                 .ok_or_else(|| invalid("status_char"))?;
+            if entries.len() >= cap {
+                return Err(invalid("too_large"));
+            }
             entries.push(MapEntry { pos, size, status });
         }
         entries.sort_by_key(|e| e.pos);
