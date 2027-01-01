@@ -460,3 +460,26 @@ fn windows_device_names_get_an_underscore() {
     let film = meta("Nul", 0, Some(MediaKind::Movie));
     assert_eq!(rel(&film, "x.mkv"), "Nul_/Nul_.mkv");
 }
+
+// Films and shows are numbered apart, so an id is no use once the kind changes.
+#[test]
+fn a_tmdb_id_is_dropped_when_the_kind_is_not_its_matchs() {
+    use MediaKind::{Movie, Tv};
+    for (matched, operator, label, want) in [
+        (Movie, None, "X_S2_D3", 0),
+        (Movie, Some(Tv), "FILM", 0),
+        (Tv, Some(Movie), "SHOW", 0),
+        (Movie, None, "FILM", 603),
+        (Tv, None, "X_S2_D3", 603),
+    ] {
+        let mut tmdb = meta("Match", 2001, Some(matched));
+        tmdb.tmdb_id = 603;
+        let operator = meta("", 0, operator);
+        let got = MediaMetadata::resolve(&operator, Some(&tmdb), &[label]);
+        assert_eq!(
+            got.tmdb_id, want,
+            "{matched} as {:?} {label}",
+            operator.kind
+        );
+    }
+}
