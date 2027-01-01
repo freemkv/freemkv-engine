@@ -1,6 +1,7 @@
 //! An image's scan kept for a later open of the same image (an app's Open, then its Start).
-//! It is used only while the file is provably the one that was scanned; whenever that is in
-//! doubt the image is scanned again, so a kept scan never makes an open fail.
+//! It is used only while the file is provably the one that was scanned and the scan recorded
+//! no read error; otherwise the image is scanned again. A read error the library only logs
+//! (the MKB, a playlist) is not seen here: that scan is kept as it is.
 
 use crate::image::{ImageSource, OpenImageOptions, OpenedImage, raw_reader, scan_image_halted};
 use std::time::SystemTime;
@@ -11,6 +12,7 @@ use std::time::SystemTime;
 /// Kept scans are for `iso://` files on a file system that keeps a change time and a file ID
 /// (not FAT or exFAT on Windows). A `dir://` folder has no one file to check: it is always
 /// scanned again.
+/// A scan that recorded a read error is not used again either.
 pub struct ImageScan {
     source: ImageSource,
     disc: libfreemkv::Disc,
@@ -37,6 +39,10 @@ impl ImageScan {
 
     // `disc` as scanned from `source`, whose file was as `before` when the scan began.
     fn keep(source: &ImageSource, disc: libfreemkv::Disc, before: Option<FileStamp>) -> Self {
+        // A read error may be gone by the next open; a verdict on the disc is not.
+        let failed =
+            |e: &Option<libfreemkv::Error>| matches!(e, Some(libfreemkv::Error::IoError { .. }));
+        let before = before.filter(|_| !failed(&disc.aacs_error) && !failed(&disc.css_error));
         ImageScan {
             source: source.clone(),
             disc,

@@ -373,9 +373,10 @@ let outcome = mux_image_titles(&opened, &plan, &|idx| dest_url(idx), &sink);
 `OpenImageOptions::resolve(sources)` resolves keys here instead of taking a set;
 `KeyInput::Seeded` tops up a set that left forensic keys pending. An app that
 shows an image before it rips it keeps an `ImageScan::scan(&src, None)`: its
-`open(opts)` scans the image again only when the file may have changed (always
-for a folder, and on a file system that keeps no change time or file ID, such as
-FAT and exFAT on Windows). To re-mux one
+`open(opts)` scans the image again only when the file may have changed or the
+kept scan met a read error (a folder is always scanned again, as is a file on a
+file system that keeps no change time or file ID, such as FAT and exFAT on
+Windows). To re-mux one
 title of an existing image in place, `remux_iso(&RemuxJob { .. }, &key_params,
 &sink)` muxes to `<target>.partial`, verifies the MKV (`verify_mkv`) and only
 then renames it over the target; it returns a `RemuxReport`. Without
