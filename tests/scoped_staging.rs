@@ -230,7 +230,7 @@ fn a_whole_disc_sweep_resume_over_a_scoped_map_fills_the_rest() {
 }
 
 #[test]
-fn ensure_whole_image_refuses_a_scoped_image_only() {
+fn ensure_whole_image_refuses_a_scoped_image() {
     let tmp = tempfile::tempdir().unwrap();
     let iso = staged(&tmp);
     let err = freemkv_engine::ensure_whole_image(&iso).unwrap_err();
@@ -458,4 +458,160 @@ fn a_staged_single_pass_with_no_mapfile_replaces_the_image() {
     .expect("a scoped single pass");
     let len = std::fs::metadata(&iso).unwrap().len();
     assert_eq!(len, CAPACITY as u64 * SECTOR as u64);
+}
+
+#[test]
+fn ensure_whole_image_refuses_an_image_with_sectors_never_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let iso = tmp.path().join("DISC.iso");
+    let path = freemkv_engine::mapfile_path_for(&iso);
+    let mut map = Mapfile::create(&path, CAPACITY as u64 * 2048, "t").unwrap();
+    map.record(0, 32 * 2048, SectorStatus::Finished).unwrap();
+    map.flush().unwrap();
+    let err = freemkv_engine::ensure_whole_image(&iso).expect_err("half was never read");
+    assert_eq!(err.code(), E_IMAGE_SCOPED);
+    for tried in [SectorStatus::NonTrimmed, SectorStatus::Unreadable] {
+        map.record(32 * 2048, 32 * 2048, tried).unwrap();
+        map.flush().unwrap();
+        freemkv_engine::ensure_whole_image(&iso).expect("recorded damage does not refuse");
+    }
+}
+
+// A whole-disc image with its unscoped map: the `held` ranges read, the `damage` sectors
+// recorded, the rest never read.
+fn swept_whole(
+    tmp: &tempfile::TempDir,
+    held: &[(u32, u32)],
+    damage: &[(u32, SectorStatus)],
+) -> std::path::PathBuf {
+    let iso = tmp.path().join("DISC.iso");
+    std::fs::write(&iso, vec![0x5A; CAPACITY as usize * SECTOR]).unwrap();
+    let path = freemkv_engine::mapfile_path_for(&iso);
+    let mut map = Mapfile::create(&path, CAPACITY as u64 * 2048, "t").unwrap();
+    for &(lba, sectors) in held {
+        let (pos, len) = (u64::from(lba) * 2048, u64::from(sectors) * 2048);
+        map.record(pos, len, SectorStatus::Finished).unwrap();
+    }
+    for &(lba, status) in damage {
+        map.record(u64::from(lba) * 2048, 2048, status).unwrap();
+    }
+    map.flush().unwrap();
+    iso
+}
+
+// A staged MKV rip of the title at `extent`, resuming the image at `iso`.
+fn stage_over(
+    iso: &std::path::Path,
+    extent: (u32, u32),
+    reader: &mut Reader,
+    max_passes: u32,
+    abort_on_lost_secs: u64,
+) -> Result<freemkv_engine::MultipassResult> {
+    let mut d = disc();
+    d.titles = vec![title(&[extent])];
+    freemkv_engine::multipass_rip_staged(
+        &d,
+        reader,
+        iso,
+        &raw_job(iso).with_selection(freemkv_engine::Selection::Titles(vec![0])),
+        &freemkv_engine::MultipassOpts {
+            max_passes,
+            abort_on_lost_secs,
+            resume_sweep: Some(true),
+            ..mp_opts()
+        },
+        Some(SCOPE),
+        &freemkv_engine::NoopSink,
+    )
+}
+
+// Whether the map of the image at `iso` records sector `lba` as `status`.
+fn sector_is(iso: &std::path::Path, lba: u32, status: SectorStatus) -> bool {
+    let map = Mapfile::load(&freemkv_engine::mapfile_path_for(iso)).unwrap();
+    let at = u64::from(lba) * 2048;
+    map.ranges_with(&[status])
+        .iter()
+        .any(|&(pos, len)| pos <= at && at < pos + len)
+}
+
+// Damage a staging does not read is neither its loss nor its pending work.
+#[test]
+fn damage_outside_the_scope_is_not_the_stagings() {
+    for status in [SectorStatus::NonTrimmed, SectorStatus::Unreadable] {
+        for max_passes in [2, 0] {
+            let tmp = tempfile::tempdir().unwrap();
+            let iso = swept_whole(&tmp, &[(0, 4)], &[(20, status)]);
+            let (mut r, reads) = reader(false);
+            let res = stage_over(&iso, (32, 8), &mut r, max_passes, 0).expect("a scoped staging");
+            let case = format!("{status:?} {max_passes}: {res:?}");
+            assert!(res.complete, "{case}");
+            assert_eq!(res.pending_bytes, 0, "{case}");
+            assert_eq!(res.unreadable_bytes, 0, "{case}");
+            assert_eq!(
+                res.severity,
+                freemkv_engine::DamageSeverity::Clean,
+                "{case}"
+            );
+            assert!(reads.lock().unwrap().iter().all(|&l| in_scope(l)), "{case}");
+            assert!(
+                sector_is(&iso, 20, SectorStatus::NonTrimmed)
+                    || sector_is(&iso, 20, SectorStatus::Unreadable),
+                "{case}"
+            );
+            let map = Mapfile::load(&freemkv_engine::mapfile_path_for(&iso)).unwrap();
+            assert_eq!(map.scope(), None, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_staging_over_a_whole_image_patches_only_its_scope() {
+    for lost in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = swept_whole(
+            &tmp,
+            &[(0, 8), (32, 8)],
+            &[
+                (34, SectorStatus::NonTrimmed),
+                (20, SectorStatus::NonTrimmed),
+            ],
+        );
+        let (mut r, reads) = reader(lost);
+        let res = stage_over(&iso, (32, 8), &mut r, 2, 0).expect(SPEC_BD_3_7_NOT_STREAM);
+        assert!(res.complete, "{lost}: {res:?}");
+        assert_eq!(res.passes, 2, "{lost}: {res:?}");
+        let reads = reads.lock().unwrap().clone();
+        assert!(reads.contains(&34), "{lost}: in-scope damage is retried");
+        assert!(reads.iter().all(|&l| in_scope(l)), "{lost}: {reads:?}");
+    }
+}
+
+#[test]
+fn out_of_scope_damage_stays_retryable_after_a_staging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let iso = swept_whole(
+        &tmp,
+        &[(0, 8), (32, 8)],
+        &[
+            (34, SectorStatus::NonTrimmed),
+            (20, SectorStatus::NonTrimmed),
+        ],
+    );
+    let (mut r, _) = reader(true);
+    stage_over(&iso, (32, 8), &mut r, 2, 0).expect(SPEC_BD_3_7_NOT_STREAM);
+    assert!(sector_is(&iso, 20, SectorStatus::NonTrimmed));
+}
+
+// A tolerated loss in a title the scope cuts short still leaves the run incomplete.
+#[test]
+fn a_staging_narrower_than_its_title_is_not_complete_over_its_damage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let iso = swept_whole(&tmp, &[(0, 8), (32, 16)], &[(44, SectorStatus::NonTrimmed)]);
+    let (mut r, reads) = reader(false);
+    let res = stage_over(&iso, (32, 16), &mut r, 2, 3600).expect("a scoped staging");
+    assert!(!res.complete, "{res:?}");
+    assert!(!res.aborted_for_loss, "{res:?}");
+    assert_eq!(res.unreadable_bytes, 0, "{res:?}");
+    assert_eq!(res.pending_bytes, 0, "{res:?}");
+    assert!(reads.lock().unwrap().iter().all(|&l| in_scope(l)));
 }

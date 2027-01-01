@@ -1464,14 +1464,17 @@ fn a_patch_pass_with_no_disc_ends_wedged_not_as_damage() {
 }
 
 // One 06/28 on the first read, over a disc whose volume descriptors are `witness` and whose
-// other sectors are `rest`. Returns the result, the reads of the bad sectors and the map.
+// other sectors are `rest`. `witness_fails`: that many reads of the descriptors then fail with
+// that sense key and ASC. Returns the result, the reads of the bad sectors and the map.
 fn patch_after_unit_attention(
     witness: u8,
     rest: u8,
+    witness_fails: (u32, u8, u8),
 ) -> (Result<PatchOutcome>, u32, Vec<(u64, u64)>) {
     struct Changed {
         witness: u8,
         rest: u8,
+        witness_fails: (u32, u8, u8),
         reported: bool,
         bad_reads: u32,
     }
@@ -1489,6 +1492,11 @@ fn patch_after_unit_attention(
             if !std::mem::replace(&mut self.reported, true) {
                 return Err(sense_error(lba, 0x06, 0x28));
             }
+            let (fails, key, asc) = self.witness_fails;
+            if lba == 16 && fails > 0 {
+                self.witness_fails.0 -= 1;
+                return Err(sense_error(lba, key, asc));
+            }
             for (i, sector) in buf[..count as usize * 2048].chunks_mut(2048).enumerate() {
                 let held = (16..48).contains(&(lba + i as u32));
                 sector.fill(if held { self.witness } else { self.rest });
@@ -1503,6 +1511,7 @@ fn patch_after_unit_attention(
     let mut reader = Changed {
         witness,
         rest,
+        witness_fails,
         reported: false,
         bad_reads: 0,
     };
@@ -1516,7 +1525,7 @@ fn patch_after_unit_attention(
 // 06/28 with another disc in the drive: nothing read from there on belongs to this image.
 #[test]
 fn a_changed_disc_aborts_the_patch_pass() {
-    let (r, reads, bad) = patch_after_unit_attention(0x77, 0x77);
+    let (r, reads, bad) = patch_after_unit_attention(0x77, 0x77, (0, 0, 0));
     let e = r.expect_err("another disc");
     assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{e:?}");
     assert_eq!(reads, 1);
@@ -1526,7 +1535,17 @@ fn a_changed_disc_aborts_the_patch_pass() {
 // A reset drive reports 06/28 too: with the same disc the pass goes on.
 #[test]
 fn a_unit_attention_with_the_same_disc_does_not_end_the_pass() {
-    let (r, _, bad) = patch_after_unit_attention(0x33, 0x5A);
+    let (r, _, bad) = patch_after_unit_attention(0x33, 0x5A, (0, 0, 0));
     r.expect("the same disc");
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+// A witness that never reads cannot vouch for the disc, and 06/28 is reported only once.
+#[test]
+fn a_disc_that_cannot_be_checked_after_a_change_aborts_the_pass() {
+    let (r, reads, bad) = patch_after_unit_attention(0x77, 0x77, (u32::MAX, 0x03, 0x11));
+    let e = r.expect_err("a disc that cannot be checked");
+    assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{e:?}");
+    assert_eq!(reads, 1);
+    assert_eq!(bad, vec![(100 * 2048, 2048), (150 * 2048, 2048)]);
 }
