@@ -740,29 +740,25 @@ fn clean_label(label: &str, peel_season: bool) -> String {
 const SEASON_WORDS: &[&str] = &["season", "series", "saison", "staffel", "seizoen"];
 const DISC_WORDS: &[&str] = &["disc", "disk"];
 
-// If `s` (lowercased, trailing-junk-trimmed) ends with a season marker like
-// "season 5", return `s` with that marker removed; else None. The number is
-// required — a bare trailing "season" is left alone (e.g. "Silly Season").
+// If `s` (lowercased, trailing-junk-trimmed) ends with a season marker like "season 5", `s`
+// without it. The number is required ("Silly Season" stays) and in the range
+// `season_from_label` accepts, so a label never loses a marker that is not read as TV.
 fn strip_trailing_season(s: &str) -> Option<&str> {
-    strip_trailing_word_number(s, SEASON_WORDS, |_| true)
+    strip_trailing_word_number(s, SEASON_WORDS)
 }
 
-// Same for a trailing "disc N"/"disk N", N in the range `disc_from_label` accepts.
+// Same for a trailing "disc N"/"disk N", in the range `disc_from_label` accepts.
 fn strip_trailing_disc(s: &str) -> Option<&str> {
-    strip_trailing_word_number(s, DISC_WORDS, number_in_range)
+    strip_trailing_word_number(s, DISC_WORDS)
 }
 
 fn number_in_range(digits: &str) -> bool {
     digits.parse::<u16>().is_ok_and(|n| (1..=99).contains(&n))
 }
 
-fn strip_trailing_word_number<'a>(
-    s: &'a str,
-    words: &[&str],
-    number_ok: impl Fn(&str) -> bool,
-) -> Option<&'a str> {
+fn strip_trailing_word_number<'a>(s: &'a str, words: &[&str]) -> Option<&'a str> {
     let digits_start = s.trim_end_matches(|c: char| c.is_ascii_digit());
-    if digits_start.len() == s.len() || !number_ok(&s[digits_start.len()..]) {
+    if digits_start.len() == s.len() || !number_in_range(&s[digits_start.len()..]) {
         return None; // no trailing digits, or out of range
     }
     let head = digits_start.trim_end(); // strip the space(s) before the number
