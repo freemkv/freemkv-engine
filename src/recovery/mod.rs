@@ -273,6 +273,9 @@ pub(crate) fn copy_titled(
             // Every sector is Finished AND the image it describes is intact —
             // a prior copy completed. Re-issuing the command is a no-op
             // (don't re-sweep a finished ISO).
+            // No pass runs to compare the disc with the image, so it is done here; an unanswered
+            // check leaves the result as it was.
+            patch::refuse_another_disc(path, &map, reader, halt, false)?;
             return Ok(CopyResult::new(
                 disc_size,
                 stats.bytes_good,
@@ -322,6 +325,7 @@ pub(crate) fn copy_titled(
                 "copy dispatch: all bad sectors already Unreadable \
                  (retryable=0, nontried=0) — returning terminal result",
             );
+            patch::refuse_another_disc(path, &map, reader, halt, false)?;
             return Ok(CopyResult::new(
                 disc_size,
                 stats.bytes_good,
@@ -338,6 +342,7 @@ pub(crate) fn copy_titled(
             "copy dispatch: plain copy, disc fully attempted (bad={}) — terminal result",
             bad_bytes,
         );
+        patch::refuse_another_disc(path, &map, reader, halt, false)?;
         return Ok(CopyResult::new(
             disc_size,
             stats.bytes_good,
