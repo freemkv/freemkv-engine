@@ -238,7 +238,7 @@ fn a_segment_table_only_the_image_has_is_resolved_from_it() {
     let drive = Drive::new(&fx.img.image);
     drive.set(Damage::Range(table, table + 1));
     let calls = Calls::default();
-    let both: &[(Answer, &[[u8; 16]])] = &[(Answer::Online, &[K1, K2])];
+    let both: &[(Answer, &[[u8; 16]])] = &[(Answer::Keydb, &[K1, K2])];
     let scope = KeyScope::Titles(vec![0, 1, 2]);
     let set = KeyRing::acquire_for_disc(
         &fx.disc,
