@@ -1376,6 +1376,17 @@ fn patch_linked(
     // describes THIS disc, and `patch` must not skip that — otherwise a leftover
     // mapfile from disc B patches its ranges into disc A's ISO as "Finished".
     mapfile::check_mapfile_identity(&map, disc, opts.keys.as_ref()).map_err(Error::from)?;
+    // `copy` and `sweep` overwrite an image of the other mode; `patch` cannot, and one image
+    // must not hold both. On a disc with no cipher the two modes write the same bytes.
+    let ciphered = disc.encrypted || disc.aacs.is_some() || disc.css.is_some();
+    if ciphered && map.is_raw().is_some_and(|raw| raw == opts.decrypt) {
+        tracing::warn!(
+            target: "freemkv::scan",
+            phase = "patch",
+            "refusing: the image is in the other raw/decrypt mode"
+        );
+        return Err(Error::MapfileInvalid { kind: "mode" });
+    }
     if mapfile::abandoned_writer_alive(&mapfile_path) {
         tracing::warn!(
             target: "freemkv::disc",
