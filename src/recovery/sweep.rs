@@ -17,7 +17,7 @@ use libfreemkv::io::{Flow, Sink};
 use super::ImageFile;
 use super::mapfile::{MapStats, Mapfile, SectorStatus};
 
-/// Reusable zero buffer for SkipFill / GapFill writes.
+/// Reusable zero buffer for SkipFill writes.
 const ZERO_CHUNK: usize = 64 * 1024;
 
 /// How long the consumer goes on with queued work after a Stop. A normal output takes all of
@@ -41,16 +41,10 @@ pub(super) enum WorkItem {
     /// records the range as `Finished`.
     Good { pos: u64, buf: Vec<u8> },
 
-    /// Whole-batch zero-fill (failed batch on `SkipBlock`, or the
-    /// failed batch portion of `JumpAhead`). Consumer makes `[pos, pos+len)` zero
-    /// (writing zeros unless a fresh image already reads zero there) and records
-    /// the range as `NonTrimmed`.
+    /// Zero-fill of a failed batch, or of the gap a `JumpAhead` skips. Consumer makes
+    /// `[pos, pos+len)` zero (writing zeros unless a fresh image already reads zero there) and
+    /// records the range as `NonTrimmed`.
     SkipFill { pos: u64, len: u64 },
-
-    /// Gap fill following a `JumpAhead`. Same effect as `SkipFill`;
-    /// distinguished only so future logging / instrumentation can
-    /// tell them apart without parsing a flag.
-    GapFill { pos: u64, len: u64 },
 
     /// Producer wants the latest mapfile stats for the progress
     /// callback. Consumer responds on `prog_tx` with a fresh
@@ -107,7 +101,7 @@ pub(super) struct SweepSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     /// the latest snapshot and uses it for the progress callback;
     /// dropped sends on a full channel are by design.
     prog_tx: SyncSender<ProgressSnapshot>,
-    /// Reusable zero buffer for SkipFill / GapFill. Held in the sink
+    /// Reusable zero buffer for SkipFill. Held in the sink
     /// so each apply call doesn't reallocate.
     zero: Box<[u8; ZERO_CHUNK]>,
     /// Sync-and-persist cadence ([`super::IMAGE_PERSIST_INTERVAL`]; tests shorten it).
@@ -225,14 +219,14 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
                 self.recycle.give(buf);
                 self.record((pos, len, SectorStatus::Finished))?;
             }
-            WorkItem::SkipFill { pos, len } | WorkItem::GapFill { pos, len }
+            WorkItem::SkipFill { pos, len }
                 if self.fresh_image && self.map.is_all(pos, len, SectorStatus::NonTried) =>
             {
                 // Already zero: this pass created the image empty and nothing wrote here
                 // (every write this sink makes is recorded non-NonTried right after).
                 self.record((pos, len, SectorStatus::NonTrimmed))?;
             }
-            WorkItem::SkipFill { pos, len } | WorkItem::GapFill { pos, len } => {
+            WorkItem::SkipFill { pos, len } => {
                 let map = &self.map;
                 self.file
                     .seek(SeekFrom::Start(pos))

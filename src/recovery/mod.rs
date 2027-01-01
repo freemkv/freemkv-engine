@@ -973,7 +973,7 @@ pub(crate) fn outside_scope(
 
 #[cfg(test)]
 thread_local! {
-    // The longest GapFill this thread's sweeps sent.
+    // The longest gap fill this thread's sweeps sent.
     static LONGEST_FILL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1565,7 +1565,7 @@ fn sweep_linked(
                                 let len = (jump_pos - at).min(FILL_ITEM_BYTES);
                                 #[cfg(test)]
                                 LONGEST_FILL.with(|m| m.set(m.get().max(len)));
-                                if let Err(e) = send(WorkItem::GapFill { pos: at, len }) {
+                                if let Err(e) = send(WorkItem::SkipFill { pos: at, len }) {
                                     (halt_requested, producer_err) = (e.is_none(), e);
                                     break 'outer;
                                 }

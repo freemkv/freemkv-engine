@@ -109,7 +109,7 @@ fn a_sub_chunk_gap_fill_writes_its_whole_length() {
     let total = 8192u64;
     let (mut sink, iso) = sink_over(&dir, total);
 
-    sink.apply(WorkItem::GapFill { pos: 0, len }).unwrap();
+    sink.apply(WorkItem::SkipFill { pos: 0, len }).unwrap();
     let summary = sink.close().unwrap();
 
     let got = std::fs::read(&iso).unwrap();
@@ -239,7 +239,7 @@ fn a_disowned_sink_writes_nothing_more_to_the_image() {
     let total = 4 * ZERO_CHUNK as u64;
     let (mut sink, iso) = sink_over(&dir, total);
     sink.map.disown_handle().disown();
-    let _ = sink.apply(WorkItem::GapFill { pos: 0, len: total });
+    let _ = sink.apply(WorkItem::SkipFill { pos: 0, len: total });
     let _ = sink.apply(WorkItem::Good {
         pos: 0,
         buf: vec![0x5Au8; 2048],
@@ -339,7 +339,7 @@ fn a_fill_stops_when_disowned_mid_way() {
         then: Some(move || disown.disown()),
     };
     let (mut sink, _rx) = SweepSink::new(file, map, true);
-    sink.apply(WorkItem::GapFill {
+    sink.apply(WorkItem::SkipFill {
         pos: 0,
         len: len as u64,
     })
@@ -366,7 +366,7 @@ fn a_stop_during_a_fill_ends_it() {
     let (mut sink, _rx) = SweepSink::new(file, map, true);
     sink.stop_on(halt);
     sink.stop_drain = Duration::ZERO;
-    sink.apply(WorkItem::GapFill {
+    sink.apply(WorkItem::SkipFill {
         pos: 0,
         len: len as u64,
     })
@@ -707,7 +707,7 @@ fn a_fill_on_a_fresh_image_records_without_writing() {
     let (mut sink, img) = mem_sink(&dir, 4 * B);
     sink.image_is_fresh();
     img.state().fail_after = Some(0);
-    sink.apply(WorkItem::GapFill { pos: B, len: 2 * B })
+    sink.apply(WorkItem::SkipFill { pos: B, len: 2 * B })
         .unwrap();
     img.state().fail_after = None;
     sink.close().unwrap();
@@ -760,7 +760,7 @@ fn a_fresh_sized_image_reads_zero_where_a_fill_skipped_its_write() {
     sink.image_is_fresh();
     let good = vec![0x5Au8; 2048];
     sink.apply(WorkItem::Good { pos: 0, buf: good }).unwrap();
-    sink.apply(WorkItem::GapFill {
+    sink.apply(WorkItem::SkipFill {
         pos: 2048,
         len: total - 2048,
     })
