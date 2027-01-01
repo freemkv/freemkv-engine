@@ -566,7 +566,7 @@ fn an_absurd_handler_budget_degrades_instead_of_panicking() {
         let secs = flat_budget_from_value(Some(&v));
         let deadline = handler_deadline(now, secs);
         assert!(
-            deadline >= now,
+            deadline > now,
             "a deadline in the past is not a degradation, it is a different bug"
         );
     }
@@ -690,52 +690,6 @@ fn the_flat_scheduler_finishes_a_range_before_starting_the_next() {
         last_a_t > first_b_t,
         "TIERED: the breadth-first ladder must revisit range A on a later \
              tier, after range B's tier-0 pass (trace: {tiered:?})"
-    );
-}
-
-// Transport failure (status=0xFF, USB-bridge crash) must be recognised
-// and abort the pass rather than being hammered as an ordinary bad
-// sector. Also checks an ordinary read error is NOT misclassified.
-#[test]
-fn transport_failure_is_recognised_for_patch_abort() {
-    use libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE;
-
-    // The exact shape Drive::read surfaces on a bridge crash.
-    let tf = Error::DiscRead {
-        sector: 1_392_314,
-        status: Some(SCSI_STATUS_TRANSPORT_FAILURE),
-        sense: None,
-    };
-    assert!(
-        tf.is_scsi_transport_failure(),
-        "a DiscRead with status=0xFF must classify as a transport failure so \
-             patch aborts the pass"
-    );
-
-    // The raw ScsiError form (e.g. straight from the transport) too.
-    let tf_raw = Error::ScsiError {
-        opcode: 0x28,
-        status: SCSI_STATUS_TRANSPORT_FAILURE,
-        sense: None,
-    };
-    assert!(tf_raw.is_scsi_transport_failure());
-
-    // An ordinary recoverable bad sector (CHECK CONDITION with sense) must
-    // NOT trip the transport-failure abort — it should still be retried /
-    // marked NonTrimmed, not abort the whole pass.
-    let bad_sector = Error::DiscRead {
-        sector: 1_392_314,
-        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
-        sense: Some(libfreemkv::scsi::ScsiSense {
-            sense_key: 0x03,
-            asc: 0x11,
-            ascq: 0x00,
-        }),
-    };
-    assert!(
-        !bad_sector.is_scsi_transport_failure(),
-        "an ordinary bad-sector CHECK CONDITION must not be misclassified as \
-             a transport failure"
     );
 }
 

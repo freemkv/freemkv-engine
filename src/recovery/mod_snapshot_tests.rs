@@ -10,8 +10,8 @@ fn a_snapshot_reports_the_damage_the_mapfile_records() {
     std::fs::create_dir_all(&dir).unwrap();
     let mf = dir.join("snap.map");
 
-    // 200 sectors: 150 good, 50 confirmed unreadable.
-    let total = 200u64 * 2048;
+    // 250 sectors: 150 good, 50 confirmed unreadable, 50 never read.
+    let total = 250u64 * 2048;
     {
         let mut map = mapfile::Mapfile::create(&mf, total, "test").unwrap();
         map.record(0, 150 * 2048, mapfile::SectorStatus::Finished)
@@ -26,7 +26,7 @@ fn a_snapshot_reports_the_damage_the_mapfile_records() {
     title.size_bytes = total;
     title.extents = vec![libfreemkv::disc::Extent {
         start_lba: 0,
-        sector_count: 200,
+        sector_count: 250,
     }];
 
     let snap = progress_snapshot_from_mapfile(

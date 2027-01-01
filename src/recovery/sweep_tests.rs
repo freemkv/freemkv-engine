@@ -317,22 +317,87 @@ fn a_failed_write_does_not_persist_earlier_finished_records() {
     panic!("no attempt stayed inside the mapfile's flush window");
 }
 
+// An in-memory image that runs `then` once, after its first write.
+struct OnFirstWrite<F> {
+    img: MemImage,
+    then: Option<F>,
+}
+
+impl<F: FnOnce() + Send + 'static> std::io::Write for OnFirstWrite<F> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = std::io::Write::write(&mut self.img, buf)?;
+        if let Some(then) = self.then.take() {
+            then();
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<F: FnOnce() + Send + 'static> std::io::Seek for OnFirstWrite<F> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        std::io::Seek::seek(&mut self.img, to)
+    }
+}
+
+impl<F: FnOnce() + Send + 'static> ImageFile for OnFirstWrite<F> {
+    fn sync_all(&mut self) -> std::io::Result<()> {
+        self.img.sync_all()
+    }
+}
+
 // R2's in-loop check: a fill already under way stops when teardown disowns the map.
 #[test]
 fn a_fill_stops_when_disowned_mid_way() {
-    const FILL: u64 = 256 << 20;
     let dir = scratch("disowned-mid");
-    let (mut sink, iso) = sink_over(&dir, 8192);
-    let disown = sink.map.disown_handle();
-    let t = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        disown.disown();
-    });
-    let _ = sink.apply(WorkItem::GapFill { pos: 0, len: FILL });
-    t.join().unwrap();
-    drop(sink);
-    let len = std::fs::metadata(&iso).unwrap().len();
-    assert!(len < FILL, "the fill ran on past the disown ({len} bytes)");
+    let len = 4 * ZERO_CHUNK;
+    let img = MemImage::filled(len, 0xAA);
+    let map = Mapfile::create(&dir.join("out.map"), len as u64, "test").unwrap();
+    let disown = map.disown_handle();
+    let file = OnFirstWrite {
+        img: img.clone(),
+        then: Some(move || disown.disown()),
+    };
+    let (mut sink, _rx) = SweepSink::new(file, map, true);
+    sink.apply(WorkItem::GapFill {
+        pos: 0,
+        len: len as u64,
+    })
+    .unwrap();
+    let written = img.state().written.clone();
+    assert!(written[..ZERO_CHUNK].iter().all(|&b| b == 0));
+    assert!(written[ZERO_CHUNK..].iter().all(|&b| b == 0xAA));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A Stop stops a fill already under way once the drain time is up: nothing is recorded.
+#[test]
+fn a_stop_during_a_fill_ends_it() {
+    let dir = scratch("stop-mid");
+    let len = 4 * ZERO_CHUNK;
+    let img = MemImage::filled(len, 0xAA);
+    let map = Mapfile::create(&dir.join("out.map"), len as u64, "test").unwrap();
+    let halt = Halt::new();
+    let stop = halt.clone();
+    let file = OnFirstWrite {
+        img: img.clone(),
+        then: Some(move || stop.cancel()),
+    };
+    let (mut sink, _rx) = SweepSink::new(file, map, true);
+    sink.stop_on(halt);
+    sink.stop_drain = Duration::ZERO;
+    sink.apply(WorkItem::GapFill {
+        pos: 0,
+        len: len as u64,
+    })
+    .unwrap();
+    assert!(sink.cut_short);
+    assert_eq!(sink.map.stats().bytes_nontried, len as u64);
+    let written = img.state().written.clone();
+    assert!(written[..ZERO_CHUNK].iter().all(|&b| b == 0));
+    assert!(written[ZERO_CHUNK..].iter().all(|&b| b == 0xAA));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -912,12 +977,4 @@ fn a_stopped_consumer_records_nothing_it_did_not_write() {
             .all(|&b| b == 0xAA)
     );
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-// The sweep hands its consumer the stop token and reports a cut-short pass as halted.
-#[test]
-fn the_sweep_wires_the_stop_into_its_consumer() {
-    let src = include_str!("mod.rs");
-    assert!(src.contains("sink.stop_on(lib.clone());"));
-    assert!(src.contains("halt_requested |= summary.cut_short;"));
 }

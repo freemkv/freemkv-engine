@@ -831,3 +831,31 @@ fn damage_before_the_first_snapshot_stays_pending() {
         t
     );
 }
+
+// A Stop at the last read leaves batches queued: a slow consumer drops them and the pass is
+// reported as stopped.
+#[test]
+fn a_stop_at_the_last_read_drops_the_queued_batches() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("queued.iso");
+    let sectors = 40 * 32u32;
+    let d = disc(sectors);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raise = flag.clone();
+    let mut r = reader(sectors, move |lba| {
+        if lba == 39 * 32 {
+            raise.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        None
+    });
+    let mut o = opts(false, true);
+    o.batch_sectors = Some(32);
+    o.halt = Some(flag);
+    sweep::SLOW_CONSUMER.with(|c| c.set(Some((Duration::from_millis(20), Duration::ZERO))));
+    let res = sweep(&d, &mut r, &iso, &o);
+    sweep::SLOW_CONSUMER.with(|c| c.set(None));
+    let res = res.expect("a stop is not an error");
+    assert!(res.halted);
+    assert!(res.bytes_good < 20 * 32 * 2048, "{}", res.bytes_good);
+}

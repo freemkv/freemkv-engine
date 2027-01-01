@@ -1303,6 +1303,10 @@ fn cache_prime_recovers_a_boundary_sector_that_needs_a_warm_channel() {
         "CachePrime must recover the primed boundary sector"
     );
     assert_eq!(sink.got.get(&(15 * SECTOR)).copied(), Some(SECTOR as usize));
+    assert!(
+        !sink.got.contains_key(&(14 * SECTOR)),
+        "a prime outside the bad set is never written"
+    );
 }
 
 /// A source whose every read fails with one fixed, non-read error.
@@ -1579,8 +1583,13 @@ fn timed_out_ignores_the_stall_streak_and_follows_the_deadline() {
     let (h, mut disc) = Harness::build(&[], None, Duration::from_millis(1));
     let mut sink = RecordSink::default();
     let now = h.now_fn();
-    let ctx = ctx!(disc, sink, now);
+    let mut ctx = ctx!(disc, sink, now);
+    ctx.unproductive = UNPRODUCTIVE_YIELD;
     let t0 = (ctx.now)();
+    assert!(
+        ctx.past(t0 + Duration::from_secs(1)),
+        "past honours the streak"
+    );
     assert!(ctx.timed_out(t0), "at the deadline");
     assert!(!ctx.timed_out(t0 + Duration::from_secs(1)), "before it");
 }
@@ -1758,4 +1767,25 @@ fn bisect_returns_to_full_batches_past_a_marginal_sector() {
     .recover(&mut ctx, &mut bad, deadline);
     assert!(bad.is_empty());
     assert!(h.read_count() <= 45, "{} reads", h.read_count());
+}
+
+// Only an unbroken run of wedge senses ends the pass: a good read, or an ordinary bad one,
+// starts the count again.
+#[test]
+fn a_read_that_is_not_a_wedge_resets_the_streak() {
+    for dead in [false, true] {
+        let second: &[u32] = if dead { &[1] } else { &[] };
+        let (h, mut disc) = Harness::build(second, None, Duration::from_millis(1));
+        disc.wedge = [0u32].into_iter().collect();
+        let mut sink = RecordSink::default();
+        let now = h.now_fn();
+        let mut ctx = ctx!(disc, sink, now);
+        let mut buf = [0u8; SECTOR as usize];
+        for (pos, count) in [(0, 15), (SECTOR, 1), (0, 15)] {
+            for _ in 0..count {
+                let hit = read_span(&mut ctx, &mut buf, pos, 1, ReadParams::fast());
+                assert!(!matches!(hit, ReadHit::Transport), "dead={dead}");
+            }
+        }
+    }
 }

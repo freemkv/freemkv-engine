@@ -20,6 +20,7 @@ enum Fault {
 
 struct FaultyReader {
     fault: Fault,
+    hits: usize,
 }
 
 impl libfreemkv::sector::SectorSource for FaultyReader {
@@ -30,6 +31,7 @@ impl libfreemkv::sector::SectorSource for FaultyReader {
         let n = count as usize * SECTOR;
         let hit = lba <= FAIL_LBA && FAIL_LBA < lba + count as u32;
         buf[..n].fill(0xAA);
+        self.hits += usize::from(hit);
         match (&self.fault, hit) {
             (_, false) => Ok(n),
             (Fault::Err(make), true) => Err(make()),
@@ -73,7 +75,7 @@ fn opts(skip_on_error: bool) -> SweepOptions<'static> {
 fn sweep_err(fault: Fault, skip_on_error: bool) -> (Error, std::path::PathBuf, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let iso = tmp.path().join("abort.iso");
-    let mut reader = FaultyReader { fault };
+    let mut reader = FaultyReader { fault, hits: 0 };
     let err = freemkv_engine::sweep(&disc(CAPACITY), &mut reader, &iso, &opts(skip_on_error))
         .expect_err("the failing read must abort the sweep");
     (err, iso, tmp)
@@ -199,6 +201,7 @@ fn patch_with(
     Result<freemkv_engine::PatchOutcome>,
     std::path::PathBuf,
     tempfile::TempDir,
+    usize,
 ) {
     let tmp = tempfile::tempdir().unwrap();
     let iso = tmp.path().join("patch.iso");
@@ -214,10 +217,11 @@ fn patch_with(
     }
     let mut reader = FaultyReader {
         fault: Fault::Err(fault),
+        hits: 0,
     };
     let popts = PatchOptions::for_patch_pass(false, None, None);
     let r = freemkv_engine::patch(&disc(CAPACITY), &mut reader, &iso, &popts);
-    (r, iso, tmp)
+    (r, iso, tmp, reader.hits)
 }
 
 // The failing sector must stay NonTrimmed: never recorded Unreadable (lost)
@@ -243,7 +247,7 @@ fn assert_fail_sector_still_pending(iso: &std::path::Path) {
 // code instead of leaving the range NonTrimmed as if it were unreadable.
 #[test]
 fn a_patch_pass_aborts_on_a_non_read_error() {
-    let (r, iso, _t) = patch_with(|| Error::DecryptFailed);
+    let (r, iso, _t, _) = patch_with(|| Error::DecryptFailed);
     let Err(err) = r else {
         panic!("a decrypt refusal must abort the patch pass");
     };
@@ -255,7 +259,12 @@ fn a_patch_pass_aborts_on_a_non_read_error() {
 // A dead bus during patch must not mark the range bad either.
 #[test]
 fn a_patch_pass_never_marks_a_dead_bus_unreadable() {
-    let faults: [fn() -> Error; 2] = [
+    let faults: [fn() -> Error; 3] = [
+        || Error::ScsiError {
+            opcode: 0x28,
+            status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        },
         || Error::IoError {
             source: std::io::Error::other("ENODEV"),
         },
@@ -264,7 +273,10 @@ fn a_patch_pass_never_marks_a_dead_bus_unreadable() {
         },
     ];
     for fault in faults {
-        let (_r, iso, _t) = patch_with(fault);
+        let (r, iso, _t, hits) = patch_with(fault);
+        let out = r.expect("a dead bus ends the pass, it does not fail it");
+        assert!(out.wedged_exit && !out.halted);
+        assert_eq!(hits, 1, "no read after the fault");
         assert_fail_sector_still_pending(&iso);
     }
 }
@@ -277,6 +289,7 @@ fn copy_and_sweep_refuse_a_zero_capacity_disc() {
     let empty = disc(0);
     let mut reader = FaultyReader {
         fault: Fault::Short,
+        hits: 0,
     };
 
     // A leftover zero-size mapfile must not change the verdict: the capacity

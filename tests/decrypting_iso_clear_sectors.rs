@@ -620,7 +620,10 @@ fn a_multi_cps_sweep_proves_a_file_from_its_first_and_last_units() {
     let mut fx = bd(None);
     fx.encrypt_units(ORPHAN, &SECOND_KEY, true, 0..1);
     fx.encrypt_units(ORPHAN, &SECOND_KEY, true, 9..10);
-    assert_sweeps_to_expected(&fx, &multi_cps_disc(&fx));
+    let d = multi_cps_disc(&fx);
+    let set = keyed(&d, &mut MemDisc::new(&fx.source)).expect("the set resolves");
+    assert!(set.lazy().is_empty(), "keyed up front");
+    assert_sweeps_to_expected(&fx, &d);
 }
 
 /// An FMTS disc still tries its other held BASE keys, so the same file keys.
@@ -631,6 +634,8 @@ fn an_fmts_sweep_proves_an_unplayed_file_with_another_base_key() {
     fx.encrypt_units(ORPHAN, &SECOND_KEY, true, 9..10);
     let mut d = multi_cps_disc(&fx);
     d.format = DiscFormat::Fmts;
+    let set = keyed(&d, &mut MemDisc::new(&fx.source)).expect("the set resolves");
+    assert!(set.lazy().is_empty(), "keyed up front");
     assert_sweeps_to_expected(&fx, &d);
 }
 

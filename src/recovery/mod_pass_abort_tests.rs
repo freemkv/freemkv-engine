@@ -63,3 +63,55 @@ fn a_changed_or_missing_disc_is_not_a_dirty_disc() {
         }
     }
 }
+
+#[test]
+fn a_dead_bus_keeps_its_own_code() {
+    use libfreemkv::error::{E_DEVICE_NOT_FOUND, E_IO_ERROR, E_SCSI_ERROR};
+    let faults = [
+        (
+            Error::ScsiError {
+                opcode: 0x28,
+                status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                sense: None,
+            },
+            E_SCSI_ERROR,
+        ),
+        (
+            Error::IoError {
+                source: std::io::Error::other("ENODEV"),
+            },
+            E_IO_ERROR,
+        ),
+        (
+            Error::DeviceNotFound {
+                path: "/dev/sr0".into(),
+            },
+            E_DEVICE_NOT_FOUND,
+        ),
+    ];
+    for (fault, code) in faults {
+        assert_eq!(classify_pass_abort(fault, 9).code(), code);
+    }
+}
+
+#[test]
+fn a_raw_read_fault_is_anchored_to_its_block() {
+    let sense = Some(libfreemkv::ScsiSense {
+        sense_key: 0x03,
+        asc: 0x11,
+        ascq: 0x05,
+    });
+    let raw = Error::ScsiError {
+        opcode: 0x28,
+        status: 0x02,
+        sense,
+    };
+    match classify_pass_abort(raw, 9) {
+        Error::DiscRead {
+            sector,
+            status,
+            sense: kept,
+        } => assert_eq!((sector, status, kept), (9, Some(0x02), sense)),
+        other => panic!("expected DiscRead, got {other:?}"),
+    }
+}

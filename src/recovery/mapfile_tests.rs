@@ -545,8 +545,7 @@ fn write_to_disk_fsyncs_and_leaves_no_tmp() {
 #[test]
 fn write_to_disk_fsyncs_parent_dir() {
     // Regression: after rename(2), write_to_disk must fsync the parent dir so
-    // the new dirent is durable. Can't observe power loss in a unit test, but
-    // exercise the fsync branch and confirm it neither errors nor corrupts.
+    // the new dirent is durable.
     let dir = tmpfile("write_to_disk_fsyncs_parent_dir");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -554,7 +553,9 @@ fn write_to_disk_fsyncs_parent_dir() {
     let mut mf = Mapfile::create(&p, 1000, "test").unwrap();
     mf.record(0, 400, SectorStatus::Finished).unwrap();
     mf.record(400, 100, SectorStatus::Unreadable).unwrap();
+    SYNCED_DIRS.with(|d| d.borrow_mut().clear());
     mf.write_to_disk().unwrap();
+    SYNCED_DIRS.with(|d| assert_eq!(*d.borrow(), vec![dir.clone()]));
 
     // The directly-called dir fsync helper must be a no-op-on-error,
     // never a panic, even for a nonexistent directory.
@@ -1928,4 +1929,21 @@ fn parse_number_reads_c_integers() {
     }
     let e = parse_number("0xzz").unwrap_err();
     assert_eq!(invalid_kind(&e), Some("hex"));
+}
+
+// A mapfile given by bare name has an empty parent: the current directory is the one synced.
+#[test]
+fn a_relative_mapfile_syncs_the_current_directory_on_save() {
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let file = Remove(PathBuf::from(format!(
+        "fmkv-rel-{}.mapfile",
+        std::process::id()
+    )));
+    Mapfile::create(&file.0, 0x800, "t").unwrap();
+    SYNCED_DIRS.with(|d| assert_eq!(d.borrow().last(), Some(&PathBuf::from("."))));
 }

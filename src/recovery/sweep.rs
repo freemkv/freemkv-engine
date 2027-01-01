@@ -25,6 +25,13 @@ const ZERO_CHUNK: usize = 64 * 1024;
 /// stays NonTried for the resume.
 const STOP_DRAIN: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
+thread_local! {
+    // (delay of each apply, drain time) for sweeps this thread starts.
+    pub(super) static SLOW_CONSUMER: std::cell::Cell<Option<(Duration, Duration)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Producer → Consumer messages. The consumer applies these in FIFO
 /// order; ordering of file writes and mapfile records across items is
 /// preserved.
@@ -118,6 +125,8 @@ pub(super) struct SweepSink<F: ImageFile = libfreemkv::io::WritebackFile> {
     stop_seen: Option<Instant>,
     stop_drain: Duration,
     cut_short: bool,
+    #[cfg(test)]
+    apply_delay: Duration,
 }
 
 impl<F: ImageFile> SweepSink<F> {
@@ -163,7 +172,8 @@ impl<F: ImageFile> SweepSink<F> {
         is_regular: bool,
     ) -> (Self, Receiver<ProgressSnapshot>) {
         let (prog_tx, prog_rx) = sync_channel::<ProgressSnapshot>(1);
-        let sink = SweepSink {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut sink = SweepSink {
             file,
             map,
             is_regular,
@@ -177,7 +187,13 @@ impl<F: ImageFile> SweepSink<F> {
             stop_seen: None,
             stop_drain: STOP_DRAIN,
             cut_short: false,
+            #[cfg(test)]
+            apply_delay: Duration::ZERO,
         };
+        #[cfg(test)]
+        if let Some((delay, drain)) = SLOW_CONSUMER.with(|c| c.get()) {
+            (sink.apply_delay, sink.stop_drain) = (delay, drain);
+        }
         (sink, prog_rx)
     }
 }
@@ -189,6 +205,8 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
     type Output = ConsumerSummary;
 
     fn apply(&mut self, item: WorkItem) -> Result<Flow, Error> {
+        #[cfg(test)]
+        std::thread::sleep(self.apply_delay);
         // Abandoned by teardown: a resumed pass owns the image now.
         if self.map.is_disowned() {
             return Ok(Flow::Stop);

@@ -2641,3 +2641,50 @@ fn a_fully_attempted_map_without_its_image_is_read_again() {
         }
     }
 }
+
+// A finished map and image of `sectors` beside `disc`'s image path.
+fn finished_image(disc: &Disc, iso: &std::path::Path, sectors: u32, done: u32) {
+    let total = sectors as u64 * SEC;
+    let mut map = Mapfile::create(&disc.mapfile_for(iso), total, "test").unwrap();
+    map.record(0, done as u64 * SEC, SectorStatus::Finished)
+        .unwrap();
+    map.flush().unwrap();
+    std::fs::write(iso, vec![0u8; total as usize]).unwrap();
+}
+
+#[test]
+fn a_copy_over_a_smaller_disc_s_map_reads_the_whole_disc() {
+    for multipass in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = tmp.path().join("small.iso");
+        let disc = make_test_disc(200, "SMALLMAP");
+        finished_image(&disc, &iso, 100, 100);
+        let mut reader = RecordingReader { lbas: Vec::new() };
+        let opts = CopyOptions {
+            decrypt: false,
+            multipass,
+            ..Default::default()
+        };
+        let res = freemkv_engine::copy(&disc, &mut reader, &iso, &opts).expect("copy");
+        assert_eq!(res.bytes_good, 200 * SEC);
+        let map = Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
+        assert_eq!(map.total_size(), 200 * SEC);
+        assert_lba_stamped(&std::fs::read(&iso).unwrap(), 0..200);
+    }
+}
+
+#[test]
+fn a_resume_over_a_larger_map_starts_over_at_the_disc_s_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let iso = tmp.path().join("large.iso");
+    let disc = make_test_disc(200, "LARGEMAP");
+    finished_image(&disc, &iso, 300, 100);
+    let mut reader = RecordingReader { lbas: Vec::new() };
+    freemkv_engine::sweep(&disc, &mut reader, &iso, &plain_sweep_opts(true, true))
+        .expect("resume sweep");
+    let map = Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
+    assert_eq!(map.total_size(), 200 * SEC);
+    let img = std::fs::read(&iso).unwrap();
+    assert_eq!(img.len() as u64, 200 * SEC);
+    assert_lba_stamped(&img, 0..200);
+}

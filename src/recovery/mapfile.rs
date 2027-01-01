@@ -47,6 +47,8 @@ const MAX_MAPFILE_ENTRIES: usize = 9 << 20;
 thread_local! {
     // A smaller entry cap for this thread's loads.
     static ENTRY_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    // Every folder this thread's saves synced.
+    static SYNCED_DIRS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn max_entries() -> usize {
@@ -1026,6 +1028,8 @@ impl Mapfile {
         // page cache until synced. Best-effort: unsupported dirs aren't a failure.
         if let Some(parent) = parent_dir(&self.path) {
             libfreemkv::io::fsync::dir(parent);
+            #[cfg(test)]
+            SYNCED_DIRS.with(|d| d.borrow_mut().push(parent.to_path_buf()));
         }
         Ok(())
     }
