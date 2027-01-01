@@ -1539,8 +1539,9 @@ fn a_scoped_multipass_run_patches_its_damage_on_the_next_run() {
         let map = crate::Mapfile::load(&crate::mapfile_path_for(dst)).unwrap();
         (map.scope().is_some(), map.stats().bytes_nontried == 0)
     };
-    for whole_first in [false, true] {
-        let dst = dir.path().join(format!("{whole_first}.iso"));
+    use crate::SectorStatus::{NonTried, NonTrimmed};
+    for (whole_first, clip1) in [(false, NonTried), (true, NonTried), (true, NonTrimmed)] {
+        let dst = dir.path().join(format!("{whole_first}-{clip1:?}.iso"));
         let mut drive = Drive::new(&fx.img.image);
         let p = Plan {
             multipass: true,
@@ -1565,20 +1566,25 @@ fn a_scoped_multipass_run_patches_its_damage_on_the_next_run() {
         drive.set(Damage::Range(at + 3, at + 4));
         let first = pass(&mut drive, (!whole_first).then_some(&staged[..]));
         assert!(first.bytes_pending > 0, "{first:?}");
+        let (s, n) = fx.clip(1);
+        let (pos, len) = (u64::from(s) * 2048, u64::from(n) * 2048);
         if whole_first {
-            // A whole-disc copy stopped before clip 1.
+            // A whole-disc copy that left clip 1 unread, or damaged.
             let path = crate::mapfile_path_for(&dst);
             let mut map = crate::Mapfile::load(&path).unwrap();
-            let (s, n) = fx.clip(1);
-            let (pos, len) = (u64::from(s) * 2048, u64::from(n) * 2048);
-            map.record(pos, len, crate::SectorStatus::NonTried).unwrap();
+            map.record(pos, len, clip1).unwrap();
             map.flush().unwrap();
         }
         drive.set(Damage::None);
         let second = pass(&mut drive, Some(&staged[..]));
         assert_eq!(second.bytes_pending, 0, "{whole_first}: {second:?}");
-        // The scoped map stays scoped; the whole-disc one keeps clip 1 unread.
-        assert_eq!(unread(&dst), (!whole_first, !whole_first), "{whole_first}");
+        // The scoped map stays scoped; the whole-disc one keeps clip 1 as it was.
+        let kept = (!whole_first, !whole_first || clip1 == NonTrimmed);
+        assert_eq!(unread(&dst), kept, "{whole_first} {clip1:?}");
+        if clip1 == NonTrimmed {
+            let map = crate::Mapfile::load(&crate::mapfile_path_for(&dst)).unwrap();
+            assert!(map.is_all(pos, len, NonTrimmed), "clip 1 was read");
+        }
     }
 }
 
@@ -2152,5 +2158,42 @@ fn a_decrypted_image_opens_with_the_scan_of_its_disc() {
     for t in ["t0.mkv", "t1.mkv"] {
         let bytes = |d: &std::path::Path| std::fs::read(d.join(t)).unwrap();
         assert!(bytes(got.path()) == bytes(want.path()), "{t}");
+    }
+}
+
+// A stopped rip's never-read sectors are zeros: no whole-disc output may pass them on.
+#[test]
+fn a_whole_disc_run_from_a_stopped_image_is_refused() {
+    use crate::SectorStatus::{NonTried, NonTrimmed, Unreadable};
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let src = fx.write(dir.path(), "src.iso");
+    let at = u64::from(fx.clip(0).0 + 3) * 2048;
+    for (n, status) in [NonTried, NonTrimmed, Unreadable].into_iter().enumerate() {
+        swept_sidecar(&fx.disc, &src, None);
+        let path = crate::mapfile_path_for(&src);
+        let mut map = crate::Mapfile::load(&path).unwrap();
+        map.record(at, 2048, status).unwrap();
+        map.flush().unwrap();
+        for (scheme, out) in [
+            ("dir", dir.path().join(format!("{n}-tree"))),
+            ("iso", dir.path().join(format!("{n}.iso"))),
+        ] {
+            let p = plan(
+                &format!("iso://{}", src.display()),
+                &format!("{scheme}://{}", out.display()),
+            );
+            let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+            let r = run_with(&p, with(f), &crate::NoopSink);
+            if status == NonTried {
+                assert!(
+                    matches!(r, Err(libfreemkv::Error::ImageScoped { .. })),
+                    "{scheme}: {r:?}"
+                );
+                assert!(!out.exists(), "{scheme}: nothing is written");
+            } else {
+                r.expect("recorded damage does not refuse the image");
+            }
+        }
     }
 }

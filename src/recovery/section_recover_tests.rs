@@ -1789,3 +1789,27 @@ fn a_read_that_is_not_a_wedge_resets_the_streak() {
         }
     }
 }
+
+// Sector 6 comes back as the prime above the dead sector 5: it is not read again.
+#[test]
+fn oscillate_does_not_reread_a_sector_its_prime_recovered() {
+    let (h, disc) = Harness::build(&[5u32], None, Duration::from_millis(1));
+    let mut disc = disc;
+    let mut sink = RecordSink::default();
+    let now = h.now_fn();
+    let mut ctx = ctx!(disc, sink, now);
+    let mut bad = SubRanges::from_section(5 * SECTOR, 3 * SECTOR);
+    let deadline = (ctx.now)() + Duration::from_secs(30);
+
+    let out = Oscillate {
+        params: ReadParams::fast(),
+    }
+    .recover(&mut ctx, &mut bad, deadline);
+
+    assert_eq!(out, HandlerOutcome::Remaining);
+    assert_eq!(bad.ranges(), [(5 * SECTOR, SECTOR)]);
+    assert!(sink.got.contains_key(&(6 * SECTOR)));
+    assert!(sink.got.contains_key(&(7 * SECTOR)));
+    // 4, 5, 6, 5 for the dead sector, then 6 and 7 for the last one.
+    assert_eq!(h.read_count(), 6);
+}

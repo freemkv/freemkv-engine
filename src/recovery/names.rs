@@ -441,6 +441,10 @@ fn commit_undo(undo: &Path) -> io::Result<()> {
 }
 
 fn remove_undo(undo: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_REMOVE.with(|f| f.get()) {
+        return Err(io::Error::other("remove"));
+    }
     match std::fs::remove_file(undo) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => sync_parent(undo),
@@ -466,6 +470,8 @@ fn rollback(path: &Path, records: &[Record]) -> io::Result<()> {
 thread_local! {
     // Fails `restore` on this thread.
     static FAIL_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Fails `remove_undo` on this thread.
+    static FAIL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn restore(path: &Path, records: &[&Record]) -> io::Result<()> {

@@ -121,3 +121,32 @@ fn a_corrupt_mapfile_reports_an_extentless_title_s_whole_size() {
     title.size_bytes = 123 * SECTOR;
     assert_eq!(bytes_bad_in_title_from_mapfile(&p, &title), 123 * SECTOR);
 }
+
+// With no extents to place the damage in, all of it may be the title's.
+#[test]
+fn an_extentless_title_counts_the_recorded_damage_up_to_its_size() {
+    let d = tmpdir("extentless");
+    let p = d.join("extentless.mapfile");
+    let mut mf = Mapfile::create(&p, 200 * SECTOR, "test").unwrap();
+    mf.record(0, 100 * SECTOR, SectorStatus::Finished).unwrap();
+    mf.record(100 * SECTOR, 10 * SECTOR, SectorStatus::Unreadable)
+        .unwrap();
+    mf.flush().unwrap();
+
+    let bad = |size: u64| {
+        let mut title = libfreemkv::DiscTitle::empty();
+        title.size_bytes = size;
+        bytes_bad_in_title_from_mapfile(&p, &title)
+    };
+    assert_eq!(bad(123 * SECTOR), 100 * SECTOR);
+    assert_eq!(bad(50 * SECTOR), 50 * SECTOR);
+    assert_eq!(bad(0), 100 * SECTOR);
+
+    mf.set_scope(vec![(0, 110 * SECTOR)]);
+    mf.flush().unwrap();
+    assert_eq!(bad(123 * SECTOR), 10 * SECTOR);
+
+    mf.record(0, 200 * SECTOR, SectorStatus::Finished).unwrap();
+    mf.flush().unwrap();
+    assert_eq!(bad(123 * SECTOR), 0);
+}

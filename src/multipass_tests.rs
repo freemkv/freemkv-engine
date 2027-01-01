@@ -3445,7 +3445,7 @@ fn a_stop_that_lands_as_the_last_pass_ends_is_a_halted_result() {
 }
 
 // First pass-1 start the recovery reports, for a run over `prior` map progress.
-fn first_pass_start_good(resume_sweep: Option<bool>) -> u64 {
+fn first_pass_start_good(resume_sweep: Option<bool>, stamped: bool) -> u64 {
     #[derive(Default)]
     struct Starts(std::sync::Mutex<Vec<(u32, u64)>>);
     impl Sink for Starts {
@@ -3467,7 +3467,9 @@ fn first_pass_start_good(resume_sweep: Option<bool>) -> u64 {
     std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
     {
         let mut map = Mapfile::create(&disc.mapfile_for(&iso), total, "t").unwrap();
-        map.set_raw(true);
+        if stamped {
+            map.set_raw(true);
+        }
         map.record(0, total / 2, crate::SectorStatus::Finished)
             .unwrap();
         map.flush().unwrap();
@@ -3488,8 +3490,15 @@ fn first_pass_start_good(resume_sweep: Option<bool>) -> u64 {
 
 #[test]
 fn the_sweep_start_reports_the_progress_it_resumes_from_only_when_resuming() {
-    assert_eq!(first_pass_start_good(None), 128 * 2048);
-    assert_eq!(first_pass_start_good(Some(false)), 0);
+    assert_eq!(first_pass_start_good(None, true), 128 * 2048);
+    assert_eq!(first_pass_start_good(Some(false), true), 0);
+}
+
+// The sweep also resumes a map naming no mode, when told to; by default it does not.
+#[test]
+fn the_sweep_start_reports_an_unstamped_map_it_resumes() {
+    assert_eq!(first_pass_start_good(Some(true), false), 128 * 2048);
+    assert_eq!(first_pass_start_good(None, false), 0);
 }
 
 struct TransportDown {
@@ -4126,4 +4135,86 @@ fn a_resumed_multipass_rip_does_not_re_read_what_a_cut_image_holds() {
     assert_eq!(img.len() as u64, total);
     assert!(img[..2048 * 2048].iter().all(|&b| b == 0x5A));
     assert!(img[2048 * 2048..].iter().all(|&b| b == 0xB7));
+}
+
+// A finish-policy run on a CSS disc whose drive fails with `error` once a retry pass starts:
+// its decrypting reader reads the UDF as that pass is set up.
+fn setup_fault_run(
+    after_wedge: AfterWedge,
+    error: fn() -> libfreemkv::Error,
+    tag: &str,
+) -> (MultipassResult, u32, MapStats) {
+    let (_dir, iso) = scratch_iso(tag);
+    let disc = libfreemkv::Disc {
+        format: libfreemkv::DiscFormat::Dvd,
+        content_format: libfreemkv::ContentFormat::DvdPs,
+        encrypted: true,
+        css: Some(libfreemkv::css::CssState {
+            title_key: [0x11, 0x22, 0x33, 0x44, 0x55],
+            crack_span: None,
+        }),
+        ..whole_disc()
+    };
+    let mut host = PatchBreaker {
+        inner: never_healing_reader(),
+        patching: false,
+        error,
+    };
+    let job = Job {
+        raw: false,
+        ..raw_job(&iso)
+    };
+    let opts = MultipassOpts {
+        max_passes: 3,
+        on_patch_failure: OnPatchFailure::Finish,
+        after_wedge,
+        ..Default::default()
+    };
+    let log = EventLog::default();
+    let op = libfreemkv::Halt::new();
+    let halt = crate::EngineHalt::new(&op, None);
+    let r = recover(&disc, &mut host, &iso, &job, &opts, None, &log, &halt)
+        .expect("Finish reports a result");
+    let failed = log.patch_failed.load(std::sync::atomic::Ordering::SeqCst);
+    let stats = Mapfile::load(&disc.mapfile_for(&iso)).unwrap().stats();
+    (r, failed, stats)
+}
+
+fn dead_bus() -> libfreemkv::Error {
+    libfreemkv::Error::ScsiError {
+        opcode: libfreemkv::scsi::SCSI_READ_10,
+        status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+        sense: None,
+    }
+}
+
+fn no_disc() -> libfreemkv::Error {
+    libfreemkv::Error::ScsiError {
+        opcode: libfreemkv::scsi::SCSI_READ_10,
+        status: libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION,
+        sense: Some(libfreemkv::scsi::ScsiSense {
+            sense_key: libfreemkv::scsi::SENSE_KEY_NOT_READY,
+            asc: 0x3A,
+            ascq: 0,
+        }),
+    }
+}
+
+#[test]
+fn a_dead_bus_as_a_patch_pass_starts_ends_the_run_wedged() {
+    for (error, tag) in [
+        (dead_bus as fn() -> libfreemkv::Error, "setup-dead-bus"),
+        (no_disc, "setup-no-disc"),
+    ] {
+        let (r, failed, stats) = setup_fault_run(AfterWedge::Stop, error, tag);
+        assert!(
+            r.wedged && !r.aborted_for_loss && !r.complete,
+            "{tag}: {r:?}"
+        );
+        assert_eq!(r.passes, 1, "{tag}");
+        assert!(r.pending_bytes > 0, "{tag}: {r:?}");
+        assert_eq!(failed, 1, "{tag}");
+        assert_eq!(stats.bytes_unreadable, 0, "{tag}");
+        assert!(stats.bytes_retryable > 0, "{tag}");
+    }
 }

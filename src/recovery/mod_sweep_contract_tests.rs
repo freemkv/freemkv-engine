@@ -859,3 +859,15 @@ fn a_stop_at_the_last_read_drops_the_queued_batches() {
     assert!(res.halted);
     assert!(res.bytes_good < 20 * 32 * 2048, "{}", res.bytes_good);
 }
+
+#[test]
+fn a_scoped_resume_of_a_whole_disc_map_with_only_damage_leaves_it_whole() {
+    let scope = scope_after(
+        |m, total| {
+            m.record(0, total / 4, mapfile::SectorStatus::NonTrimmed)
+                .unwrap()
+        },
+        true,
+    );
+    assert_eq!(scope, None);
+}

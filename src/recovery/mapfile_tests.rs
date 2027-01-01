@@ -1947,3 +1947,53 @@ fn a_relative_mapfile_syncs_the_current_directory_on_save() {
     Mapfile::create(&file.0, 0x800, "t").unwrap();
     SYNCED_DIRS.with(|d| assert_eq!(d.borrow().last(), Some(&PathBuf::from("."))));
 }
+
+#[test]
+fn the_gaps_between_entries_count_against_the_cap() {
+    ENTRY_CAP.with(|c| c.set(Some(4)));
+    let r = load_text("gapcap", "0x0 0x800 +\n0x1000 0x800 +\n0x2000 0x800 +\n");
+    ENTRY_CAP.with(|c| c.set(None));
+    let e = r.expect_err("three entries and two gaps are over a cap of four");
+    assert_eq!(invalid_kind(&e), Some("too_large"));
+}
+
+#[test]
+fn a_scope_with_too_many_ranges_is_refused() {
+    ENTRY_CAP.with(|c| c.set(Some(2)));
+    let over = load_text(
+        "scopecap3",
+        "# freemkv-scope: 0x0+0x800,0x1000+0x800,0x2000+0x800\n0x0 0x3000 ?\n",
+    );
+    ENTRY_CAP.with(|c| c.set(Some(3)));
+    let at = load_text(
+        "scopecap2",
+        "# freemkv-scope: 0x0+0x800,0x1000+0x800\n0x0 0x3000 ?\n",
+    );
+    ENTRY_CAP.with(|c| c.set(None));
+    let e = over.expect_err("three scope ranges are over a cap of two");
+    assert_eq!(invalid_kind(&e), Some("too_large"));
+    at.expect("two ranges and one run are within a cap of three");
+}
+
+// A map that loads must still be one after our own writer saves it.
+#[test]
+fn the_largest_map_that_loads_can_be_saved_and_loaded() {
+    let p = tmpfile("largest");
+    let total = 128u64 << 30;
+    let mut mf = Mapfile::create(&p, total, "t").unwrap();
+    mf.record(total - 4096, 2048, SectorStatus::Finished)
+        .unwrap();
+    mf.flush().unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    let _ = std::fs::remove_file(&p);
+    let longest = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.len() + 1)
+        .max()
+        .unwrap();
+    assert!(
+        longest as u64 * max_entries() as u64 + 4096 <= MAX_MAPFILE_BYTES,
+        "{longest} bytes a line"
+    );
+}

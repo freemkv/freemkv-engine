@@ -1189,3 +1189,28 @@ fn a_failed_rollback_does_not_hide_the_rename_s_error() {
     assert!(text.contains("write EIO"), "{text}");
     assert!(names_undo_path(&iso).exists(), "the undo is kept");
 }
+
+// The image was resized since the undo was written, so nothing is restored or owed.
+#[test]
+fn a_dropped_undo_that_cannot_be_deleted_owes_no_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("d.iso");
+    std::fs::write(&iso, vec![7u8; 4096]).unwrap();
+    let record = super::Record {
+        lba: 0,
+        fill: false,
+        status: SectorStatus::Finished,
+        planned: Box::new([1; 2048]),
+        bytes: Box::new([2; 2048]),
+    };
+    let undo = names_undo_path(&iso);
+    super::write_undo(&undo, 2048, &[record]).unwrap();
+
+    super::FAIL_REMOVE.with(|f| f.set(true));
+    let settled = super::settle_names_undo(&iso);
+    super::FAIL_REMOVE.with(|f| f.set(false));
+
+    assert_eq!(settled, Settled::Done);
+    assert!(undo.exists(), "the undo could not be deleted");
+    assert_eq!(std::fs::read(&iso).unwrap(), vec![7u8; 4096]);
+}
