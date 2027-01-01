@@ -2688,3 +2688,32 @@ fn a_resume_over_a_larger_map_starts_over_at_the_disc_s_size() {
     assert_eq!(img.len() as u64, 200 * SEC);
     assert_lba_stamped(&img, 0..200);
 }
+
+// A cut image whose map still has a NonTried tail, as an interrupted repair leaves it: what the
+// image holds is kept and only the rest is read.
+#[test]
+fn a_cut_image_with_an_unread_tail_keeps_what_it_holds() {
+    for multipass in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = tmp.path().join("cut.iso");
+        let disc = make_test_disc(200, "CUTTAIL");
+        let mut map = Mapfile::create(&disc.mapfile_for(&iso), 200 * SEC, "test").unwrap();
+        map.record(0, 150 * SEC, SectorStatus::Finished).unwrap();
+        map.flush().unwrap();
+        drop(map);
+        std::fs::write(&iso, vec![0x5Au8; 100 * 2048]).unwrap();
+        let mut reader = RecordingReader { lbas: Vec::new() };
+        let opts = CopyOptions {
+            decrypt: false,
+            multipass,
+            ..Default::default()
+        };
+        let res = freemkv_engine::copy(&disc, &mut reader, &iso, &opts).expect("copy");
+        assert_eq!(res.bytes_good, 200 * SEC);
+        assert!(reader.lbas.iter().all(|&l| l >= 100), "{multipass}");
+        let img = std::fs::read(&iso).unwrap();
+        assert_eq!(img.len() as u64, 200 * SEC);
+        assert!(img[..100 * 2048].iter().all(|&b| b == 0x5A), "{multipass}");
+        assert_lba_stamped(&img, 100..200);
+    }
+}

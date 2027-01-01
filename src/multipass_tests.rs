@@ -4070,3 +4070,60 @@ fn an_abort_on_the_timed_loss_says_so_beside_a_title_that_cannot_be_timed() {
         sink.logs.lock().unwrap()
     );
 }
+
+// A resumed multipass rip over an image shorter than its map reads only what the image lost.
+#[test]
+fn a_resumed_multipass_rip_does_not_re_read_what_a_cut_image_holds() {
+    struct Recording {
+        lbas: Vec<u32>,
+    }
+    impl libfreemkv::SectorSource for Recording {
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            _recovery: bool,
+        ) -> libfreemkv::Result<usize> {
+            self.lbas.extend(lba..lba + u32::from(count));
+            let n = usize::from(count) * 2048;
+            buf[..n].fill(0xB7);
+            Ok(n)
+        }
+        fn capacity_sectors(&self) -> u32 {
+            4096
+        }
+    }
+    let (_dir, iso) = scratch_iso("cut-resume");
+    let disc = test_disc(4096, vec![]);
+    let total = 4096u64 * 2048;
+    let mut map =
+        crate::recovery::mapfile::Mapfile::create(&disc.mapfile_for(&iso), total, "vTEST").unwrap();
+    map.record(0, total, crate::recovery::mapfile::SectorStatus::Finished)
+        .unwrap();
+    map.flush().unwrap();
+    drop(map);
+    std::fs::write(&iso, vec![0x5Au8; 2048 * 2048]).unwrap();
+    let mut reader = Recording { lbas: Vec::new() };
+    let opts = MultipassOpts {
+        max_passes: 2,
+        resume_sweep: Some(true),
+        is_iso_output: true,
+        ..Default::default()
+    };
+    let r = multipass_rip(
+        &disc,
+        &mut reader,
+        &iso,
+        &raw_job(&iso),
+        &opts,
+        &crate::sink::NoopSink,
+    )
+    .expect("a resumed rip");
+    assert!(r.complete, "{r:?}");
+    assert!(reader.lbas.iter().all(|&l| l >= 2048));
+    let img = std::fs::read(&iso).unwrap();
+    assert_eq!(img.len() as u64, total);
+    assert!(img[..2048 * 2048].iter().all(|&b| b == 0x5A));
+    assert!(img[2048 * 2048..].iter().all(|&b| b == 0xB7));
+}
