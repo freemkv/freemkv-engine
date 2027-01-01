@@ -578,6 +578,29 @@ pub fn canonical_language_code(tag: &str) -> Option<String> {
         .map(|l| l.to_639_3().to_string())
 }
 
+// Whether a main audio track of `title` that `kept` holds is in `asked`, or tagged just so (a
+// private code): the tracks the library picks an asked default from.
+pub(crate) fn has_main_audio_in(
+    title: &libfreemkv::DiscTitle,
+    kept: &PidFilter,
+    asked: &str,
+) -> bool {
+    let want = normalize_lang(asked);
+    title
+        .audio_streams()
+        .filter(|a| !a.secondary && a.purpose == libfreemkv::LabelPurpose::Normal)
+        .filter(|a| !matches!(kept, PidFilter::Only(pids) if !pids.contains(&a.pid)))
+        .any(|a| {
+            a.language
+                .as_str()
+                .trim()
+                .eq_ignore_ascii_case(asked.trim())
+                || want
+                    .zip(stream_lang(a.language.as_str()))
+                    .is_some_and(|(w, l)| same_language(w, l))
+        })
+}
+
 // Canonicalize an optional language tag for libfreemkv, preserving non-empty unrecognized
 // codes as passthrough while dropping empty or undetermined (`"und"`) tags.
 pub(crate) fn canonical_or_raw(tag: Option<&str>) -> Option<String> {

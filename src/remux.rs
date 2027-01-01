@@ -589,6 +589,12 @@ fn remux_opening(
     let (opened, idx, keys) = halt.linked(open)?;
     let title = &opened.disc.titles[idx];
     let selection = title_selection(title, &job.streams, sink)?;
+    crate::plan::warn_default_language(
+        job.default_audio_language.as_deref(),
+        title,
+        &selection,
+        sink,
+    );
     let mut options = mux_options(false);
     options.default_audio_language =
         crate::streams::canonical_or_raw(job.default_audio_language.as_deref());

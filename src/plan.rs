@@ -905,11 +905,15 @@ fn title(
         events,
     };
     let opts = |idx: usize, title: Option<&libfreemkv::DiscTitle>| {
+        let kept = selection(plan, &topts, title, sink)?;
+        if let Some(title) = title {
+            warn_default_language(topts.default_audio_language.as_deref(), title, &kept, sink);
+        }
         Ok::<_, libfreemkv::Error>(libfreemkv::MuxOptions {
             skip_errors: topts.skip_errors,
             batch_sectors: topts.batch_sectors,
             raw: plan.raw,
-            selection: selection(plan, &topts, title, sink)?,
+            selection: kept,
             title_index: idx,
             default_audio_language: crate::streams::canonical_or_raw(
                 topts.default_audio_language.as_deref(),
@@ -1207,6 +1211,25 @@ fn title_index(plan: &Plan, disc: Option<&libfreemkv::Disc>) -> crate::Result<us
             url: plan.dest.clone(),
         }),
     }
+}
+
+// Says when `asked` makes no audio track of `title` the default: the disc's default stays.
+pub(crate) fn warn_default_language(
+    asked: Option<&str>,
+    title: &libfreemkv::DiscTitle,
+    kept: &libfreemkv::StreamSelection,
+    sink: &dyn Sink,
+) {
+    let Some(asked) = asked.filter(|&a| crate::streams::canonical_or_raw(Some(a)).is_some()) else {
+        return;
+    };
+    if title.audio_streams().next().is_none()
+        || crate::streams::has_main_audio_in(title, &kept.audio, asked)
+    {
+        return;
+    }
+    let line = format!("no main audio track in {asked:?}: the disc's default stays");
+    sink.log(crate::Level::Warn, &crate::mux::log_safe(&line));
 }
 
 // The PIDs a title run keeps: the front end's, else `plan.streams` against the scanned
