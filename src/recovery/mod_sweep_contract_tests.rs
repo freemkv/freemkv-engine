@@ -1790,3 +1790,23 @@ fn a_stop_ends_a_copy_that_has_nothing_to_read() {
         }
     }
 }
+
+// Nothing is left to read and the disc's descriptor does not read: the pass writes nothing into
+// the image, and whose the bytes past the disc's end are was not shown.
+#[test]
+fn a_sweep_with_nothing_to_read_keeps_the_excess_it_cannot_check() {
+    let dead: Before = Box::new(|lba, _| {
+        (lba == 16).then_some(Error::DiscRead {
+            sector: 16,
+            status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+            sense: Some(libfreemkv::scsi::ScsiSense {
+                sense_key: 0x03,
+                asc: 0x11,
+                ascq: 0x00,
+            }),
+        })
+    });
+    let (res, after, image) = resume_labelled(8202, 8192, b'A', dead);
+    res.expect("nothing to read");
+    assert!(after == image, "the excess was cut");
+}
