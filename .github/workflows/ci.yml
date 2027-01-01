@@ -265,8 +265,10 @@ jobs:
       # shell, so checking it needs these pkg-config dev headers.
       - name: Install GTK4 + libadwaita development headers (for freemkv)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev build-essential
+          # Some self-hosted runners are root containers without sudo.
+          sudo=$(command -v sudo || true)
+          $sudo apt-get update
+          $sudo apt-get install -y libgtk-4-dev libadwaita-1-dev build-essential
       # The consumer (freemkv) tracks a higher MSRV than the engine —
       # the binaries always float to the highest supported Rust. Build them on
       # `stable` so this job satisfies that floor; the engine's own lower MSRV
