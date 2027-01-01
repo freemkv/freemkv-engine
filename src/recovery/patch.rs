@@ -450,11 +450,9 @@ pub(super) fn report_patch_progress(
     let Some(reporter) = opts.progress else {
         return halt.is_cancelled();
     };
-    // Both figures come from the snapshot, derived over the COMPLETE damage set.
-    // They used to be computed from a range list capped at 8192 entries, which
-    // silently under-reported at-risk bytes on a disc fragmented past that cap.
-    // The drilldown (located ranges, at-risk movie time) is the sink's too, so the client renders
-    // it verbatim and never reads the mapfile.
+    // The figures and the drilldown come from the snapshot, derived over the COMPLETE damage set
+    // (a range list capped at 8192 entries under-reported a fragmented disc), so the client
+    // renders them verbatim and never reads the mapfile.
     let (s, damage, still_bad_work) = {
         let g = lock_snapshot(shared);
         (
