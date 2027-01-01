@@ -606,9 +606,9 @@ pub(crate) fn normalize_lang(tag: &str) -> Option<Language> {
             // about the language.
             let locale = lower.split(['.', '@']).next()?;
             match locale.split_once(['-', '_']) {
-                Some((base, rest)) => {
-                    code_lang(base).filter(|&language| is_locale_suffix(language, rest))
-                }
+                Some((base, rest)) => code_lang(base)
+                    .filter(|&language| is_locale_suffix(language, rest))
+                    .map(|language| extended_language(language, rest).unwrap_or(language)),
                 // No territory: "eo.UTF-8", "sr@latin".
                 None => code_lang(locale),
             }
@@ -656,6 +656,14 @@ const LETTER_VARIANTS: &[&str] = &[
 
 // The languages whose tag an extended language subtag may follow ("zh-yue"), as ISO 639-3.
 const EXTLANG_PREFIXES: [&str; 7] = ["ara", "kok", "lav", "msa", "swa", "uzb", "zho"];
+
+// The specific language an extended subtag names ("zh-yue" is Cantonese, RFC 5646 §4.5), when
+// a track of the general one still matches it. Any other ("ar-arz") stays the general language.
+fn extended_language(language: Language, rest: &str) -> Option<Language> {
+    let subtag = rest.split(['-', '_']).next()?;
+    Language::from_639_3(subtag)
+        .filter(|&specific| general_language(specific) == Some(language.to_639_3()))
+}
 
 // Whether `rest` is what RFC 5646 §2.1 lets follow `language`: an extended language, a script,
 // a region, variants, then an extension or private use part after a one-character subtag.
