@@ -1071,6 +1071,11 @@ fn query_variants(label: &str) -> Vec<String> {
     peeled_variants(label, false)
 }
 
+// A token without the punctuation around it: "(3-D)" is "3-D".
+fn bare(tok: &str) -> &str {
+    tok.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
 // [`query_variants`]; `sure`: only those whose peeled tokens are certainly not title words.
 fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
     // Peeling stops at this many queries. The last step may add two (a title with its season
@@ -1086,7 +1091,7 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
     // "3-D" is two tokens here. Only with its hyphen: "IRON_MAN_3_D" may be part 3.
     let hyphen_3d = label
         .split(|c: char| c == '_' || c.is_whitespace())
-        .any(|word| word.eq_ignore_ascii_case("3-d"));
+        .any(|word| bare(word).eq_ignore_ascii_case("3-d"));
     let is_junk = |tok: &str| match sure && caps_label {
         true => is_known_junk(tok),
         false => is_trailing_junk(tok),
@@ -1139,8 +1144,10 @@ fn peeled_variants(label: &str, sure: bool) -> Vec<String> {
         }
         let titles_own =
             sure && starts_with_title_number(last) && !is_edition_number(last, toks.get(kept));
-        let is_3d =
-            hyphen_3d && kept > 2 && toks[kept - 2] == "3" && last.eq_ignore_ascii_case("d");
+        let is_3d = hyphen_3d
+            && kept > 2
+            && bare(toks[kept - 2]) == "3"
+            && bare(last).eq_ignore_ascii_case("d");
         if kept == 1
             || titles_own
             || !(is_3d || is_junk(last))
