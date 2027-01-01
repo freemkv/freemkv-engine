@@ -689,9 +689,9 @@ pub(crate) fn raw_reader(src: &ImageSource) -> crate::Result<Box<dyn libfreemkv:
     })
 }
 
-// KU §3.2: a pre-scanned disc must be this image's: capacity equal, and the disc hash equal
-// ("checked when the image's `Unit_Key_RO.inf` is readable"). A key file the sidecar marks
-// unread is left to the §4.4 identity, if the sidecar identifies the disc; else refused.
+// KU §3.2: a pre-scanned disc must be this image's: capacity equal, and its disc hash that of
+// a key file in the image. A key file the sidecar marks unread is left to the §4.4 identity,
+// if the sidecar identifies the disc; else refused.
 fn check_prescanned(
     disc: &libfreemkv::Disc,
     reader: &mut dyn libfreemkv::SectorSource,
@@ -714,27 +714,31 @@ fn check_prescanned(
     // "a different disc"; a key file the image does not hold (or zeroed metadata) is.
     let fs = not_os_error(libfreemkv::read_filesystem(reader))?;
     let unread = key_file_unread(sidecar, fs.as_ref(), reader)?;
-    let image_hash = match fs {
-        Some(fs) if !unread => {
-            let inf = not_os_error(fs.read_file(reader, KEY_FILE))?;
-            let hash = |inf: Vec<u8>| {
-                libfreemkv::aacs::inf::disc_hash_hex(&libfreemkv::aacs::inf::disc_hash(&inf))
+    // Any key file with the scan's hash is this disc's: which one it hashed depends on the
+    // disc (an HD DVD's playlist, an unreadable primary).
+    let (mut checked, mut named) = (false, false);
+    if let (Some(fs), Some(want)) = (&fs, &disc_hash) {
+        for path in key_files(fs) {
+            let Some(data) = not_os_error(fs.read_file(reader, &path))? else {
+                continue;
             };
-            inf.map(|inf| norm(&hash(inf)))
+            checked = true;
+            let hash = libfreemkv::aacs::inf::disc_hash(&data);
+            if norm(&libfreemkv::aacs::inf::disc_hash_hex(&hash)) == *want {
+                named = true;
+                break;
+            }
         }
-        _ => None,
-    };
-    let hash_ok = match (&image_hash, &disc_hash) {
-        (Some(i), Some(d)) => i == d,
-        (None, Some(_)) => unread && sidecar.is_some_and(|m| identifies(m, vid_in_hand, proven)),
-        (_, None) => true,
-    };
+    }
+    let hash_ok = disc_hash.is_none()
+        || named
+        || (unread && sidecar.is_some_and(|m| identifies(m, vid_in_hand, proven)));
     if have != disc.capacity_sectors || !hash_ok {
         tracing::warn!(
             target: "freemkv::keys",
             image_sectors = have,
             disc_sectors = disc.capacity_sectors,
-            hash_checked = image_hash.is_some(),
+            hash_checked = checked,
             "the image is not the pre-scanned disc's"
         );
         return Err(Error::MapfileInvalid {
@@ -753,7 +757,27 @@ fn identifies(map: &Mapfile, vid_in_hand: Option<[u8; 32]>, proven: &[[u8; 8]]) 
         || legacy.iter().any(|f| proven.contains(f))
 }
 
-const KEY_FILE: &str = "/AACS/Unit_Key_RO.inf";
+// Every file the scan may have hashed: the BD/UHD key file and its copies, in `AACS` or the
+// `SCAA` a decrypted image has instead, then an HD DVD's `VTKF*.AACS` in any root folder.
+fn key_files(fs: &libfreemkv::UdfFs) -> Vec<String> {
+    use libfreemkv::aacs as a;
+    let fixed = [
+        a::PATH_UNIT_KEY_RO,
+        a::PATH_UNIT_KEY_RO_DECRYPTED,
+        a::PATH_UNIT_KEY_RO_DUPLICATE,
+    ];
+    let mut files: Vec<String> = fixed.iter().map(|p| p.to_string()).collect();
+    files.extend(fixed.iter().map(|p| p.replacen("/AACS/", "/SCAA/", 1)));
+    for dir in fs.root.entries.iter().filter(|e| e.is_dir) {
+        for file in dir.entries.iter().filter(|e| !e.is_dir) {
+            let name = file.name.to_ascii_uppercase();
+            if name.starts_with("VTKF") && name.ends_with(".AACS") {
+                files.push(format!("/{}/{}", dir.name, file.name));
+            }
+        }
+    }
+    files
+}
 
 // `Ok(None)` for a read that failed on the image's contents; an OS error stays an error.
 fn not_os_error<T>(r: crate::Result<T>) -> crate::Result<Option<T>> {
@@ -764,8 +788,8 @@ fn not_os_error<T>(r: crate::Result<T>) -> crate::Result<Option<T>> {
     }
 }
 
-// Whether the sidecar marks any sector of `/AACS/Unit_Key_RO.inf` not read (a sweep zero-
-// fills those). If the UDF cannot locate the file, only when the sidecar marks any sector so.
+// Whether the sidecar marks any sector of a key file not read (a sweep zero-fills those): the
+// first BD/UHD key file present, or any `VTKF`. If the UDF locates none, any sector so marked.
 fn key_file_unread(
     map: Option<&Mapfile>,
     fs: Option<&libfreemkv::UdfFs>,
@@ -776,18 +800,27 @@ fn key_file_unread(
         return Ok(false);
     };
     let unread = map.ranges_with(&[S::NonTried, S::NonTrimmed, S::NonScraped, S::Unreadable]);
-    let extents = match fs {
-        Some(fs) => not_os_error(fs.file_extents(reader, KEY_FILE))?,
-        None => None,
-    };
-    let Some(extents) = extents else {
-        return Ok(!unread.is_empty());
-    };
-    let file: Vec<(u64, u64)> = extents
-        .iter()
-        .map(|&(s, n)| (s as u64 * 2048, n as u64 * 2048))
-        .collect();
-    Ok(!crate::recovery::mapfile::intersect(&unread, &file).is_empty())
+    let mut located = false;
+    if let Some(fs) = fs {
+        for path in key_files(fs) {
+            let Some(extents) = not_os_error(fs.file_extents(reader, &path))? else {
+                continue;
+            };
+            located = true;
+            let file: Vec<(u64, u64)> = extents
+                .iter()
+                .map(|&(s, n)| (s as u64 * 2048, n as u64 * 2048))
+                .collect();
+            if !crate::recovery::mapfile::intersect(&unread, &file).is_empty() {
+                return Ok(true);
+            }
+            // A BD/UHD key file read whole decides: its other copies hold the same bytes.
+            if !path.to_ascii_uppercase().ends_with(".AACS") {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(!located && !unread.is_empty())
 }
 
 // The image's sidecar mapfile, read-only. Absent is no identity; an unparseable one is
