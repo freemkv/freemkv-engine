@@ -206,8 +206,13 @@ fn raw(
     let r = match session.scsi_execute(cdb, dir, &mut buf, 5_000) {
         Ok(r) => r,
         Err(e) => {
-            // A transport fault, not a refusal: say so, or the capture reads as complete.
-            tracing::warn!(target: "freemkv::engine", "drive capture: CDB {:02x} failed: {e}", cdb[0]);
+            // A drive without this buffer refuses it. Anything else may have cut the capture
+            // short: say so.
+            if e.scsi_sense().is_some_and(|s| s.is_illegal_request()) {
+                tracing::debug!(target: "freemkv::engine", "drive capture: CDB {:02x} refused: {e}", cdb[0]);
+            } else {
+                tracing::warn!(target: "freemkv::engine", "drive capture: CDB {:02x} failed: {e}", cdb[0]);
+            }
             return None;
         }
     };
