@@ -4,31 +4,24 @@ use super::*;
 // pin the two questions each used to ask via disagreeing hand-written
 // comparisons (copy: equality, sweep: "shorter than", patch: nothing).
 #[test]
-fn image_state_answers_intact_and_short_separately() {
+fn only_an_image_shorter_than_its_map_is_short() {
     let exact = ImageState {
         len: 4096,
         want: 4096,
     };
-    assert!(exact.is_intact());
     assert!(!exact.is_short(), "the right length is not short");
 
     let short = ImageState {
         len: 2048,
         want: 4096,
     };
-    assert!(!short.is_intact());
     assert!(short.is_short(), "this is the case that invents good data");
 
-    // A LONGER file is not the image this mapfile describes either, so it
-    // is not intact — but it is not the dangerous case, so not short.
+    // A longer file holds all its map describes; only a shorter one would invent good data.
     let long = ImageState {
         len: 8192,
         want: 4096,
     };
-    assert!(
-        !long.is_intact(),
-        "a longer file is not this mapfile's image"
-    );
     assert!(!long.is_short());
 }
 
@@ -57,7 +50,7 @@ fn image_state_measures_the_file_on_disk() {
     std::fs::write(&f, vec![0u8; 2048]).unwrap();
 
     assert!(image_state(&f, 4096).unwrap().is_short());
-    assert!(image_state(&f, 2048).unwrap().is_intact());
+    assert!(!image_state(&f, 2048).unwrap().is_short());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

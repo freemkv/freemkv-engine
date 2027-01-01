@@ -139,8 +139,9 @@ pub fn copy_with(
 /// damaged one, or one of another size) the disc is read from the start and an image already
 /// there is replaced; otherwise the unread sectors are read. With `opts.multipass` and nothing
 /// left unread, the pass is a [`patch()`] of the damaged sectors. An image with nothing left to
-/// do is left as it is. One written in the other raw/decrypt mode is overwritten; one known to
-/// be another disc's is refused (E6011). [`copy_with`] takes a stop token.
+/// do is kept; bytes past the disc's end are cut once the image was shown to be of the disc in
+/// the drive. One of the other raw/decrypt mode is overwritten; one known to be another disc's
+/// is refused (E6011). [`copy_with`] takes a stop token.
 pub fn copy(
     disc: &libfreemkv::Disc,
     reader: &mut dyn SectorSource,
@@ -247,30 +248,22 @@ pub(crate) fn copy_titled(
         // `iso_len_from_metadata`, not `unwrap_or(0)`, so a stat blip can't re-rip a disc.
         let image = image_state(path, disc_size)?;
         let iso_len = image.len;
-        let iso_is_intact = image.is_intact();
         // Fully attempted but the image cut short: the resumed sweep keeps what it still holds
         // (damage recovered since may not read twice) and reads the rest again.
         if covers_disc && stats.bytes_nontried == 0 && image.is_short() && iso_len >= 2048 {
             tracing::info!("copy dispatch: → sweep resume (the image was cut)");
             return sweep_internal(disc, reader, path, opts, true, halt, main_title);
         }
-        // Fully attempted, but the image is gone (with no damage recorded, a longer one is not
-        // intact either). Nothing below would read those sectors again: there is no NonTried
-        // range, a patch refuses the image and a terminal result has none. Start over.
-        let unusable = if bad_bytes == 0 {
-            !iso_is_intact
-        } else {
-            image.is_short()
-        };
-        if covers_disc && stats.bytes_nontried == 0 && unusable {
+        // Fully attempted, but the image is gone. Nothing below would read those sectors again:
+        // there is no NonTried range, a patch refuses the image and a terminal result has none.
+        // Start over. (A longer image still holds them all.)
+        if covers_disc && stats.bytes_nontried == 0 && image.is_short() {
             tracing::info!(
                 "copy dispatch: → sweep (disc fully attempted but ISO is {} — {} of {} bytes)",
                 if iso_len == 0 {
                     "missing/empty"
-                } else if image.is_short() {
-                    "truncated"
                 } else {
-                    "too long"
+                    "truncated"
                 },
                 iso_len,
                 disc_size,
@@ -279,11 +272,11 @@ pub(crate) fn copy_titled(
         }
         // `bytes_nontried == 0` is implied by `bad_bytes == 0` (subset), so inverting it is an
         // equivalent mutant — don't chase it.
-        if covers_disc && bad_bytes == 0 && stats.bytes_nontried == 0 && iso_is_intact {
-            // Every sector is Finished AND the image it describes is intact —
+        if covers_disc && bad_bytes == 0 && stats.bytes_nontried == 0 {
+            // Every sector is Finished AND the image holds them all —
             // a prior copy completed. Re-issuing the command is a no-op
             // (don't re-sweep a finished ISO).
-            return without_a_pass(path, &map, reader, halt);
+            return without_a_pass(path, &image, &map, reader, halt);
         }
         if !covers_disc {
             // Mapfile capacity != disc capacity: force a full (non-resume) sweep so
@@ -325,7 +318,7 @@ pub(crate) fn copy_titled(
                 "copy dispatch: all bad sectors already Unreadable \
                  (retryable=0, nontried=0) — returning terminal result",
             );
-            return without_a_pass(path, &map, reader, halt);
+            return without_a_pass(path, &image, &map, reader, halt);
         }
         // Plain copy has no patch pass and the sweep aborts on the first read error,
         // so a fully-attempted mapfile with bad bytes is terminal. Re-running must
@@ -334,7 +327,7 @@ pub(crate) fn copy_titled(
             "copy dispatch: plain copy, disc fully attempted (bad={}) — terminal result",
             bad_bytes,
         );
-        return without_a_pass(path, &map, reader, halt);
+        return without_a_pass(path, &image, &map, reader, halt);
     }
     sweep_internal(disc, reader, path, opts, false, halt, main_title)
 }
@@ -380,11 +373,6 @@ pub(crate) struct ImageState {
 }
 
 impl ImageState {
-    // Exactly the length it should be. A LONGER file is not intact either.
-    pub(crate) fn is_intact(&self) -> bool {
-        self.len == self.want
-    }
-
     // Short of what the mapfile describes — trusting it would invent
     // recovered data that was never actually read.
     pub(crate) fn is_short(&self) -> bool {
@@ -421,6 +409,28 @@ pub(crate) fn cut_long_image(file: &std::fs::File, want: u64) -> Result<()> {
         file.set_len(want).map_err(Error::from)?;
     }
     Ok(())
+}
+
+// [`cut_long_image`] for the image at `path`, once the disc was compared with it. Without
+// `same` whose the excess is was not shown, so it stays.
+pub(crate) fn cut_if_checked(path: &std::path::Path, image: &ImageState, same: bool) -> Result<()> {
+    if image.len <= image.want {
+        return Ok(());
+    }
+    if !same {
+        tracing::warn!(
+            target: "freemkv::disc",
+            have = image.len,
+            want = image.want,
+            "the image is longer than the disc and was not shown to be this disc's; keeping the excess"
+        );
+        return Ok(());
+    }
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(Error::from)?;
+    cut_long_image(&f, image.want)
 }
 
 // No recovered data at `path`: missing, or an EMPTY REGULAR file. A device reports length 0
@@ -758,11 +768,16 @@ pub(crate) fn saved_at_stop<R>(
 // done here; an unanswered check leaves the result as it was, and a Stop by then ends it as one.
 fn without_a_pass(
     path: &std::path::Path,
+    image: &ImageState,
     map: &mapfile::Mapfile,
     reader: &mut dyn SectorSource,
     halt: &EngineHalt<'_>,
 ) -> Result<CopyResult> {
-    patch::refuse_another_disc(path, map, reader, halt, false)?;
+    let check = patch::refuse_another_disc(path, map, reader, halt, false)?;
+    // The image holds the whole disc either way: a cut that fails does not fail the copy.
+    if let Err(e) = cut_if_checked(path, image, check == patch::DiscCheck::Same) {
+        tracing::warn!(target: "freemkv::disc", error = %e, "the image's excess could not be cut");
+    }
     let stats = map.stats();
     halt.note_retryable(stats.bytes_retryable);
     halt.note_blanked(map.blanked());
@@ -1304,7 +1319,9 @@ fn sweep_linked(
                             None => unread,
                         };
                         let reads = image.is_short() || !unread.is_empty();
-                        proven = patch::refuse_another_disc(path, &existing, reader, halt, reads)?;
+                        let check =
+                            patch::refuse_another_disc(path, &existing, reader, halt, reads)?;
+                        proven = check != patch::DiscCheck::Open;
                     }
                     if image.is_short() && claims_progress {
                         let kept = image.len / 2048 * 2048;

@@ -579,14 +579,17 @@ impl DiscWitness {
 
     // Whether a descriptor that names the volume is held in the image and differs on the disc.
     // Read one by one: a sector that does not read proves nothing and hides no other.
-    // `None`: no descriptor could be compared.
-    fn is_another_disc<R: SectorSource + ?Sized>(&self, reader: &mut R) -> Result<Option<bool>> {
+    // `None`: another disc.
+    fn is_another_disc<R: SectorSource + ?Sized>(
+        &self,
+        reader: &mut R,
+    ) -> Result<Option<DiscCheck>> {
         let (mut same, mut open) = (false, false);
         let mut got = [0u8; SECTOR as usize];
         for (lba, held) in self.sectors().filter(|&(lba, s)| names_volume(lba, s)) {
             match recovery_read(reader, lba, 1, &mut got, false, false) {
                 Ok(_) if *held == got => same = true,
-                Ok(_) if names_volume(lba, &got) => return Ok(Some(true)),
+                Ok(_) if names_volume(lba, &got) => return Ok(None),
                 Err(e)
                     if e.is_scsi_transport_failure()
                         || matches!(e, Error::Halted)
@@ -597,7 +600,11 @@ impl DiscWitness {
                 _ => open = true,
             }
         }
-        Ok((same || !open).then_some(false))
+        Ok(Some(match (same, open) {
+            (true, _) => DiscCheck::Same,
+            (false, true) => DiscCheck::Open,
+            (false, false) => DiscCheck::Nothing,
+        }))
     }
 }
 
@@ -614,30 +621,40 @@ fn names_volume(lba: u32, s: &[u8]) -> bool {
         || (s[..2] == [1, 0] && s[4] == sum && s[12..16] == lba.to_le_bytes())
 }
 
+// What comparing the drive's disc with the image showed. Another disc is an error (E6011).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiscCheck {
+    // A descriptor that names the volume is the same on both.
+    Same,
+    // The image holds none to compare.
+    Nothing,
+    // No answer, or a Stop.
+    Open,
+}
+
 // Refuses to add to an image the sectors of a disc proven another than the image's (E6011).
-// `false`: the check got no answer, so the disc is not proven the image's. A 06/28 is told only
-// once, so it is settled here; a sweep that reads ends on any UNIT ATTENTION.
+// A 06/28 is told only once, so it is settled here; a sweep that reads ends on any UNIT
+// ATTENTION.
 pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
     path: &std::path::Path,
     map: &Mapfile,
     reader: &mut R,
     halt: &EngineHalt<'_>,
     in_sweep: bool,
-) -> Result<bool> {
+) -> Result<DiscCheck> {
     if halt.is_cancelled() {
-        return Ok(false);
+        return Ok(DiscCheck::Open);
     }
     let witness = match DiscWitness::of_image(path, map) {
         Ok(Some(w)) => w,
-        // Nothing to compare.
-        Ok(None) => return Ok(true),
-        Err(_) => return Ok(false),
+        Ok(None) => return Ok(DiscCheck::Nothing),
+        Err(_) => return Ok(DiscCheck::Open),
     };
     let mut resets = 0;
     let found = loop {
         let found = witness.is_another_disc(reader);
         if halt.is_cancelled() {
-            return Ok(false);
+            return Ok(DiscCheck::Open);
         }
         match found {
             // A reset is told once and says nothing of the disc: ask again.
@@ -653,9 +670,8 @@ pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
         }
     };
     let e = match found {
-        Ok(Some(false)) => return Ok(true),
-        Ok(None) => return Ok(false),
-        Ok(Some(true)) => {
+        Ok(Some(check)) => return Ok(check),
+        Ok(None) => {
             tracing::warn!(target: "freemkv::scan", "refusing: the disc's volume descriptors are not the image's");
             return Err(Error::MapfileInvalid {
                 kind: "disc-mismatch",
@@ -665,7 +681,7 @@ pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
             return Err(super::classify_pass_abort(e, WITNESS_LBA));
         }
         Err(e) if super::read_error::medium_changed(&e) => e,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(DiscCheck::Open),
     };
     let mut stop = || halt.is_cancelled();
     let mut change = disc_after_change(reader, Some(&witness), &mut stop);
@@ -677,8 +693,10 @@ pub(super) fn refuse_another_disc<R: SectorSource + ?Sized>(
     match change {
         AfterChange::OtherDisc => Err(super::classify_pass_abort(e, WITNESS_LBA)),
         // A Stop is answered as the same disc.
-        AfterChange::SameDisc => Ok(!halt.is_cancelled()),
-        AfterChange::DeadBus(_) if halt.is_cancelled() => Ok(false),
+        AfterChange::SameDisc if halt.is_cancelled() => Ok(DiscCheck::Open),
+        // It compared every held sector.
+        AfterChange::SameDisc => Ok(DiscCheck::Same),
+        AfterChange::DeadBus(_) if halt.is_cancelled() => Ok(DiscCheck::Open),
         // The 06/28 is told only once: the disc may be another one.
         AfterChange::DeadBus(bus) => Err(bus),
     }
@@ -1746,13 +1764,6 @@ fn patch_linked(
             want: image.want,
         });
     }
-    if is_regular && image.len > image.want {
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(Error::from)?;
-        super::cut_long_image(&f, total_bytes)?;
-    }
     tracing::info!(
         target: "freemkv::scan",
         phase = "patch",
@@ -1764,8 +1775,8 @@ fn patch_linked(
     lib.check()?;
 
     // As in sweep: AACS reads widen to file unit grids, raw copies retain ciphertext, names
-    // stay as read. An empty work list never consumes the reader: skip its setup reads,
-    // retaining normal sink/settle and physical-read failure behavior.
+    // stay as read. An empty work list reads nothing but a long image's disc check: skip its
+    // setup reads, retaining normal sink/settle and physical-read failure behavior.
     let mut reader = super::whole_disc::whole_disc_decrypting_reader(
         disc,
         reader,
@@ -1776,8 +1787,10 @@ fn patch_linked(
     )
     .map_err(|e| super::setup_fault(e, halt))?;
     let reader = &mut reader;
-    if !bad_ranges.is_empty() {
-        refuse_another_disc(path, &map, reader, halt, false)?;
+    // A long image is cut only after the disc was compared with it, with nothing to patch too.
+    if !bad_ranges.is_empty() || image.len > image.want {
+        let check = refuse_another_disc(path, &map, reader, halt, false)?;
+        super::cut_if_checked(path, &image, check == DiscCheck::Same)?;
     }
     // Logged from the live map before it moves into the sink (no entry copy).
     log_patch_start_snapshot(map.entries(), &initial_stats, bytes_good_before);
