@@ -223,18 +223,21 @@ impl SelectionModel<'_> {
             return Suggestion::default();
         }
         let mut live = self.representatives(candidates.clone(), &scores);
+        // By hash, as `representatives` groups them: comparing each alias with every kept title
+        // would escape the step budget.
+        let kept_by_identity: HashMap<_, usize> = (live.iter())
+            .filter_map(|&kept| Some((self.titles[kept].presentation.as_ref()?, kept)))
+            .collect();
         let mut alternates: Vec<Alternate> = (candidates.iter())
             .filter(|index| !live.contains(index))
             .filter_map(|&index| {
-                let identity = self.titles[index].presentation.as_ref();
-                let of = live.iter().find(|&&kept| {
-                    #[cfg(test)]
-                    {
-                        work.alias_compares += 1;
-                    }
-                    self.titles[kept].presentation.as_ref() == identity
-                })?;
-                Some(Alternate { index, of: *of })
+                let identity = self.titles[index].presentation.as_ref()?;
+                #[cfg(test)]
+                {
+                    work.alias_compares += 1;
+                }
+                let &of = kept_by_identity.get(identity)?;
+                Some(Alternate { index, of })
             })
             .collect();
         self.sort_play_order(&mut live);
