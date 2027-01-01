@@ -539,3 +539,48 @@ fn a_small_helper_thread_is_named_and_joins_with_its_value() {
     assert_eq!(got.0.as_deref(), Some("freemkv-test-helper"));
     assert_eq!(got.1, 7 * (64 << 10));
 }
+
+// `recover_to_iso` says a patch pass a transport fault ended: its damage is the drive's.
+#[test]
+fn a_recovery_ended_by_a_dead_drive_says_so() {
+    use crate::test_fixtures::{Answer, Calls, Damage, Drive, K1, bd_image, resolve};
+
+    #[derive(Default)]
+    struct Wedges {
+        events: AtomicUsize,
+        warnings: AtomicUsize,
+    }
+    impl Sink for Wedges {
+        fn log(&self, level: Level, msg: &str) {
+            if level == Level::Warn && msg.contains("stopped answering") {
+                self.warnings.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn event(&self, e: &crate::Event<'_>) {
+            use crate::{Event, RecoveryEvent};
+            if let Event::Recovery(RecoveryEvent::PassDone { wedged: true, .. }) = e {
+                self.events.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let fx = bd_image(&[Some(K1)], 1);
+    let scope = libfreemkv::keys::KeyScope::WholeDisc;
+    let keys = resolve(&fx, scope, &[(Answer::Keydb, &[K1])], &Calls::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("o.iso");
+    let (at, _) = fx.clip(0);
+    let mut drive = Drive::new(&fx.img.image);
+    let mut job = Job::new("disc://", iso.to_string_lossy()).with_keys(keys);
+    job.mode = RipMode::Multi;
+    for (damage, said) in [
+        (Damage::Range(at, at + 1), 0),
+        (Damage::Transport(at, at + 1), 1),
+    ] {
+        drive.set(damage);
+        let sink = Wedges::default();
+        recover_to_iso(&fx.disc, &mut drive, &iso, &job, &sink).expect("a pass");
+        assert_eq!(sink.events.load(Ordering::SeqCst), said);
+        assert_eq!(sink.warnings.load(Ordering::SeqCst), said);
+    }
+}

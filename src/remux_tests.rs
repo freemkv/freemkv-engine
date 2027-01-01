@@ -1993,3 +1993,223 @@ fn a_staged_copy_of_several_chunks_is_exact() {
     assert_eq!(copied.load(Ordering::Relaxed), n);
     assert!(std::fs::read(&out).unwrap() == data);
 }
+
+// A Sink keeping its warning lines.
+#[derive(Default)]
+struct Warns(Mutex<Vec<String>>);
+impl Sink for Warns {
+    fn log(&self, level: Level, msg: &str) {
+        if level == Level::Warn {
+            self.0.lock().unwrap().push(msg.to_string());
+        }
+    }
+}
+
+// Remux `job` over its image, keyed from a keydb holding K1 and K2.
+fn keyed_remux(job: &RemuxJob, sink: &dyn Sink, staged: Option<&Path>) -> io::Result<RemuxReport> {
+    use crate::test_fixtures::{Answer, Calls, K1, K2, factory};
+    let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+    let opts = OpenImageOptions::resolve(f);
+    remux_opening(job, opts, sink, &Halt::new(), staged)
+}
+
+// A landing removes or replaces its target, `.partial` and staging file: none of them may be
+// the image being read.
+#[test]
+fn a_remux_never_lands_on_its_own_image() {
+    use crate::test_fixtures::{K1, bd_image};
+    let fx = bd_image(&[Some(K1)], 1);
+    let refused = libfreemkv::Error::RemuxStagingInvalid.code();
+    for case in ["target", "partial", "staged"] {
+        let dir = tempfile::tempdir().unwrap();
+        let name = match case {
+            "partial" => "Movie.mkv.partial",
+            _ => "d.iso",
+        };
+        let iso = fx.write(dir.path(), name);
+        let target = match case {
+            "target" => iso.clone(),
+            _ => dir.path().join("Movie.mkv"),
+        };
+        let staged = (case == "staged").then_some(iso.as_path());
+        let j = RemuxJob {
+            iso: ImageSource::Iso(iso.clone()),
+            ..job(target, true)
+        };
+        let r = keyed_remux(&j, &crate::NoopSink, staged);
+        let e = r.map(|_| ()).expect_err(case);
+        assert_eq!(crate::error_code(&e), Some(refused), "{case}: {e}");
+        assert!(std::fs::read(&iso).unwrap() == fx.img.image, "{case}");
+    }
+    // A folder source's own stream file.
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("disc");
+    let clip = fx.write_folder(&folder);
+    let before = std::fs::read(&clip).unwrap();
+    let j = RemuxJob {
+        iso: ImageSource::Dir(folder),
+        ..job(clip.clone(), true)
+    };
+    let r = keyed_remux(&j, &crate::NoopSink, None);
+    let e = r.map(|_| ()).expect_err("a folder");
+    assert_eq!(crate::error_code(&e), Some(refused), "{e}");
+    assert!(std::fs::read(&clip).unwrap() == before);
+}
+
+// A title sink that is the image itself is refused before the mux would truncate it.
+#[test]
+fn an_image_title_is_never_muxed_over_its_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let (opened, iso, _) = opened_image(dir.path());
+    let before = std::fs::read(&iso).unwrap();
+    let dest = |_: usize| format!("mkv://{}", iso.display());
+    let r = mux_image_titles(&opened, &MuxPlan::new(vec![0]), &dest, &crate::NoopSink);
+    let refused = libfreemkv::error::E_STREAM_URL_INVALID;
+    assert!(
+        matches!(r, RipOutcome::Failed { code: Some(c), .. } if c == refused),
+        "{r:?}"
+    );
+    assert!(std::fs::read(&iso).unwrap() == before);
+}
+
+// A remux over an image whose mapfile leaves `unread` sectors unread, staged to title 0
+// when `scoped`: refused (E6022) and the old target kept.
+fn refused_remux_of(title: usize, scoped: bool, unread: Option<u32>) {
+    use crate::test_fixtures::{K1, K2, bd_image};
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "d.iso");
+    let total = fx.img.image.len() as u64;
+    let path = crate::mapfile_path_for(&iso);
+    let mut map = crate::Mapfile::create(&path, total, "t").unwrap();
+    map.record(0, total, crate::SectorStatus::Finished).unwrap();
+    if let Some(lba) = unread {
+        let pos = u64::from(lba) * 2048;
+        map.record(pos, 2048, crate::SectorStatus::NonTried)
+            .unwrap();
+    }
+    if scoped {
+        let (s, n) = fx.clip(0);
+        map.set_scope(vec![(u64::from(s) * 2048, u64::from(n) * 2048)]);
+    }
+    map.set_disc_hash(&fx.disc.aacs.as_ref().unwrap().disc_hash);
+    map.flush().unwrap();
+    let target = dir.path().join("Movie.mkv");
+    std::fs::write(&target, b"old").unwrap();
+    let j = RemuxJob {
+        iso: ImageSource::Iso(iso),
+        title: Some(title),
+        ..job(target.clone(), true)
+    };
+    let r = keyed_remux(&j, &crate::NoopSink, None);
+    let e = r.map(|_| ()).expect_err("unread");
+    let scoped_code = libfreemkv::Error::ImageScoped {
+        path: String::new(),
+    }
+    .code();
+    assert_eq!(crate::error_code(&e), Some(scoped_code), "{e}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+}
+
+#[test]
+fn a_remux_of_a_title_the_staging_lacks_is_refused() {
+    refused_remux_of(1, true, None);
+}
+
+#[test]
+fn a_remux_of_a_title_a_stopped_copy_never_read_is_refused() {
+    use crate::test_fixtures::{K1, K2, bd_image};
+    let at = bd_image(&[Some(K1), Some(K2)], 2).clip(0).0;
+    refused_remux_of(0, false, Some(at + 3));
+}
+
+// Nobody watches a remux: a language the title lacks must not drop its audio.
+#[test]
+fn a_remux_for_an_absent_language_keeps_the_audio() {
+    use crate::test_fixtures::{K1, bd_image, default_flags};
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "d.iso");
+    let target = dir.path().join("Movie.mkv");
+    std::fs::write(&target, b"old").unwrap();
+    let j = RemuxJob {
+        iso: ImageSource::Iso(iso),
+        streams: StreamChoice {
+            audio: StreamFilter::Langs(vec!["jpn".into()]),
+            ..StreamChoice::default()
+        },
+        ..job(target.clone(), true)
+    };
+    let sink = Warns::default();
+    keyed_remux(&j, &sink, None).expect("remuxes");
+    assert_eq!(default_flags(&target), [("eng".to_string(), true)]);
+    let warned = sink.0.into_inner().unwrap();
+    let named = warned.iter().filter(|l| l.contains("jpn")).count();
+    assert_eq!(named, 1, "{warned:?}");
+}
+
+// A raw mux reads the ciphertext: no key source is asked, and none is needed.
+#[test]
+fn a_raw_image_mux_asks_for_no_key() {
+    use crate::test_fixtures::{Answer, Calls, K1, bd_image, factory};
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = tempfile::tempdir().unwrap();
+    let source = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
+    let calls = Calls::default();
+    let opts = OpenImageOptions {
+        scope: Some(KeyScope::None),
+        ..OpenImageOptions::resolve(factory(&[(Answer::Keydb, &[])], &calls))
+    };
+    let opened = crate::open_image_with(&source, opts).unwrap();
+    let plan = MuxPlan {
+        mux: mux_options(true),
+        ..MuxPlan::new(vec![0])
+    };
+    let out = dir.path().join("t.m2ts");
+    let dest = |_: usize| format!("m2ts://{}", out.display());
+    let r = mux_image_titles(&opened, &plan, &dest, &crate::NoopSink);
+    assert_eq!(calls.len(), 0, "{:?}", calls.all());
+    assert_ne!(r, RipOutcome::NoKey);
+}
+
+// A failed title whose file stays under its final name is named, so it is not taken as whole.
+#[cfg(unix)]
+#[test]
+fn a_failed_titles_file_that_cannot_be_removed_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("out");
+    std::fs::create_dir(&folder).unwrap();
+    let out = folder.join("t0.mkv");
+    let mode = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&folder, permissions).unwrap();
+    };
+    mode(0o555);
+    let root = std::fs::File::create(folder.join("probe")).is_ok();
+    mode(0o755);
+    if root {
+        return;
+    }
+    let dest = |_: usize| format!("mkv://{}", out.display());
+    let plan = MuxPlan::new(vec![0]);
+    let (token, sink) = (Halt::new(), Warns::default());
+    let halt = EngineHalt::new(&token, None).with_sink(&sink);
+    let failed = |_, _, dest: &str, sink: &dyn Sink| {
+        let path = Path::new(dest.strip_prefix("mkv://").unwrap());
+        std::fs::write(path, b"half a title").unwrap();
+        sink.event(&Event::OutputOpened {
+            dest,
+            title: &libfreemkv::DiscTitle::empty(),
+            file: file_id(path),
+        });
+        mode(0o555);
+        Err(io::Error::other("E6000: 12"))
+    };
+    let r = mux_titles(&plan, &dest, &sink, &halt, failed);
+    mode(0o755);
+    assert!(matches!(r, RipOutcome::Failed { .. }), "{r:?}");
+    let warned = sink.0.lock().unwrap().clone();
+    let path = out.display().to_string();
+    assert!(warned.iter().any(|l| l.contains(&path)), "{warned:?}");
+}
