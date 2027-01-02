@@ -80,49 +80,6 @@ fn ssrf_rejected_url_is_dropped() {
     );
 }
 
-#[test]
-fn won_source_is_the_source_that_resolved() {
-    use libfreemkv::aacs::trace::{KeyNode, KeyOutcome, KeyStep, ResolutionTrace};
-
-    let trace = ResolutionTrace {
-        unlock: Vec::new(),
-        keys: vec![
-            KeyStep {
-                who: "keydb".to_string(),
-                path: vec![KeyNode::NoEntry],
-                outcome: KeyOutcome::NoKey,
-                matched_entry: None,
-                store_entries: None,
-            },
-            KeyStep {
-                who: "online".to_string(),
-                path: vec![KeyNode::MatchedDisc, KeyNode::FoundUnitKeys],
-                outcome: KeyOutcome::Resolved,
-                matched_entry: None,
-                store_entries: None,
-            },
-        ],
-    };
-    assert_eq!(won_source(&trace), Some("online".to_string()));
-}
-
-#[test]
-fn won_source_none_when_nothing_resolved() {
-    use libfreemkv::aacs::trace::{KeyNode, KeyOutcome, KeyStep, ResolutionTrace};
-
-    let trace = ResolutionTrace {
-        unlock: Vec::new(),
-        keys: vec![KeyStep {
-            who: "keydb".to_string(),
-            path: vec![KeyNode::NoEntry],
-            outcome: KeyOutcome::NoKey,
-            matched_entry: None,
-            store_entries: None,
-        }],
-    };
-    assert_eq!(won_source(&trace), None);
-}
-
 // ── KU-E1: the front door (KU §3.2) ─────────────────────────────────────
 
 use crate::test_fixtures::{Answer, Calls, K1, K2, bd_image, factory};
@@ -582,25 +539,6 @@ fn a_pasted_key_url_stays_the_fallback() {
         let labels: Vec<&str> = key_source_factory(&p)().iter().map(|s| s.label()).collect();
         assert_eq!(labels, ["keydb", "online"], "{url:?}");
     }
-}
-
-// A source that answered with a wrong key is followed by the one whose key opened the disc.
-#[test]
-fn won_source_is_the_last_source_that_returned_keys() {
-    use libfreemkv::aacs::trace::{KeyNode, KeyOutcome, KeyStep, ResolutionTrace};
-
-    let step = |who: &str| KeyStep {
-        who: who.to_string(),
-        path: vec![KeyNode::FoundUnitKeys],
-        outcome: KeyOutcome::Resolved,
-        matched_entry: None,
-        store_entries: None,
-    };
-    let trace = ResolutionTrace {
-        unlock: Vec::new(),
-        keys: vec![step("keydb"), step("online")],
-    };
-    assert_eq!(won_source(&trace), Some("online".to_string()));
 }
 
 // Only the titles that play the clip are keyed: another title's missing key does not refuse

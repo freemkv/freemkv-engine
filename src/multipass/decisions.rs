@@ -1,4 +1,4 @@
-//! Pure pass decisions: the pass plan, convergence, exhaustion, promotion and pass exits.
+//! Pure pass decisions: the pass plan, convergence, exhaustion and promotion.
 
 use super::loss::{abort_lost_bytes, loss_is_unscopable};
 #[cfg(doc)]
@@ -67,7 +67,7 @@ pub fn scope_bad_bytes(
 /// when the loss is [`loss_is_unscopable`], whose scoped count reads a false 0.
 /// With no extents, out-of-title (menu/trailer) damage then also earns passes:
 /// fail-safe, and bounded by the loop's no-progress stop.
-pub fn measured_scope_bad(
+pub(crate) fn measured_scope_bad(
     is_iso: bool,
     bad_ranges: &[(u64, u64)],
     title: &libfreemkv::DiscTitle,
@@ -166,30 +166,4 @@ pub fn end_of_recovery_promotion() -> (&'static [SectorStatus], SectorStatus) {
 // `!job.raw` policy reads as a decision, not a stray `!`.
 pub(crate) fn pass_should_decrypt(raw: bool) -> bool {
     !raw
-}
-
-/// How a finished patch pass ends the loop, if it does.
-///
-/// A pure function over the two flags a `PatchOutcome` carries: `halted` (the user pressed
-/// Stop) and `wedged_exit` (a transport fault mid-pass). `halted` wins when both are set — the
-/// more specific thing to tell the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassExit {
-    /// Keep going — evaluate the exhaustion gate.
-    Continue,
-    /// The operator pressed Stop.
-    Cancelled,
-    /// The transport died mid-pass. The remaining damage is still RETRYABLE.
-    Wedged,
-}
-
-/// See [`PassExit`].
-pub fn pass_exit(halted: bool, wedged_exit: bool) -> PassExit {
-    if halted {
-        PassExit::Cancelled
-    } else if wedged_exit {
-        PassExit::Wedged
-    } else {
-        PassExit::Continue
-    }
 }

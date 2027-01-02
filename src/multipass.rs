@@ -21,15 +21,15 @@ mod titles;
 
 pub(crate) use decisions::pass_should_decrypt;
 pub use decisions::{
-    PassExit, PassPlan, PatchDecision, end_of_recovery_promotion, measured_scope_bad, pass_exit,
-    patch_made_progress, patch_pass_decision, plan_passes, pre_pass_converged, scope_bad_bytes,
-    scope_converged,
+    PassPlan, PatchDecision, end_of_recovery_promotion, patch_made_progress, patch_pass_decision,
+    plan_passes, pre_pass_converged, scope_bad_bytes, scope_converged,
 };
 pub(crate) use host::output_hung;
 pub use host::{PassHost, ReaderHost};
+pub(crate) use loss::lost_ms_in_title;
 pub use loss::{
     LossVerdict, abort_lost_bytes, abort_lost_ms, classify_damage, effective_abort_secs,
-    loss_aborts, loss_verdict, lost_ms_in_title, should_abort_for_loss, title_bytes_per_sec,
+    loss_aborts, loss_verdict, should_abort_for_loss, title_bytes_per_sec,
 };
 #[cfg(test)]
 pub(crate) use titles::TITLES_READS;
@@ -45,6 +45,8 @@ use single::single_pass;
 use titles::{measured_titles, missing_in, scoped_bad_sectors, titles_lost_ms, titles_scope_bad};
 
 // Names the test module takes from `super::*`.
+#[cfg(test)]
+use decisions::measured_scope_bad;
 #[cfg(test)]
 use loss::{end_of_recovery_lost_ms, interrupted_severity, loss_is_unscopable, main_title_lost_ms};
 #[cfg(test)]
@@ -686,15 +688,15 @@ pub(crate) fn recover(
                 },
             );
 
-            let exit = pass_exit(pr.halted, pr.wedged_exit);
-            if exit == PassExit::Cancelled || halt.is_cancelled() {
+            // Both at once is the user's Stop.
+            if pr.halted || halt.is_cancelled() {
                 halted = true;
                 break;
             }
             // A transport fault is NOT an exhausted pass: unreached ranges are
             // still retryable, and falling through would promote them to
             // permanently Unreadable, so a re-run would skip them forever.
-            if exit == PassExit::Wedged && opts.after_wedge == AfterWedge::Stop {
+            if pr.wedged_exit && opts.after_wedge == AfterWedge::Stop {
                 wedged = true;
                 break;
             }

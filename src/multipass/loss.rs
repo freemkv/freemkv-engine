@@ -3,7 +3,7 @@
 use super::SECTOR_BYTES;
 use super::titles::{titles_abort_lost_bytes, titles_lost_ms};
 #[cfg(doc)]
-use super::{MultipassOpts, measured_scope_bad, recover};
+use super::{MultipassOpts, decisions::measured_scope_bad, recover};
 use crate::recovery::mapfile::MapStats;
 
 /// Milliseconds per second — the byte-loss→time conversion base.
@@ -74,7 +74,7 @@ fn format_bytes_per_sec(title: &libfreemkv::DiscTitle) -> f64 {
 }
 
 /// Milliseconds of `title`'s playback that `bad_bytes` of it hold, at [`title_bytes_per_sec`].
-pub fn lost_ms_in_title(title: &libfreemkv::DiscTitle, bad_bytes: u64) -> f64 {
+pub(crate) fn lost_ms_in_title(title: &libfreemkv::DiscTitle, bad_bytes: u64) -> f64 {
     if bad_bytes == 0 {
         return 0.0;
     }

@@ -74,24 +74,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
-/// Sectors per image mux read: 3 MiB, a whole number of 3-sector AACS units. libfreemkv keeps
-/// three batches in flight, so this sets the mux's read-buffer RAM (about 9 MiB; 16 MiB
-/// batches held 48 MiB). A sequential file read gets OS readahead, so larger gains nothing.
-/// It is libfreemkv's own batch, which an `iso://` title run always reads with.
-pub const DEFAULT_MUX_BATCH_SECTORS: u16 = libfreemkv::mux::resolve::ISO_MUX_BATCH_SECTORS;
-
 /// The mux options every front-end rips with; `raw` passes ciphertext through.
 pub fn mux_options(raw: bool) -> libfreemkv::MuxOptions {
-    mux_options_batched(raw, DEFAULT_MUX_BATCH_SECTORS)
-}
-
-/// [`mux_options`] reading an ISO `batch_sectors` at a time (rounded down to whole AACS
-/// units, at least one), to trade read-buffer RAM for batch size. A `dir://` folder always
-/// reads libfreemkv's own batch.
-pub fn mux_options_batched(raw: bool, batch_sectors: u16) -> libfreemkv::MuxOptions {
     libfreemkv::MuxOptions {
         skip_errors: false,
-        batch_sectors: (batch_sectors / 3).max(1) * 3,
+        // libfreemkv's own batch, which an `iso://` title run always reads with. It keeps three in
+        // flight (about 9 MiB); a file read gets OS readahead, so larger gains nothing.
+        batch_sectors: libfreemkv::mux::resolve::ISO_MUX_BATCH_SECTORS,
         raw,
         // Per title from `MuxPlan::streams` (an `iso://` title) or `InputOptions` (`dir://`).
         selection: libfreemkv::StreamSelection::default(),

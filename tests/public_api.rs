@@ -25,7 +25,6 @@ fn rip_mode_is_nameable_and_settable() {
 /// cannot store the value it was just handed.
 #[test]
 fn returned_types_are_nameable() {
-    fn _holds_key_status(_: freemkv_engine::KeyStatus) {}
     fn _holds_multipass_result(_: freemkv_engine::MultipassResult) {}
     fn _holds_pass_plan(_: freemkv_engine::PassPlan) {}
     fn _holds_rip_file(_: freemkv_engine::RipFile) {}

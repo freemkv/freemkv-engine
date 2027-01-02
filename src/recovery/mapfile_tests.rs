@@ -1035,31 +1035,7 @@ fn parse_hex16_length_and_case() {
     assert_eq!(parse_hex16(&"a".repeat(33)), None);
 }
 
-// ── next_with / ranges_with semantics ─────────────────────────
-
-/// next_with returns the first matching range AT OR AFTER `from`,
-/// clipping the returned start to `from` when `from` lands inside a
-/// matching range (the patch loop relies on resuming mid-range).
-#[test]
-fn next_with_clips_start_to_from() {
-    let p = tmpfile("next_with_clips");
-    let _ = std::fs::remove_file(&p);
-    let mut mf = Mapfile::create(&p, 1000, "test").unwrap();
-    mf.record(200, 300, SectorStatus::NonTrimmed).unwrap();
-    // from inside the NonTrimmed range [200,500): start clips to 350,
-    // size is 500-350 = 150.
-    assert_eq!(
-        mf.next_with(350, SectorStatus::NonTrimmed),
-        Some((350, 150))
-    );
-    // from before the range: returns the whole range from its pos.
-    assert_eq!(mf.next_with(0, SectorStatus::NonTrimmed), Some((200, 300)));
-    // from at/after the range end: no match.
-    assert_eq!(mf.next_with(500, SectorStatus::NonTrimmed), None);
-    // status with no entries: None.
-    assert_eq!(mf.next_with(0, SectorStatus::Unreadable), None);
-    let _ = std::fs::remove_file(&p);
-}
+// ── ranges_with semantics ─────────────────────────────────────────────────────────────────────────────────
 
 /// ranges_with matches ANY of the supplied statuses, preserving
 /// position order. Used to build the Pass-N retry queue (NonTrimmed +

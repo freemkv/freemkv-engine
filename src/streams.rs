@@ -131,7 +131,7 @@ impl StreamChoice {
     /// because the first lacks it. A class NO selected title carries at all is
     /// not reported: there was never a track to keep, so nothing was lost.
     /// Keys are returned in the fixed order audio, subtitle, subtitle_forced.
-    pub fn unmatched_everywhere<'a>(
+    pub(crate) fn unmatched_everywhere<'a>(
         &self,
         titles: impl IntoIterator<Item = &'a libfreemkv::DiscTitle>,
     ) -> Vec<&'static str> {

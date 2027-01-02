@@ -970,7 +970,9 @@ fn an_unprovable_patch_refuses_up_front() {
         assert_eq!(
             Mapfile::load(&map_path)
                 .unwrap()
-                .next_with(0, SectorStatus::NonTrimmed),
+                .ranges_with(&[SectorStatus::NonTrimmed])
+                .first()
+                .copied(),
             Some((at, UNIT_SECTORS as u64 * SECTOR as u64)),
             "the orphan unit stays NonTrimmed"
         );

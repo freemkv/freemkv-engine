@@ -99,7 +99,10 @@ fn mkv_with_batch(iso: &Path, batch: u16) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("t0.mkv");
     let plan = MuxPlan {
-        mux: crate::mux_options_batched(false, batch),
+        mux: libfreemkv::MuxOptions {
+            batch_sectors: batch,
+            ..crate::mux_options(false)
+        },
         ..MuxPlan::new(vec![0])
     };
     let dest = |_: usize| format!("mkv://{}", out.display());
@@ -115,8 +118,8 @@ fn the_mux_batch_size_never_changes_the_mkv() {
     let dir = tempfile::tempdir().unwrap();
     let fx = crate::test_fixtures::bd_image_sized(&[(Some(K1), 600), (Some(K2), 600)], 2);
     let iso = fx.write(dir.path(), "big.iso");
-    let old = mkv_with_batch(&iso, 8192);
-    for batch in [crate::DEFAULT_MUX_BATCH_SECTORS, 96, 3] {
+    let old = mkv_with_batch(&iso, 8190);
+    for batch in [crate::mux_options(false).batch_sectors, 96, 3] {
         assert!(
             mkv_with_batch(&iso, batch) == old,
             "batch {batch} changed the MKV"
@@ -125,14 +128,8 @@ fn the_mux_batch_size_never_changes_the_mkv() {
 }
 
 #[test]
-fn mux_batches_round_down_to_whole_aacs_units() {
-    let default = crate::mux_options(false).batch_sectors;
-    assert_eq!(default % 3, 0);
-    assert_eq!(default, crate::DEFAULT_MUX_BATCH_SECTORS / 3 * 3);
-    assert_eq!(crate::mux_options_batched(true, 2048).batch_sectors, 2046);
-    assert!(crate::mux_options_batched(true, 2048).raw);
-    assert_eq!(crate::mux_options_batched(false, 0).batch_sectors, 3);
-    assert_eq!(crate::mux_options_batched(false, 8192).batch_sectors, 8190);
+fn the_mux_batch_is_whole_aacs_units() {
+    assert_eq!(crate::mux_options(false).batch_sectors % 3, 0);
 }
 
 // Bench (run with `--release -- --ignored bench_`): image mux wall time per read batch
@@ -143,7 +140,7 @@ fn bench_image_mux_batch_sizes() {
     let dir = tempfile::tempdir().unwrap();
     let fx = crate::test_fixtures::bd_image_sized(&[(Some(K1), 20_000), (Some(K2), 10)], 2);
     let iso = fx.write(dir.path(), "bench.iso");
-    for batch in [8192, 4096, crate::DEFAULT_MUX_BATCH_SECTORS, 384] {
+    for batch in [8190, 4095, crate::mux_options(false).batch_sectors, 384] {
         let t0 = std::time::Instant::now();
         let mkv = mkv_with_batch(&iso, batch);
         let secs = t0.elapsed().as_secs_f64();
@@ -534,12 +531,6 @@ fn parity_engine_policies() {
         g.kv(
             &format!("patch_pass_decision({bad}, {rec:?})"),
             format_args!("{:?}", crate::patch_pass_decision(bad, rec)),
-        );
-    }
-    for (halted, wedged) in [(false, false), (true, false), (false, true), (true, true)] {
-        g.kv(
-            &format!("pass_exit({halted}, {wedged})"),
-            format_args!("{:?}", crate::pass_exit(halted, wedged)),
         );
     }
     for r in [
