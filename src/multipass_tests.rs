@@ -524,31 +524,6 @@ fn an_interrupted_run_with_nothing_outstanding_is_still_clean() {
     assert_eq!(interrupted_severity(0, 0), crate::DamageSeverity::Clean);
 }
 
-/// The wedge branch itself. It needs a live USB-bridge crash to reach in
-/// place, which is why the decision was extracted: `wedged_exit` was not
-/// read at all, and nothing in the suite could have said so.
-#[test]
-fn a_transport_fault_ends_the_pass_instead_of_exhausting_the_recovery() {
-    assert_eq!(pass_exit(false, false), PassExit::Continue);
-    assert_eq!(
-        pass_exit(false, true),
-        PassExit::Wedged,
-        "a wedged pass must end the loop — falling through to the \
-             exhaustion gate promotes its never-attempted ranges to \
-             permanently Unreadable, and a re-run then skips them forever"
-    );
-    assert_eq!(
-        pass_exit(true, false),
-        PassExit::Cancelled,
-        "a cancel is the operator's, and is reported as such"
-    );
-    assert_eq!(
-        pass_exit(true, true),
-        PassExit::Cancelled,
-        "both at once is the user's Stop: the more specific thing to say"
-    );
-}
-
 // Marginal (RECOVERED) errors at `bad_lba` while the sweep walks
 // forward, then a TRANSPORT FAILURE (status 0xFF) once the sweep
 // reaches the end and the patch pass returns for the leftover range.
@@ -1481,7 +1456,6 @@ fn the_final_score_ignores_un_attempted_sectors() {
         bytes_nontried: 64_000_000_000,
         bytes_retryable: 0,
         num_bad_ranges: 0,
-        main_lost_ms: 0.0,
     };
     assert_eq!(
         end_of_recovery_bad_sectors(&nothing_failed_much_unread),
@@ -1510,7 +1484,6 @@ fn the_final_score_counts_unreadable_and_retryable_damage() {
         bytes_nontried: 1_000_000_000,
         bytes_retryable: 4 * 2048,
         num_bad_ranges: 2,
-        main_lost_ms: 0.0,
     };
     assert_eq!(end_of_recovery_bad_sectors(&damaged), 12);
     assert_eq!(

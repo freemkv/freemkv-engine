@@ -372,18 +372,6 @@ pub fn drive_credentials_with(
     (!host_certs.is_empty()).then_some(libfreemkv::DriveCredentials { host_certs })
 }
 
-/// Which key source won, from a resolution trace: the source of the last
-/// [`libfreemkv::aacs::trace::KeyOutcome::Resolved`] step, or `None` if nothing resolved. A
-/// step resolves when a source returns keys, before they are proven, and a later source is
-/// asked only when the earlier keys did not open something.
-pub fn won_source(trace: &libfreemkv::aacs::trace::ResolutionTrace) -> Option<String> {
-    trace
-        .keys
-        .iter()
-        .rfind(|step| step.outcome == libfreemkv::aacs::trace::KeyOutcome::Resolved)
-        .map(|step| step.who.clone())
-}
-
 #[cfg(test)]
 #[path = "keys_tests.rs"]
 mod tests;

@@ -152,9 +152,9 @@ pub struct OpenedImage {
 
 impl OpenedImage {
     /// The `input()` options for title `idx`: index, selection and the rip's set. For a
-    /// `dir://` or URL mux; an `iso://` title muxes through [`crate::mux_image_titles`],
+    /// `dir://` mux; an `iso://` title muxes through [`crate::mux_image_titles`],
     /// which never rescans the image.
-    pub fn input_options(
+    pub(crate) fn input_options(
         &self,
         idx: usize,
         selection: libfreemkv::StreamSelection,

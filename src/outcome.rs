@@ -1,12 +1,10 @@
-//! What a rip produced, and where key resolution landed — both as data.
+//! What a rip produced.
 
 /// Coarse damage tier for a finished or in-progress rip. Maps the observable
 /// signals (bad sector count + lost wallclock playback time) onto a small
 /// discrete classification so UIs can render a colored badge and operators can
 /// decide whether to rescan / replug / accept. Produced by
-/// [`crate::classify_damage`] — the freemkv product judgment, owned by the
-/// engine (it moved here from libfreemkv in the engine split, so the strategy
-/// and its severity type live together).
+/// [`crate::classify_damage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DamageSeverity {
@@ -55,45 +53,3 @@ pub struct Outcome {
     /// Average throughput over the whole job, bytes/sec.
     pub avg_bps: u64,
 }
-
-impl Outcome {
-    /// True when nothing was lost — the 100%-readable outcome freemkv exists to
-    /// achieve. Units that could not be decrypted are not looked at.
-    pub fn is_perfect(&self) -> bool {
-        self.unreadable_bytes == 0
-    }
-}
-
-/// Key resolution state, as data rather than log lines — so a UI can render the
-/// "keydb: N entries" strip and grey out Start with a real reason instead of
-/// scraping a log. Front-end data: the engine reports key state through
-/// [`crate::keys::key_status`] (a `DecryptStatus`) and never builds this.
-#[derive(Clone, Debug)]
-pub struct KeyStatus {
-    /// Whether usable decryption keys were resolved for the selected content.
-    pub resolved: bool,
-    /// Where the keys came from, if resolved (keydb / derived / external / CSS / …).
-    pub origin: Option<libfreemkv::KeyOrigin>,
-    /// Number of entries in the loaded keydb, if one was found.
-    pub keydb_entries: Option<usize>,
-    /// A stable, front-end-localizable summary key describing the state
-    /// (e.g. `"no-keydb"`, `"resolved-keydb"`, `"resolved-external"`). Never a
-    /// pre-rendered English sentence — front-ends map it.
-    pub summary: String,
-}
-
-impl KeyStatus {
-    /// The "no keys, cannot decrypt" state, with the standard summary key.
-    pub fn unresolved(summary: impl Into<String>) -> Self {
-        KeyStatus {
-            resolved: false,
-            origin: None,
-            keydb_entries: None,
-            summary: summary.into(),
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "outcome_tests.rs"]
-mod tests;

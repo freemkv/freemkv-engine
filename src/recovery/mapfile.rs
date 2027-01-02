@@ -196,9 +196,6 @@ pub struct MapStats {
     /// Number of distinct `Unreadable` ranges (for UI display).
     /// Computed by `compute_stats` (counts coalesced `-` entries).
     pub num_bad_ranges: u32,
-    /// Always `0.0`: the engine never computes this (it needs a bitrate the map lacks).
-    /// The lost-time figure is `MultipassResult::main_lost_ms`; kept for API compatibility.
-    pub main_lost_ms: f64,
 }
 
 impl MapStats {
@@ -493,8 +490,8 @@ impl Mapfile {
             }
             let pos = parse_number(fields[0])?;
             let size = parse_number(fields[1])?;
-            // Reject pos+size overflow up front: downstream overlap/coalesce/next_with
-            // code adds pos+size freely, and a crafted line would otherwise panic
+            // Reject pos+size overflow up front: downstream overlap/coalesce code
+            // adds pos+size freely, and a crafted line would otherwise panic
             // (debug) or wrap to a tiny range (release), corrupting stats/resume.
             if pos.checked_add(size).is_none() {
                 return Err(invalid("range"));
@@ -764,22 +761,6 @@ impl Mapfile {
         self.total_size
     }
 
-    /// First range with a given status starting at or after `from`.
-    pub fn next_with(&self, from: u64, status: SectorStatus) -> Option<(u64, u64)> {
-        for e in &self.entries {
-            if e.status != status {
-                continue;
-            }
-            let e_end = e.pos.saturating_add(e.size);
-            if e_end <= from {
-                continue;
-            }
-            let start = e.pos.max(from);
-            return Some((start, e_end - start));
-        }
-        None
-    }
-
     /// Whether every byte of `[pos, pos + size)` is recorded as `status`. A range reaching
     /// past the map's coverage is not (its tail is unknown); an empty range is.
     pub(crate) fn is_all(&self, pos: u64, size: u64, status: SectorStatus) -> bool {
@@ -870,7 +851,7 @@ impl Mapfile {
     }
 
     /// Widen a scoped image back to the whole disc: its unread rest becomes pending.
-    pub fn clear_scope(&mut self) {
+    pub(crate) fn clear_scope(&mut self) {
         if self.scope.take().is_some() {
             self.dirty = true;
             self.damage_epoch += 1;

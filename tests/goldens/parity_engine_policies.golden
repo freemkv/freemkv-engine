@@ -25,10 +25,6 @@ patch_pass_decision(0, None) = Converged
 patch_pass_decision(10, None) = Continue
 patch_pass_decision(10, Some(0)) = NoProgress
 patch_pass_decision(10, Some(5)) = Continue
-pass_exit(false, false) = Continue
-pass_exit(true, false) = Cancelled
-pass_exit(false, true) = Wedged
-pass_exit(true, true) = Cancelled
 decide_title(Ok, feature=true, multi=false, explicit=false) = Continue
 decide_title(Ok, feature=false, multi=true, explicit=false) = Continue
 decide_title(Ok, feature=false, multi=true, explicit=true) = Continue
