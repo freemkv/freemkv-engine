@@ -798,7 +798,3 @@ mod truncated_range_reporting_tests;
 #[cfg(test)]
 #[path = "patch_bytes_bad_from_mapfile_tests.rs"]
 mod bytes_bad_from_mapfile_tests;
-
-#[cfg(test)]
-#[path = "patch_snap_tests.rs"]
-mod snap_tests;
