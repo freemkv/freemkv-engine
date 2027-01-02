@@ -9,11 +9,14 @@ project follows semantic versioning.
 ### Added
 
 - `open_scan_from`: opens and scans a drive with the configured key sources. When a disc needs a host certificate, the scan asks them in order, one after the other, and the online key service can supply one. `KeyParamsData::sources` builds the list.
+- The library types the engine's own API uses can be imported from the engine: `DiscSession`, `SectorSource`, `ScannedTitle`, `KeySource`, `KeySourceFactory`, `KeyRing`, `KeyScope`, `DecryptStatus`, `DeviceTarget`, `DriveCredentials`, `Liveness`, `MuxOutcome`, `ExtractResult`, `Events`, `Error`, `DecryptedNames`, `PassProgress` and `ResolutionTrace`.
+- Feature `test-util` with the module `test_api`: the single recovery steps and decision rules, for tests.
 
 ### Changed
 
 - **A run takes the drive's host certificates from the same key sources as its keys, in the same order.** They came from the keydb in `KeyParamsData::cert_keydb`, also for a request that asks only the online service. That field is no longer read.
 - A keydb is read for host certificates only when a drive's scan needs one, no longer before every drive scan.
+- `USING_THE_ENGINE.md` is rewritten around `Plan`, `run` and `run_with`, which is how the freemkv programs use the engine.
 
 ### Removed
 

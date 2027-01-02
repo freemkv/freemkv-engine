@@ -1,34 +1,34 @@
-# Using `freemkv-engine` (for the desktop UI)
+# Using `freemkv-engine`
 
-`freemkv-engine` is the shared rip layer between `libfreemkv` (SCSI, parse,
-decrypt, mux, raw reads) and the front-ends. **The UI needs no direct
-libfreemkv dependency for the disc model and cancellation**: the engine
-re-exports them. A few types are not re-exported (`DeviceTarget`,
-`DriveCredentials`, `SectorSource`, `keys::KeyRing`, `DecryptStatus`), so
-add `libfreemkv = "1.8"` (with the same `[patch.crates-io]` block) to name them.
+The engine sits between [libfreemkv](https://github.com/freemkv/libfreemkv) (drives, parsing,
+decryption, muxing) and a front end. You describe a rip as a `Plan`, give it a `Sink` for progress
+and Cancel, and get a `Report` back. The freemkv command line, desktop app and server all work
+this way.
 
+```rust
+use freemkv_engine::{KeyParamsData, NoopSink, Plan, Report, run};
+
+let plan = Plan {
+    source: "iso:///discs/film.iso".into(),
+    dest: "mkv:///films/film.mkv".into(),
+    keys: KeyParamsData { keydb_path: Some("/keys/keydb.cfg".into()), ..Default::default() },
+    ..Plan::default()                        // the main title, every stream, decrypted
+};
+if let Report::Title { outcome } = run(&plan, &NoopSink)? {
+    println!("{} bytes, complete: {}", outcome.bytes_written, outcome.completed);
+}
 ```
-libfreemkv        ← primitives (unchanged)
-freemkv-engine    ← THIS: recovery strategy + rip orchestration + the Sink seam
-   └── freemkv-gui ← you
-```
 
-Status: the engine is built, green, and tested at its MSRV floor of Rust 1.88
-(declared once in `Cargo.toml`'s `rust-version`; CI reads it from there rather
-than pinning a hardcoded version, and lints on stable). It is
-**off crates.io** — depend on it by git tag like the other freemkv crates.
+## Adding it to a project
+
+The freemkv crates are not on crates.io. Depend on them by git tag, in the manifest at the root of
+your own workspace; Cargo ignores a `[patch]` anywhere else. Replace `v1.8.X` with the tag of the
+release you use, the same for every entry. Rust 1.88 or later.
 
 ```toml
 [dependencies]
 freemkv-engine = "1.8"
 
-# REQUIRED. freemkv-engine, libfreemkv, freemkv-keysources and freemkv-unlock
-# (which libfreemkv depends on) are NOT published on crates.io — they are
-# consumed by git tag. This block must live in YOUR OWN workspace-root manifest:
-# Cargo only honours [patch] in the root of the crate being built, so the
-# engine's own patch table redirects nothing for you. Replace v1.8.X with the
-# tag of the engine version you pin, the same for every entry; add freemkv-i18n
-# at that tag if you depend on it.
 [patch.crates-io]
 libfreemkv         = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.8.X" }
 freemkv-engine     = { git = "https://github.com/freemkv/freemkv-engine",     tag = "v1.8.X" }
@@ -36,487 +36,219 @@ freemkv-keysources = { git = "https://github.com/freemkv/freemkv-keysources", ta
 freemkv-unlock     = { git = "https://github.com/freemkv/freemkv-unlock",     tag = "v1.8.X" }
 ```
 
-> **Heads-up on the `libfreemkv` name:** an old `libfreemkv` **1.1.0** still sits
-> on crates.io. It is unmaintained and unrelated to current releases. Without the
-> `[patch.crates-io]` above, `libfreemkv = "1.8"` fails to resolve and
-> `libfreemkv = "1"` silently pulls that abandoned 1.1.0. The patch block is what
-> makes the git-tag source authoritative — do not omit it.
+The engine re-exports the library types its own API uses: `Disc`, `DiscTitle` and the streams,
+`DiscSession`, `SectorSource`, `KeyRing`, `Halt`, `Error` and others. Add `libfreemkv = "1.8"` for
+more than that: parsing URLs, listing drives, file locks. Do not leave out the patch block then: an
+abandoned `libfreemkv` 1.1.0 is on crates.io.
 
----
+## The plan
 
-## Selection
+| Field | Meaning |
+|---|---|
+| `source` | `disc://` (any drive) or `disc:///dev/sr0`, `iso://`, `dir://`, or a file such as `m2ts://` |
+| `dest` | Decides what is written, see below |
+| `titles` | `Selection`: `MainMovie` (default), `All`, `Longest`, `Titles(vec![0, 2])` (0-based), `Episodes` |
+| `streams` | `StreamChoice`: audio and subtitles to keep, by language or position; forced subtitles apart |
+| `raw` | Keep the encryption. No key is looked up |
+| `multipass` | Image only: skip bad sectors first, then return to them |
+| `keys` | Where keys are looked up: a keydb file, a key service, or both |
+| `force` | Folder only: write into a folder that is not empty |
 
-Build `SelectionModel::from_titles(&disc.titles)` at scan time (it borrows the titles;
-`.into_owned()` gives a model to keep beyond them) and carry
-it to the UI. Call `model.select(&selection, &audio, presentation)` whenever preferences
-change; planners and rippers use the same model, not a separate language/role pool.
-`presentation` (e.g. `Some("de")`) chooses a content presentation independently of
-retained audio. `Audio All` retains every audio stream of the chosen title; it does
-not combine different title presentations. An absent explicit presentation preference
-falls back to requested audio languages, never UI locale. Freeze the executable
-indices `select` returns into `Selection::Titles` before execution.
-`model.main_title(&audio, presentation)` is the MainMovie pick, which never reviews.
+`plan.output()` tells what a plan writes:
 
-MainMovie is title 0 unless another cut of it carries more of the wanted languages
-(the presentation language, else the audio filter's languages). A cut qualifies when
-the authored content it shares with title 0 appears in the same order in both and is
-more than half of each, by the title's `selection_evidence.segments` (clip in/out on
-Blu-ray and UHD, clip range from `clipTimeBegin` on HD DVD; cell sectors on DVD; the
-same rule for every format). A cut with more exact tags ranks first and displaces title 0
-even when both cover as many wanted languages. Where no track has the exact code, a general
-language and its specific ones match (`no` with `nob`/`nno`, `zh` with `cmn`/`yue`). Ties go
-to the earlier title. Exact aliases qualify; so does an extended cut built by seamless
-branching. Logo-sharing extras, reordered decoys and separate full copies do not. An
-episode of a play-all qualifies only when it is itself more than half of the play-all's content (one episode of three or more
-comparable ones is not); the rule is about shared weight, not about what the title is.
-MainMovie never holds for review on language: an unknown or unmatched language keeps
-title 0, so front ends validate language tags at input.
+| `dest` | `Output` | `Report` |
+|---|---|---|
+| `iso://` | `Image`: the whole disc as an image | `Image` |
+| `null://` from a drive | `Image` with `null`: a read test | `Image` |
+| `dir://` | `Tree`: the decrypted files | `Tree` |
+| `mkv://`, `mp4://`, `m2ts://`, … | `Titles` | `Title` |
 
-`select` returns the executable indices, or `Err(SelectionReview)` whose `candidates`
-are review/display only: ask for explicit title choices before starting.
-Preflight reports `selection-review-required` with the typed reason's key as detail.
+A title run writes **one** title, and the file is finished only when `outcome.completed` is true: after
+a Stop it is not. A plan that names several titles is refused; see [Several titles](#several-titles).
 
-Episode selection requires a complete, consistent authored roster. Two producers
-exist. The bounded DVD producer supports an unconditional single VMGM menu and exact
-play-all partition of reachable full standalone titles in one VTS; it does not support
-conditional/menu chains, VTS menus, chapter jumps, angles or multi-PGC titles. The
-Blu-ray producer (`bd-playall-partition-v1:<playlist>`) is independent of HDMV and BD-J
-navigation: the longest non-looping playlist must be the exact concatenation (clip id,
-in/out ticks) of other playlists, each used once, with exactly one possible cut, no
-other multi-clip playlist sharing its clips, and no member under half the mean member
-length. Discs with no such play-all (episodes chained only in menu code, extras-only,
-nested or competing play-alls, a recap inside the play-all) get no roster.
-Reachability alone, First-Play and label/JAR hints cannot establish a roster. Unknown
-episodes therefore hold for review and retain conservative candidates, without
-runtime clustering.
-Authored `ordinal` preserves partition order through scan sorting and audio
-alternate selection; contradictory or incomplete ordering requires review.
-An authored program partition does **not** establish TV semantics (a movie could
-author chapter titles). Request Episodes only from user intent or TV metadata, not
-merely because a structural roster exists. Explicit choices remain available.
-Explicit title selections bypass this hold. Movie selection never holds (see above).
+## What you already have: `RunWith`
 
-## The one rule: everything goes through the `Sink`
+`run` opens the source and looks up the keys itself. `run_with` takes what you already hold:
 
-The engine **never prints and never blocks on the UI thread**. Every diagnostic,
-progress tick, and milestone is delivered to a `Sink` you implement. Cancellation
-is a `Sink` method the engine polls. Implement it once:
+| Field | Use |
+|---|---|
+| `held` | An opened source: `Held::Session` or `Held::Title` for a title run, `Held::Disc` or `Held::Host` for an image or folder |
+| `keys` | The rip's `KeyRing`. A held source is read with this ring only: without it, a run that decrypts an AACS disc is refused (E7022) |
+| `sources` | Key sources to ask instead of `plan.keys` |
+| `title` | A title run's streams as PIDs, its default audio language, and whether read errors are skipped |
+| `passes` | An image run's recovery: `MultipassOpts` |
+| `scope` | The sectors an image run reads, from `mkv_staging_scope` |
+| `locked` | You hold the image's `ArtifactLock` |
+| `halt` | Your own stop token, beside `Sink::should_cancel` |
+| `events` | Your own listener for libfreemkv's events |
+
+Open and scan once, show the disc, then hand it over:
 
 ```rust
-use freemkv_engine::{Sink, Level, Progress, Event, DiscTitle};
-use std::sync::atomic::{AtomicBool, Ordering};
-
-struct UiSink {
-    cancel: AtomicBool,
-    // ... channels / handles to marshal onto your UI thread ...
-}
-
-impl Sink for UiSink {
-    fn log(&self, level: Level, msg: &str) {
-        // Route to your log pane. `msg` is engine/English; library errors
-        // arrive as codes you localize (see "Errors" below).
-    }
-    fn title_opened(&self, t: &DiscTitle) {
-        // Called by remux_iso* with the title it is about to mux. Recovery never
-        // calls it: populate your tree from `disc.titles` after the scan.
-    }
-    fn progress(&self, p: &Progress) {
-        // Called frequently. Marshal to the UI thread; keep cheap.
-        // p.pass: "sweep" | "patch-scrape" | "patch-trim" | "mux" | "sync"
-        //        | "verify" | "extract" (a folder)  — stable keys you localize,
-        // p.bytes_done/bytes_total, p.sectors_bad,
-        // p.speed_bps, p.eta_secs  ← all DERIVED BY THE ENGINE.
-    }
-    fn event(&self, e: &Event<'_>) {
-        // Typed milestones from the mux/remux paths: Phase, TitleStart,
-        // TitleDone (the MuxOutcome or error), Verify, Replaced, OutputOpened.
-        // `Event` is #[non_exhaustive]: keep a `_ => {}` arm.
-    }
-    fn should_cancel(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)   // your Cancel button sets this
-    }
-}
-```
-
-Every method has a default no-op, so implement only what you render. The trait
-is `Send + Sync` and object-safe (the engine takes `&dyn Sink`).
-`Sink::completed` exists but the engine never calls it today: build your result
-page from the value each entry point returns.
-
-**Do not recompute progress.** `p.speed_bps` and `p.eta_secs` are computed once
-by the engine. Format them however you like (`"1:23"` vs `"0:01:23"`) but never
-re-derive them from byte deltas — that's the exact drift class the engine exists
-to kill.
-
----
-
-## The public API
-
-Import from the crate root (the items this guide uses; see `src/lib.rs` for the
-full list):
-
-```rust
-use freemkv_engine::{
-    // request (pure data)
-    Job, RipMode, Selection, StreamChoice, StreamFilter,
-    // validate without executing
-    preflight, Preflight, Reason,
-    // the rip's keys, up front (keys-upfront KU §2.1)
-    keys::{resolve_for_rip, key_status, key_source_factory, rip_scope, RipOutput, KeyParams},
-    // the seam
-    Sink, Level, Progress, Event, NoopSink,
-    // scanning
-    open_scan_from, scan_image, ImageSource,
-    // recovery / multipass
-    recover_to_iso, multipass_rip, MultipassOpts, MultipassResult,
-    multipass_rip_staged, mkv_staging_scope, ensure_whole_image, ensure_titles_staged,
-    classify_damage, DamageSeverity,
-    // muxing / remuxing
-    open_image_with, OpenImageOptions, KeyInput, OpenedImage,
-    mux_image_titles, MuxPlan, RipOutcome, resolve_selection,
-    remux_iso, RemuxJob, RemuxReport,
-    // re-exported disc model (no direct libfreemkv dep needed for these)
-    Disc, DiscTitle, DiscFormat, Codec, Resolution, VideoStream, AudioStream,
-    SubtitleStream, Stream, Halt,
-    Result,   // = std::result::Result<T, libfreemkv::Error>
-};
-```
-
-The `*_with` variants add a `Halt` op token as a second cancel input next to
-`Sink::should_cancel`: `mux_image_titles_with` and `remux_iso_with` take it as
-the LAST argument (same return types as the plain fns); `multipass_rip_with`
-takes it FIRST and returns `EngineOutcome<MultipassResult>`, not a `Result`.
-`OpenImageOptions::halt` does the same for the image open. (Import them by
-name; they are not in the list above.)
-
-### 1. Build a `Job` (the request, pure data)
-
-```rust
-let mut job = Job::new("iso:///path/to/disc.iso", "/output/dir")
-    .with_mode(RipMode::Multi)      // Single = one pass; Multi = sweep+patch+abort-gate
-    .with_selection(Selection::MainMovie);
-    // MainMovie | All | Longest | Titles(vec![0,2]) | Episodes (a TV disc's episode set)
-job.raw = true;                     // keep the image as ciphertext; the mux decrypts it. false decrypts it here
-// Also: .with_audio / .with_subtitles / .with_streams (StreamChoice) and .with_keys.
-// The loss tolerance lives on MultipassOpts, not the Job.
-```
-
-`resolve_selection(&disc, &job.selection, &job.streams.audio, None)` turns the
-selection into concrete 0-based title indices, or
-`Err(SelectionReview { reason, candidates })` when the evidence proves no automatic choice. Review is never an empty list (only an
-explicit `Titles([])` is). Converted to an error it is E9086
-(`SelectionReviewRequired`, detail = `reason.key()`); `candidates` may size a key
-scope or a damage measurement, but never authorize a rip.
-
-### 2. `preflight(&Disc, &Job) -> Preflight` — keep Start honest
-
-Pure and side-effect free. Call it on **every selection change** to grey out the
-Start button and say why. Never touches a drive or disk.
-Image, folder and drive read-test (`null://`) jobs ignore the stream and episode choice. A raw
-`dir://` job is not checked. A staged job's stream choice is checked only when `dest` is the
-final destination.
-
-```rust
-match preflight(&disc, &job) {
-    Preflight::Ready => { /* enable Start */ }
-    Preflight::Blocked(reasons) => {
-        for r in &reasons {
-            // r.key is a STABLE identifier you localize (never English).
-            // The COMPLETE set the engine emits — map all eight, or a
-            // blocked Start renders with no explanation:
-            //   "no-titles" | "empty-selection" | "title-out-of-range"
-            //   | "language-unmatched" | "unknown-language" | "encrypted-no-key"
-            //   | "selection-review-required" | "stream-index-out-of-range"
-            // "stream-index-out-of-range": detail is one-based title:class:requested:count;
-            // "unknown-language": a requested tag names no language;
-            // r.detail is the tag as given.
-            // "language-unmatched": a language-filtered stream class the job
-            // asked for is carried by no selected title; r.detail is the class
-            // key ("audio", "subtitle", "subtitle_forced").
-            // r.detail is an optional machine value (e.g. the bad index).
-        }
-    }
-}
-```
-
-### 3. `keys::resolve_for_rip` — the rip's keys, once, before any output
-
-```rust
-let sources = key_source_factory(&KeyParams { keydb_path, key_url, ..Default::default() });
-let scope = rip_scope(&disc, &titles, RipOutput::Streams);  // or DecryptedImage / RawImage
-let set = resolve_for_rip(&disc, &mut *reader, scope, &sources, None, Some(&halt))?;
-// Err refuses the rip before any output: map its code (E7022/E7032 no key,
-// E7026 forensic keys pending, E7028–30 and E7035–41 the key service, E7013, Halted).
-let status = key_status(&disc, &set);  // libfreemkv DecryptStatus: Ready | AacsKeysMissing | ForensicPending | …
-```
-
-The set lives in memory only. Hand it to a decrypting job with
-`job.with_keys(set)`, or to the image mux (§5). Without one, a decrypting rip of
-an AACS disc refuses (E7022) whatever keys the scan found on the disc.
-
-### 4. Recover + report
-
-Two entry points, matching the two rip modes:
-
-```rust
-// Single pass (RipMode::Single): one read, no retries.
-let copy_result = recover_to_iso(&disc, &mut *reader, iso_path, &job, &sink)?;
-
-// Multipass (RipMode::Multi): sweep -> N patch passes -> abort-on-loss gate.
-let mp: MultipassResult = multipass_rip(
-    &disc, &mut *reader, iso_path, &job,
-    &MultipassOpts {
-        max_passes: 5,
-        abort_on_lost_secs: 0,   // 0 = abort on any damaged byte
-        is_iso_output: false,    // true forces 100% (an ISO backup ignores the tolerance)
-        ..Default::default()
-    },
-    &sink,
-)?;
-// mp.unreadable_bytes, mp.pending_bytes, mp.good_bytes,
-// mp.main_lost_ms (playback lost in the titles job.selection picks, the main
-//                  title for the default MainMovie (the review candidates of
-//                  a selection that needs review), summed per title, even when
-//                  is_iso_output widens the abort gate to the whole disc; a title
-//                  missing its size/duration is timed at an estimated rate;
-//                  NaN = cannot be timed: the loss is then mp.lost_bytes, or units that
-//                  could not be decrypted),
-// mp.lost_bytes (the bytes the loss verdict counted), mp.severity (DamageSeverity),
-// mp.passes, mp.aborted_for_loss, mp.halted,
-// mp.wedged, mp.complete
-```
-
-Three of those decide which result page you show, and they are not
-interchangeable:
-
-* `mp.complete` — the rip actually finished (nothing unreadable, nothing
-  pending, nothing left undecrypted, not halted, not aborted). This is the ONLY
-  "done" test; a run that merely used up `max_passes` is not complete. Units
-  that could not be decrypted are not usable in the image: the sink gets one
-  warning with their number, another pass does not read them again, and only a
-  fresh copy can change it. They count wherever they lie in the image, also
-  outside a staged scope. For an MKV deliverable it also counts damage outside
-  the ripped titles, which stays retryable when no patch pass tried it. The
-  titles themselves are known to be whole when `mp.lost_bytes == 0` and
-  `mp.main_lost_ms == 0.0`, the run was not halted, wedged or aborted, and
-  `ensure_titles_staged(path, &disc, &titles)` passes. Units that could not be
-  decrypted are not in `mp.lost_bytes`: with no other loss they make
-  `mp.main_lost_ms` NaN, as their places are not recorded. Take the abort from
-  `mp.aborted_for_loss`; do not run `loss_aborts` again on these figures, as it
-  aborts on NaN at 0.
-* `mp.halted` — the user pressed Stop. Resume from the mapfile whenever they
-  ask.
-* `mp.wedged` — a pass ended on a TRANSPORT FAULT (the USB-bridge / firmware
-  crash). NOT a user Stop and NOT permanent damage: the ranges that pass never
-  reached are still retryable. Tell the operator to power-cycle the drive, then
-  resume from the mapfile. Without this field a bridge crash is
-  indistinguishable from an ordinary partial rip — `halted` and
-  `aborted_for_loss` are both false and the byte counts look unremarkable.
-  Always false under `AfterWedge::Continue`: that run goes on and ends by its
-  other rules, and `RecoveryEvent::PassDone` with `wedged` set names the pass
-  the fault ended.
-
-**MKV through a staged image.** When the deliverable is MKV (a multipass MKV
-rip that stages an image first), stage only what the mux needs:
-
-```rust
-let scope = mkv_staging_scope(&disc, &mut *reader, &title_indices, keep_iso)?;
-// Measure loss over the titles you stage, not title 0.
-let job = job.with_selection(Selection::Titles(title_indices.clone()));
-let mp = multipass_rip_staged(&disc, &mut *reader, iso_path, &job, &opts,
-                              scope.as_deref(), &sink)?;
-// A scoped mapfile means the image is not a whole disc: delete it after a successful
-// mux, even with keep_iso. A staging over a partly copied whole-disc image leaves the
-// map unscoped: keep that image, an `iso://` run resumes it.
-if Mapfile::load(&mapfile_path_for(iso_path))?.scope().is_some() {
-    // delete the image and its mapfile
-}
-```
-
-`title_indices` index `disc.titles` of THIS scan. With a scope the passes read
-only UDF, nav/AACS files and those titles (none of it bus-encrypted), so a disc
-whose drive could not locate a bus-encrypted stream file still rips; the plain
-`multipass_rip` refuses such a disc with E6021. The mapfile records the scope:
-`copy`/`recover_to_iso` over it refuses (E6021) until every stream file is
-located, then fills the rest. Before using an image as a whole-disc source
-(`iso://` → `iso://`, `dir://`), call `ensure_whole_image(path)`: it returns
-E6022 for a staged image, one with sectors never read (a stopped rip: resume
-it first), or one whose mapfile is empty or ends more than 32 MiB before an
-image that still ends in zeros. An image cut shorter than what its mapfile
-calls read is E6015. Recorded damage does not refuse it. Before
-muxing titles from an image, call `ensure_titles_staged(path, &disc, &indices)`:
-it returns E6022 when the image does not hold every sector of those titles:
-outside a staged image's scope, or never read (a stopped rip); and E6015 when
-the image was cut short and holds none of those titles whole.
-A title run of `run()`/`run_with()` and `remux_iso*` make this check themselves.
-
-`reader` is a `&mut dyn libfreemkv::SectorSource`; the scan hands back a
-`Box<dyn SectorSource>`, so reborrow it through the box: `&mut *reader`.
-Progress flows through your `sink` the whole time; `sink.should_cancel()` stops
-it (same mechanism as Ctrl-C in the CLI).
-
-Classify the damage for the result badge with
-`classify_damage(bad_sectors, lost_ms)` → `Clean | Cosmetic | Moderate | Serious`
-(`mp.severity` already carries it for a multipass rip).
-
-### 5. Mux the image to MKV
-
-```rust
-let opened = open_image_with(
-    &ImageSource::Iso(iso_path.into()),
-    OpenImageOptions { disc: Some(disc), ..OpenImageOptions::known(set) },  // no rescan
-)?;
-let plan = MuxPlan::new(title_indices);            // or fill streams / explicit_selection
-let outcome = mux_image_titles(&opened, &plan, &|idx| dest_url(idx), &sink);
-// RipOutcome::Ok { titles_written } (0 written is NOT a rip) | NoKey | Failed { .. } | Halted
-```
-
-With `known(set)` and no `scope`, the image is opened for the titles the set was
-resolved over. `OpenImageOptions::resolve(sources)` resolves keys here instead of
-taking a set; `KeyInput::Seeded` tops up a set that left forensic keys pending. An app that
-shows an image before it rips it keeps an `ImageScan::scan(&src, None)`: its
-`open(opts)` scans the image again only when the file may have changed or the
-kept scan met a read error (a folder is always scanned again, as is a file on a
-file system that keeps no change time or file ID, such as FAT and exFAT on
-Windows). To re-mux one
-title of an existing image in place, `remux_iso(&RemuxJob { .. }, &key_params,
-&sink)` muxes to `<target>.partial`, verifies the MKV (`verify_mkv`) and only
-then renames it over the target; it returns a `RemuxReport`. Without
-`replace` the target must not exist and publication never overwrites one. On a
-filesystem that can neither rename without replacing nor hard-link, the remux
-fails E5000 (kind `Unsupported`) and keeps the verified output for the user to
-publish by hand: `RemuxUnpublished::of(&err).map(|u| &u.kept)` names it
-(`<target>.verified`, or a numbered or short name beside it). The name is
-created empty and exclusively before the output is renamed over it, so a file
-already there is never replaced. Show that path; a retry fails the same way
-after a whole mux. If no kept name can be taken, the error is the same E5000
-(kind `Unsupported`) but `RemuxUnpublished::of` is `None`: nothing was kept.
-That is always the case on a filesystem whose rename also refuses an existing
-destination (e.g. sshfs to an SFTP-v3 server without the `posix-rename` and
-`hardlink` extensions): no kept name can be taken there, so publish to another
-filesystem.
-
----
-
-## Scanning a disc (to get the `Disc` + reader)
-
-```rust
-// ISO file or extracted folder (fully synthetic-testable, no drive):
+// An image or a folder.
 let (disc, mut reader) = scan_image(&ImageSource::from_path(path))?;
 
-// Live drive: scan, then lock the tray, with no key call. `plan.keys` is a `KeyParamsData`.
-let sources = plan.keys.sources();
-let mut session = open_scan_from(target, sources, /* raw_copy */ false, &halt, &progress)?;
-let disc = session.take_disc();         // Option<Disc>
-session.stage_drive_as_reader();
-let mut reader = session.take_reader();   // Option<Box<dyn SectorSource>>
+// A drive. The key sources may supply the host certificate the drive asks for.
+let mut session = open_scan_from(target, plan.keys.sources(), plan.raw, &halt, &Liveness::new())?;
+let disc = session.disc().ok_or(Error::NoStreams)?;
+
+// Its keys, once, before anything is written. An error here refuses the rip: show its code.
+let sources = key_source_factory(&plan.keys.params());
+let scope = keys::rip_scope(&disc, &titles, keys::RipOutput::Streams);
+let ring = keys::resolve_for_rip(&disc, &mut *reader, scope, &sources, None, Some(&halt))?;
 ```
 
-`disc.titles` is your tree source. Each `DiscTitle` carries the video/audio/
-subtitle streams and metadata (codec, resolution, duration, size) — the Info
-panel fields. All `Disc` fields are public. Pass `raw_copy = true` to
-`open_scan_from` for a raw (never-decrypting) disc→ISO copy; it has no effect on the
-scan, which never fails on an unreadable AACS key file.
+Keys stay in memory. `keys::key_status(&disc, &ring)` says whether they open the disc.
 
-A drive that no firmware unlocker opens needs a host certificate to read an AACS disc.
-The scan asks the key sources for one, in the configured order, and asks the next source
-only when the earlier ones did not open the drive. It is the list the keys come from: a
-source switched off for keys gives no certificate either. `open_scan` and `open_scan_with`
-take certificates you already hold instead.
+## Progress and Cancel: `Sink`
 
----
+The engine never prints. Everything goes to the `Sink`, whose methods all do nothing by default:
+
+```rust
+impl Sink for Ui {
+    fn log(&self, level: Level, msg: &str) { /* a line for your log, in English */ }
+    fn progress(&self, p: &Progress) { /* often: keep it cheap */ }
+    fn event(&self, e: &Event<'_>) {
+        match e {
+            Event::SourceOpened { disc, .. } => { /* the scanned disc */ }
+            Event::TitleDone { idx, result, .. } => { /* one title ended */ }
+            _ => {}                          // more may be added
+        }
+    }
+    fn should_cancel(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
+}
+```
+
+- Calls come from the rip thread and from the engine's own threads, sometimes at once. Run the
+  engine on a worker thread and hand over to your UI thread yourself.
+- `p.pass` is a fixed key for you to translate: `sweep`, `patch-scrape`, `patch-trim`, `mux`,
+  `sync`, `verify`, `extract`.
+- Show `p.speed_bps` and `p.eta_secs` as they are. Do not work them out from the byte counts.
+- `event` also brings the key lookup (`Keys`), the recovery passes (`Pass`, `Recovery`) and the
+  moment an output is opened (`OutputOpened`).
+- `completed` is never called. Use the value a run returns.
+
+## Can it run: `preflight`
+
+`preflight(&disc, &job)` answers whether a rip can start, without touching a drive or a file. Ask it
+whenever the user changes the selection. `Job` describes the rip to it: `Job::new(source, dest)`,
+then `with_selection`, `with_streams`, `with_keys` and the field `raw`.
+
+`Preflight::Blocked` lists `Reason`s. Translate every `key`; `detail` is a value, never a sentence.
+
+| `key` | Meaning | `detail` |
+|---|---|---|
+| `no-titles` | The scan found no titles | |
+| `empty-selection` | The selection names no title | |
+| `title-out-of-range` | There is no such title | the index |
+| `language-unmatched` | No chosen title has a track in the languages asked for | `audio`, `subtitle` or `subtitle_forced` |
+| `unknown-language` | This is not a language | the tag as given |
+| `stream-index-out-of-range` | There is no such track | `title:class:requested:count`, from 1 |
+| `encrypted-no-key` | The disc is encrypted and no key opens it | |
+| `selection-review-required` | The disc does not say which titles are meant | the reason's key |
+
+Image, folder and read-test jobs ignore the stream and episode choice. A raw `dir://` job is not
+checked; the run refuses it.
+
+## Choosing titles
+
+`resolve_selection(&disc, &selection, &audio, presentation)` turns a `Selection` into 0-based
+indices. Before a rip, keep the indices you showed and pass them on as `Selection::Titles`. For a
+list that follows the user's settings, keep a `SelectionModel::from_titles(&disc.titles)`.
+
+- **`MainMovie`** is title 0, unless another cut of the same film has more of the wanted languages:
+  those of `presentation`, else of the audio choice. It never needs a review. A cut counts as the
+  same film when the content it shares with title 0 is in the same order and more than half of each.
+- **`Episodes`** needs a disc that lists its episodes, in a play-all title or a DVD menu. Otherwise
+  it returns `SelectionReview`, with `candidates` to show. Ask the user; do not rip the candidates.
+  A list of parts does not prove a TV disc, so use `Episodes` only when the user says it is one.
+- Languages match by name or by any ISO 639 code. Where no track has the exact code, a general
+  language and its specific ones match (`no` and `nob`, `zh` and `yue`).
+
+## Several titles
+
+`run_titles` owns the loop. It stops at a missing key, a Stop or a failure, and skips empty stubs
+unless the user named the titles (`explicit`). Give it one run per title:
+
+```rust
+let outcome = run_titles(&indices, explicit, &sink, |idx| {
+    let plan = Plan { titles: Selection::Titles(vec![idx]), dest: url_of(idx), ..plan.clone() };
+    let with = RunWith { keys: Some(ring.clone()), ..RunWith::default() };
+    match run_with(&plan, with, &sink)? {
+        Report::Title { outcome } if outcome.completed => Ok(()),
+        Report::Title { outcome } if outcome.halted => Err(Error::Halted.into()),
+        _ => Err(Error::MuxIncomplete { title: idx + 1 }.into()),
+    }
+});
+```
+
+`RipOutcome::Ok { titles_written: 0 }` is not a rip: nothing was written. `run_episodes` goes on
+after an episode that fails. To write many titles of one image, `open_image_with` and
+`mux_image_titles` open it once.
+
+## Damaged discs
+
+Read the disc into an image, over several passes, then write the titles from it:
+
+```rust
+let scope = mkv_staging_scope(&disc, &mut *reader, &indices, keep_image)?;
+let plan = Plan { dest: "iso:///staging/film.iso".into(), raw: true, multipass: true,
+                  titles: Selection::Titles(indices.clone()), ..plan };
+let with = RunWith {
+    held: Some(Held::Disc { disc: &disc, reader: &mut *reader }),
+    passes: Some(MultipassOpts { max_passes: 5, abort_on_lost_secs: 30, ..Default::default() }),
+    scope: scope.as_deref(),
+    ..RunWith::default()
+};
+let Report::Image { recovery: Some(mp), .. } = run_with(&plan, with, &sink)? else { … };
+```
+
+A mapfile beside the image records what was read, so a later run goes on where this one ended.
+With a `scope`, only the sectors those titles need are read, and the image is not a whole disc:
+delete it after the titles are written. Set `is_iso_output` when the image itself is the result; then
+no loss is accepted.
+
+| `MultipassResult` | Meaning |
+|---|---|
+| `mp.complete` | Everything was read and decrypted. The only test for "done" |
+| `mp.halted` | The user stopped it. Run again to go on |
+| `mp.wedged` | The drive stopped answering. Ask for a power cycle, then run again |
+| `mp.aborted_for_loss` | More was lost than `abort_on_lost_secs` allows |
+| `mp.main_lost_ms` | Playback lost in the chosen titles. NaN: it cannot be timed |
+| `mp.lost_bytes` | The bytes behind that verdict |
+| `mp.severity` | The same as a badge: `Clean`, `Cosmetic`, `Moderate`, `Serious` |
+| `mp.good_bytes`, `mp.pending_bytes`, `mp.unreadable_bytes` | Read, still to retry, given up |
+| `mp.passes` | How many passes ran |
+
+The chosen titles can be whole although `mp.complete` is false, when the damage lies elsewhere:
+`mp.lost_bytes == 0`, `mp.main_lost_ms == 0.0`, the run was not halted, wedged
+or aborted, and `ensure_titles_staged(path, &disc, &indices)` passes. Call `ensure_whole_image(path)`
+before you treat an image as a whole disc. Title runs and remuxes check this themselves.
+
+A program that schedules the passes itself, as the freemkv server does, has `plan_passes`,
+`Mapfile`, `patch_pass_decision`, `loss_verdict`, `classify_damage` and a `PassHost` for
+`Held::Host`, which is called between the passes.
+
+## Replacing a file in a library
+
+`remux_iso(&RemuxJob { .. }, &key_params, &sink)` writes one title of an image to
+`<target>.partial`, checks the result, and only then puts it in place. Without `replace`, an
+existing target is refused. On a file system that cannot rename without replacing, the finished file
+stays beside the target and the run fails with E5000; `RemuxUnpublished::of(&err)` names the file.
 
 ## Errors
 
-`freemkv_engine::Result<T>` is `Result<T, libfreemkv::Error>`. `Error` is a typed
-enum with a numeric `.code()` and **no English text** — map codes to your
-localized strings, exactly as the CLI does. A key refusal (no key, no keydb, a
-key service that failed) comes back typed from `keys::resolve_for_rip`; map its
-code, don't string-match the error. `remux_iso*` returns `std::io::Error`, `mux_image_titles*` a `RipOutcome` (`Failed { code, kind, data }`), `open_image_with` a `libfreemkv::Error`;
-`freemkv_engine::error_code(&e)` recovers the code (`None` for an OS error).
-
----
-
-## Environment knobs
-
-Two process-environment variables change the patch-pass scheduler for every
-caller in the process; they are read during every patch pass, and unset keeps
-the default scheduler.
-
-- `FREEMKV_PATCH_FLAT` — any value other than empty or `0` replaces the default
-  tiered handler ladder with one flat, scorecard-ordered pass over every
-  recovery technique per bad range.
-- `FREEMKV_PATCH_FLAT_BUDGET` — seconds each handler gets per range in flat
-  mode (default 12; `0` becomes 1; a non-integer falls back to 12). Ignored
-  unless `FREEMKV_PATCH_FLAT` is on; the tiered ladder always uses 60 s.
-
----
+`freemkv_engine::Result` carries `Error`, which has a numeric `code()` and no English text; translate
+the code. `remux_iso` returns an `io::Error`; `error_code(&e)` finds the code in it, and is `None` for
+an error of the operating system. Never compare error texts.
 
 ## Sleep
 
-The engine keeps the host from idle-sleeping while it works: `run`/`run_with`,
-`recover_to_iso`, multipass, sweep/patch/copy, the title loops and remuxes each
-hold a `KeepAwake` for their duration. Nothing to wire. To also cover the gaps
-between engine calls (scan, then rip, then remux), hold one yourself:
-`let _awake = freemkv_engine::KeepAwake::acquire();`. Guards are counted
-process-wide, so nesting is free. The display may still turn off. Linux uses a
-logind inhibitor (`systemd-inhibit` or `elogind-inhibit`), macOS `caffeinate -i`,
-Windows `SetThreadExecutionState`; a host without one (e.g. a container) rips as
-before. macOS and Windows hold off idle sleep only. On Linux a suspend the user
-asks for is held off too while the engine works: desktops suspend on idle by
-asking for one, so the two cannot be told apart. Where logind allows only the idle
-lock (a session over SSH), only idle sleep is held off.
+The computer does not go to sleep while the engine works. Hold a `KeepAwake::acquire()` to cover the
+time between two calls as well. Linux needs `systemd-inhibit` or `elogind-inhibit`.
 
----
+## Environment variables
 
-## What NOT to do
-
-- **Don't print.** Nothing in the engine writes to stdout/stderr; neither should
-  your Sink impl in a GUI (route to the log pane).
-- **Don't recompute speed/ETA** — use `Progress.speed_bps` / `.eta_secs`.
-- **Don't add a direct `libfreemkv` dep just for the disc model** — the engine
-  re-exports `Disc`/`DiscTitle`/stream types/`Halt`, and wraps scanning and
-  muxing (`scan_image`, `open_scan_from`, `mux_image_titles`, `remux_iso`).
-- **Don't call recovery on the UI thread** — it blocks; run it on a worker and
-  marshal `Sink` callbacks back.
-
----
-
-## Minimal end-to-end shape (multipass rip to MKV)
-
-```rust
-fn rip(src: PathBuf, iso_out: PathBuf, opts: MultipassOpts) -> Result<JoinHandle<Result<()>>> {
-    let (disc, mut reader) = scan_image(&ImageSource::from_path(&src))?;
-    let sources = key_source_factory(&KeyParams::default());
-    let titles = resolve_selection(&disc, &Selection::MainMovie, &StreamFilter::All, None)?;
-    let scope = rip_scope(&disc, &titles, RipOutput::Streams);
-    let set = resolve_for_rip(&disc, &mut *reader, scope, &sources, None, None)?;
-    update_keydb_strip(key_status(&disc, &set));
-    let mut job = Job::new(src.to_string_lossy(), "/output/dir").with_mode(RipMode::Multi);
-    job.raw = true;                      // the image is ciphertext; the mux decrypts
-    if let Preflight::Blocked(reasons) = preflight(&disc, &job) {
-        show_blocked(reasons);
-        return Ok(std::thread::spawn(|| Ok(())));
-    }
-    let sink = UiSink::new();            // your impl
-    Ok(std::thread::spawn(move || -> Result<()> {
-        let mp = multipass_rip(&disc, &mut *reader, &iso_out, &job, &opts, &sink)?;
-        // An MKV's titles can still be whole here: see mp.complete above.
-        if !mp.complete {
-            show_partial(mp);
-            return Ok(());
-        }
-        let opened = open_image_with(
-            &ImageSource::Iso(iso_out),
-            OpenImageOptions { disc: Some(disc), ..OpenImageOptions::known(set) },
-        )?;
-        let outcome = mux_image_titles(&opened, &MuxPlan::new(titles), &dest_for, &sink);
-        show_result(mp, outcome);
-        Ok(())
-    }))
-}
-```
-
-That's the whole contract: build a `Job`, resolve its keys once and show
-`key_status`, `preflight` it, run recovery and the mux with your `Sink`, and
-render the results they return (`MultipassResult`, `RipOutcome`, `RemuxReport`).
+- `FREEMKV_PATCH_FLAT`: any value but `0` tries every way of reading on each bad range, in one
+  round, instead of in stages.
+- `FREEMKV_PATCH_FLAT_BUDGET`: seconds for each of them, 12 by default.

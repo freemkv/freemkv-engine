@@ -14,6 +14,10 @@ exclude = ["CLAUDE.md"]
 # freemkv-keysources.
 publish = false
 
+[features]
+# `freemkv_engine::test_api`, for tests (a dev-dependency only, never in a release build).
+test-util = []
+
 [dependencies]
 anyhow = "1"
 libfreemkv = "1.8"
@@ -37,6 +41,8 @@ tempfile = "3"
 # `test_util` fixtures (`aacs_state`, …) for this crate's tests (keys-upfront
 # KU-P1). CI resolves it through the sibling path patch.
 libfreemkv = { version = "1.8", features = ["test-util"] }
+# The crate's own `test_api` for its integration tests.
+freemkv-engine = { path = ".", features = ["test-util"] }
 
 [profile.release]
 lto = "thin"
