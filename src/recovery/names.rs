@@ -11,7 +11,9 @@
 //! A pass skips the sectors of an undo it could not roll back; the rename skips while any undo
 //! is left.
 
+use super::image_file::open_as_is;
 use super::mapfile::{self, Mapfile, SectorStatus};
+use crate::if_found;
 use libfreemkv::whole_disc::{DecryptedNames, ImageNames, NamesKept};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -31,9 +33,7 @@ const COMMITTED: u8 = 1;
 
 /// The undo sidecar of the ISO at `path`.
 pub(crate) fn names_undo_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(".names-undo");
-    PathBuf::from(s)
+    mapfile::with_suffix(path, ".names-undo")
 }
 
 // A point the rename passes; a test seam that can fail, drop a write or crash there.
@@ -159,7 +159,7 @@ fn apply(
         }
         return Err(e);
     }
-    let opened = hook(At::Open).and_then(|_| std::fs::OpenOptions::new().write(true).open(path));
+    let opened = hook(At::Open).and_then(|_| open_as_is(path));
     if let Err(e) = opened
         .and_then(|mut file| write_and_verify(&mut file, path, plan, unreadable, aacs, hook))
         .and_then(|_| mark_fills(path, &records))
@@ -258,13 +258,12 @@ pub(crate) fn settle_names_undo(path: &Path) -> Settled {
     let failed = |step: &str, e: &io::Error| {
         tracing::error!(target: "freemkv::udf", undo = %undo.display(), step, error = %e, "decrypted-name undo not settled; kept");
     };
-    let len = match std::fs::metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+    let len = match if_found(std::fs::metadata(path)) {
+        Ok(meta) => meta.map(|m| m.len()),
         Err(e) => {
             failed("stat image", &e);
             return lbas();
         }
-        Ok(m) => Some(m.len()),
     };
     let mut rolled_back = false;
     if len != Some(image_len) {
@@ -384,9 +383,7 @@ fn write_undo(undo: &Path, image_len: u64, records: &[Record]) -> io::Result<()>
     }
     let sum = checksum(&buf);
     buf[HEADER - 8..HEADER].copy_from_slice(&sum.to_le_bytes());
-    let mut tmp = undo.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let tmp = mapfile::with_suffix(undo, ".tmp");
     let write = || -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         let mut f = std::fs::OpenOptions::new()
@@ -444,7 +441,7 @@ fn parse_undo(bytes: &[u8]) -> Option<(u8, u64, Vec<Record>)> {
 }
 
 fn commit_undo(undo: &Path) -> io::Result<()> {
-    let mut f = std::fs::OpenOptions::new().write(true).open(undo)?;
+    let mut f = open_as_is(undo)?;
     f.seek(SeekFrom::Start(STATE_AT as u64))?;
     f.write_all(&[COMMITTED])?;
     f.sync_all()
@@ -455,10 +452,7 @@ fn remove_undo(undo: &Path) -> io::Result<()> {
     if FAIL_REMOVE.with(|f| f.get()) {
         return Err(io::Error::other("remove"));
     }
-    match std::fs::remove_file(undo) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
+    if_found(std::fs::remove_file(undo))?;
     // Best effort: a failed folder sync is logged by `dir`, never returned.
     if let Some(parent) = mapfile::parent_dir(undo) {
         libfreemkv::io::fsync::dir(parent);
@@ -489,7 +483,7 @@ fn restore(path: &Path, records: &[&Record]) -> io::Result<()> {
     if FAIL_RESTORE.with(|f| f.get()) {
         return Err(io::Error::other("restore"));
     }
-    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let mut file = open_as_is(path)?;
     for r in records {
         file.seek(SeekFrom::Start(r.lba as u64 * SECTOR))?;
         file.write_all(&r.bytes[..])?;
@@ -506,9 +500,8 @@ fn reset_fills(path: &Path, records: &[&Record]) -> io::Result<()> {
     if reset.is_empty() {
         return Ok(());
     }
-    let mut map = match Mapfile::load(&mapfile::mapfile_path_for(path)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        r => r?,
+    let Some(mut map) = if_found(Mapfile::load(&mapfile::mapfile_path_for(path)))? else {
+        return Ok(());
     };
     for r in reset {
         map.record(r.lba as u64 * SECTOR, SECTOR, r.status)?;

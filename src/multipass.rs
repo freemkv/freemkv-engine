@@ -8,7 +8,9 @@
 //! chosen from mapfile state, serves only the single-pass paths.
 
 use crate::job::Job;
-use crate::recovery::mapfile::{MapStats, Mapfile, SectorStatus, intersect, merge_byte_ranges};
+use crate::recovery::mapfile::{
+    MapStats, Mapfile, SectorStatus, intersect, merge_byte_ranges, range_bytes,
+};
 use crate::recovery::{CopyOptions, PatchOptions, SweepOptions};
 use crate::run::ProgressBridge;
 use crate::sink::{Level, RecoveryEvent, Sink};
@@ -370,13 +372,13 @@ fn resumed_progress(
     let within = crate::recovery::sweep_scope(map, scope).unwrap_or_else(|| vec![(0, total)]);
     let within = intersect(&within, &[(0, total)]);
     let tried = intersect(&within, &held);
-    let len = |ranges: &[(u64, u64)]| ranges.iter().map(|r| r.1).sum::<u64>();
-    let of = |status, over: &[(u64, u64)]| len(&intersect(&map.ranges_with(&[status]), over));
+    let of =
+        |status, over: &[(u64, u64)]| range_bytes(&intersect(&map.ranges_with(&[status]), over));
     let bytes_unreadable = of(SectorStatus::Unreadable, &tried);
     MapStats {
         bytes_good: of(SectorStatus::Finished, &held),
         bytes_unreadable,
-        bytes_pending: len(&within) - of(SectorStatus::Finished, &tried) - bytes_unreadable,
+        bytes_pending: range_bytes(&within) - of(SectorStatus::Finished, &tried) - bytes_unreadable,
         ..MapStats::default()
     }
 }
@@ -464,11 +466,10 @@ pub(crate) fn recover(
         );
         // A retry resumes what a failed attempt wrote, never a map the fresh sweep was still
         // to replace: that one's file is unchanged.
-        let map_file =
-            || match std::fs::metadata(&mapfile_path).and_then(|m| Ok((m.modified()?, m.len()))) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                stat => stat.map(Some),
-            };
+        let map_file = || {
+            let meta = std::fs::metadata(&mapfile_path);
+            crate::if_found(meta.and_then(|m| Ok((m.modified()?, m.len()))))
+        };
         let before = map_file().map_err(libfreemkv::Error::from)?;
         let mut attempt = 0u32;
         let mut last_err = None;

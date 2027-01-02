@@ -8,6 +8,7 @@ use super::rio::{RemuxIo, RemuxTiming};
 use super::verify::{verified_runtime, verify_watched};
 use super::{RemuxJob, RemuxReport};
 use crate::engine_halt::EngineHalt;
+use crate::if_found;
 use crate::image::ImageSource;
 use crate::sink::{Event, Level, Sink};
 use crate::speed::{file_speed, rated};
@@ -15,14 +16,8 @@ use libfreemkv::io::ArtifactLock;
 use std::io;
 use std::path::{Path, PathBuf};
 
-// Only NotFound means absent: EIO/ESTALE/permission errors surface, so a flaky
-// mount never reads as an empty folder.
 pub(super) fn target_present(path: &Path) -> io::Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
+    Ok(if_found(std::fs::symlink_metadata(path))?.is_some())
 }
 
 pub(super) fn refuse_existing(job: &RemuxJob) -> io::Result<()> {
@@ -213,10 +208,7 @@ pub(super) fn partial_path(target: &Path) -> PathBuf {
 }
 
 pub(super) fn remove_stale_partial(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        removed => removed,
-    }
+    if_found(std::fs::remove_file(path)).map(drop)
 }
 
 // Says what a completed mux did not carry over, before it lands on a file that may be whole.

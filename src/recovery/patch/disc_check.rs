@@ -68,10 +68,8 @@ impl DiscWitness {
         let want = (base, WITNESS_SECTORS * SECTOR);
         let mut image = vec![0u8; want.1 as usize];
         let mut held = Vec::new();
-        let mut f = match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+        let Some(mut f) = crate::if_found(std::fs::File::open(path))? else {
+            return Ok(None);
         };
         let read = map.ranges_with(&[SectorStatus::Finished]);
         for (pos, len) in mapfile::intersect(&[want], &read) {

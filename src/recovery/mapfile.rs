@@ -73,8 +73,13 @@ fn max_entries() -> usize {
 /// title. Callers that hold a `Disc` should prefer `Disc::mapfile_for`; this
 /// is the plain-path rule for callers that only have an output path.
 pub fn mapfile_path_for(iso_path: &Path) -> PathBuf {
-    let mut s = iso_path.as_os_str().to_os_string();
-    s.push(".mapfile");
+    with_suffix(iso_path, ".mapfile")
+}
+
+// `path` with `suffix` after its whole name, extension included.
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
     PathBuf::from(s)
 }
 
@@ -523,14 +528,9 @@ impl Mapfile {
             }
             if e.pos > cursor {
                 // Leading or internal gap — fill it as NonTried.
-                push_coalesced(
-                    &mut filled,
-                    MapEntry {
-                        pos: cursor,
-                        size: e.pos - cursor,
-                        status: SectorStatus::NonTried,
-                    },
-                );
+                let (pos, size) = (cursor, e.pos - cursor);
+                let status = SectorStatus::NonTried;
+                push_coalesced(&mut filled, MapEntry { pos, size, status });
             }
             cursor = e.pos.saturating_add(e.size);
             // Coalesced so a loaded map meets the maximal-run invariant `record()` relies on.
@@ -948,77 +948,66 @@ impl Mapfile {
         if self.disowned.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Write to a tempfile then rename for atomicity. Appending ".tmp"
-        // rather than `with_extension` so we don't clobber the original
-        // extension (which may already be ".mapfile").
-        let tmp = {
-            let mut s = self.path.clone().into_os_string();
-            s.push(".tmp");
-            PathBuf::from(s)
-        };
-        // Any `?` between creating the tmp and the final rename used to leave a
-        // partially-written `<path>.tmp` behind forever. Written as a closure so
-        // a single cleanup covers every early return.
+        // Write to a tempfile then rename for atomicity.
+        let tmp = with_suffix(&self.path, ".tmp");
+        // A closure, so that one cleanup below covers every early return.
         let write_tmp = |tmp: &std::path::Path| -> io::Result<()> {
-            {
-                // Unlink, then create exclusively: a symlink planted at the tmp name is
-                // removed, never written through.
-                let _ = std::fs::remove_file(tmp);
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(tmp)?;
-                // About 36 bytes an entry plus the headers: one write for most maps.
-                let size = 512 + 36 * self.entries.len();
-                let mut w = std::io::BufWriter::with_capacity(size.min(4 << 20), file);
-                writeln!(w, "# Rescue Logfile. Created by {}", self.version)?;
-                // Identity lines (KU §4.1): a disc hash and fingerprints only, never a key
-                // byte or a raw VID (J6); a legacy file is scrubbed on this first write.
-                if let Some(h) = &self.disc_hash {
-                    writeln!(w, "# freemkv-disc: {h}")?;
-                }
-                if let Some(fp) = &self.vidfp {
-                    writeln!(w, "# freemkv-vidfp: {}", hex_lower(fp))?;
-                }
-                for fp in &self.legacy_keyfps {
-                    writeln!(w, "# freemkv-legacy-keyfp: {}", hex_lower(fp))?;
-                }
-                if let Some(scope) = &self.scope {
-                    write!(w, "# freemkv-scope: ")?;
-                    for (i, (p, n)) in scope.iter().enumerate() {
-                        let sep = if i == 0 { "" } else { "," };
-                        write!(w, "{sep}0x{p:x}+0x{n:x}")?;
-                    }
-                    writeln!(w)?;
-                }
-                if let Some(raw) = self.raw {
-                    writeln!(w, "# freemkv-raw: {}", u8::from(raw))?;
-                }
-                if self.blanked > 0 {
-                    writeln!(w, "# freemkv-blanked: {}", self.blanked)?;
-                }
-                writeln!(w, "# Current pos / status / pass / pass_time")?;
-                writeln!(w, "0x000000000  ?  1  0")?;
-                writeln!(w, "#      pos        size  status")?;
-                for e in &self.entries {
-                    writeln!(
-                        w,
-                        "0x{:09x}  0x{:09x}    {}",
-                        e.pos,
-                        e.size,
-                        e.status.to_char()
-                    )?;
-                }
-                #[cfg(test)]
-                fire_write_hook(&self.path, HookAt::TmpBuffered);
-                w.flush()?;
-                // fsync the tmp file before the rename so bytes are durable (notably on
-                // NFS, where a rename can reach the server before the data does).
-                // Recover the File from the BufWriter to call sync_all.
-                let file = w.into_inner().map_err(|e| e.into_error())?;
-                file.sync_all()?;
+            // Unlink, then create exclusively: a symlink planted at the tmp name is
+            // removed, never written through.
+            let _ = std::fs::remove_file(tmp);
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(tmp)?;
+            // About 36 bytes an entry plus the headers: one write for most maps.
+            let size = 512 + 36 * self.entries.len();
+            let mut w = std::io::BufWriter::with_capacity(size.min(4 << 20), file);
+            writeln!(w, "# Rescue Logfile. Created by {}", self.version)?;
+            // Identity lines (KU §4.1): a disc hash and fingerprints only, never a key
+            // byte or a raw VID (J6); a legacy file is scrubbed on this first write.
+            if let Some(h) = &self.disc_hash {
+                writeln!(w, "# freemkv-disc: {h}")?;
             }
-            Ok(())
+            if let Some(fp) = &self.vidfp {
+                writeln!(w, "# freemkv-vidfp: {}", hex_lower(fp))?;
+            }
+            for fp in &self.legacy_keyfps {
+                writeln!(w, "# freemkv-legacy-keyfp: {}", hex_lower(fp))?;
+            }
+            if let Some(scope) = &self.scope {
+                write!(w, "# freemkv-scope: ")?;
+                for (i, (p, n)) in scope.iter().enumerate() {
+                    let sep = if i == 0 { "" } else { "," };
+                    write!(w, "{sep}0x{p:x}+0x{n:x}")?;
+                }
+                writeln!(w)?;
+            }
+            if let Some(raw) = self.raw {
+                writeln!(w, "# freemkv-raw: {}", u8::from(raw))?;
+            }
+            if self.blanked > 0 {
+                writeln!(w, "# freemkv-blanked: {}", self.blanked)?;
+            }
+            writeln!(w, "# Current pos / status / pass / pass_time")?;
+            writeln!(w, "0x000000000  ?  1  0")?;
+            writeln!(w, "#      pos        size  status")?;
+            for e in &self.entries {
+                writeln!(
+                    w,
+                    "0x{:09x}  0x{:09x}    {}",
+                    e.pos,
+                    e.size,
+                    e.status.to_char()
+                )?;
+            }
+            #[cfg(test)]
+            fire_write_hook(&self.path, HookAt::TmpBuffered);
+            w.flush()?;
+            // fsync the tmp file before the rename so bytes are durable (notably on
+            // NFS, where a rename can reach the server before the data does).
+            // Recover the File from the BufWriter to call sync_all.
+            let file = w.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()
         };
         let landed = write_tmp(&tmp).and_then(|()| {
             // Re-check: the tmp write may have hung past a disown. A disown landing after this
@@ -1272,6 +1261,11 @@ pub(crate) fn merge_byte_ranges(ranges: &mut [(u64, u64)]) -> Vec<(u64, u64)> {
     out
 }
 
+/// The bytes `ranges` hold together.
+pub(crate) fn range_bytes(ranges: &[(u64, u64)]) -> u64 {
+    ranges.iter().map(|&(_, n)| n).sum()
+}
+
 /// The parts of `ranges` that lie inside `scope` (both sorted, merged byte ranges): one
 /// walk over the two lists together.
 pub(crate) fn intersect(ranges: &[(u64, u64)], scope: &[(u64, u64)]) -> Vec<(u64, u64)> {
@@ -1406,19 +1400,14 @@ mod status_set_tests;
 // Loads a mapfile, distinguishing "there isn't one" from "there is one and it is unreadable" —
 // shared CLASSIFICATION, per-caller fail-safe VALUE.
 pub(crate) fn load_if_present(path: &std::path::Path) -> io::Result<Option<Mapfile>> {
-    match Mapfile::load(path) {
-        Ok(m) => Ok(Some(m)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => {
-            tracing::warn!(
-                target: "freemkv::disc",
-                path = %path.display(),
-                error = %e,
-                "mapfile exists but could not be read; treating damage as unknown",
-            );
-            Err(e)
-        }
-    }
+    crate::if_found(Mapfile::load(path)).inspect_err(|e| {
+        tracing::warn!(
+            target: "freemkv::disc",
+            path = %path.display(),
+            error = %e,
+            "mapfile exists but could not be read; treating damage as unknown",
+        );
+    })
 }
 
 #[cfg(test)]

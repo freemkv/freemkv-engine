@@ -563,7 +563,8 @@ fn fresh_null_map(map: &Path) -> crate::Result<()> {
             })?;
         }
     }
-    crate::recovery::stale_mapfile_removed(std::fs::remove_file(map))
+    crate::if_found(std::fs::remove_file(map))?;
+    Ok(())
 }
 
 // A mount that gives every file one owner may refuse the mode or have none to set: the folder
@@ -757,7 +758,7 @@ fn scoped_pass(
     } else {
         let opts = crate::SweepOptions {
             decrypt,
-            resume: map_path.try_exists().map_err(Error::from)?,
+            resume: map_path.try_exists()?,
             batch_sectors: None,
             skip_on_error: multipass,
             progress: Some(&bridge),
@@ -938,9 +939,7 @@ fn title(
             }
         },
     };
-    Ok(Report::Title {
-        outcome: outcome.map_err(Error::from)?,
-    })
+    Ok(Report::Title { outcome: outcome? })
 }
 
 // A title of the drive at `device`, opened, scanned and keyed here (no ring in hand: one

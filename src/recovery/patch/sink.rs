@@ -7,7 +7,7 @@ use libfreemkv::disc::bytes_bad_in_title;
 use libfreemkv::error::{Error, Result};
 use libfreemkv::io::pipeline::{Flow, Pipeline, Sink};
 
-use super::super::mapfile::{self, MapStats, Mapfile, SectorStatus};
+use super::super::mapfile::{self, MapStats, Mapfile, SectorStatus, range_bytes};
 use super::super::section_recover::RecoverySink;
 use super::super::{ImageFile, ImageOut};
 
@@ -114,12 +114,9 @@ impl SharedPatchState {
         let bad_ranges = map.ranges_with(&mapfile::damage_sector_statuses());
         let (bad_bytes_in_title, located) = title_damage(title, &bad_ranges, scope);
         let damage_in_scope = match map.scope() {
-            Some(scope) => mapfile::intersect(&bad_ranges, scope),
-            None => bad_ranges,
-        }
-        .iter()
-        .map(|r| r.1)
-        .sum();
+            Some(scope) => range_bytes(&mapfile::intersect(&bad_ranges, scope)),
+            None => range_bytes(&bad_ranges),
+        };
         Self {
             stats: map.stats(),
             bad_bytes_in_title,
@@ -230,7 +227,7 @@ impl PatchSink {
         must_sync: bool,
         title: Option<libfreemkv::DiscTitle>,
     ) -> Result<(Self, Arc<Mutex<SharedPatchState>>)> {
-        let file = libfreemkv::io::WritebackFile::open(path).map_err(Error::from)?;
+        let file = libfreemkv::io::WritebackFile::open(path)?;
         Ok(PatchSink::over(file, map, must_sync, title))
     }
 }
@@ -303,9 +300,7 @@ pub(super) fn lock_snapshot(
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// No `close_stopped` override (the default `close`): this sink renames nothing, and a
-// data-less mapfile flush would claim sectors not yet durable. T8: "halted: **Stopped**
-// (not a failure)" once the teardown's wait ends; the disowned mapfile keeps the resumable record.
+// No `close_stopped` override, as for `SweepSink`.
 impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
     type Output = PatchSummary;
 
@@ -327,30 +322,7 @@ impl<F: ImageFile> Sink<PatchItem> for PatchSink<F> {
     }
 
     fn close(mut self) -> std::result::Result<Self::Output, Error> {
-        // Drain in-flight writeback then fsync; failure matters only where the output must
-        // sync ([`super::super::output_must_sync`]).
-        if let Err(e) = self.out.file.sync_all() {
-            if self.out.must_sync {
-                tracing::warn!(
-                    target: "freemkv::disc",
-                    phase = "patch.sync.failed",
-                    error = %e,
-                    os_error = e.raw_os_error(),
-                    error_kind = ?e.kind(),
-                    "patch: sync_all failed"
-                );
-                // The data is not durable: the dropped map must not flush it as Finished.
-                self.out.map.disown_handle().disown();
-                return Err(Error::from(e));
-            }
-            tracing::warn!(
-                target: "freemkv::disc",
-                phase = "patch.sync.skipped",
-                error = %e,
-                "patch: the output could not be synced; it is no file or block device, so the pass goes on"
-            );
-        }
-        self.out.map.flush().map_err(Error::from)?;
+        self.out.finish("patch")?;
         // Final republish so anyone reading the shared snapshot after
         // `Pipeline::finish` sees the post-flush state; the snapshot's
         // contract is that it stays current through close.

@@ -865,11 +865,7 @@ fn key_file_unread(
 // refused (MapfileInvalid, judgement 6), and one that cannot be read is an I/O error.
 pub(crate) fn load_sidecar(src: &ImageSource) -> crate::Result<Option<Mapfile>> {
     let path = crate::mapfile_path_for(src.path());
-    match Mapfile::load(&path) {
-        Ok(map) => Ok(Some(map)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(sidecar_error(e)),
-    }
+    crate::if_found(Mapfile::load(&path)).map_err(sidecar_error)
 }
 
 // A sidecar mapfile's load error as its code.
