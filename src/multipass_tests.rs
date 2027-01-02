@@ -3,7 +3,9 @@ use crate::DamageSeverity::{self, Clean, Cosmetic, Moderate, Serious};
 use crate::NoopSink;
 use crate::SectorStatus::{Finished, NonScraped, NonTried, NonTrimmed, Unreadable};
 use crate::test_api::{multipass_rip, multipass_rip_staged, multipass_rip_with};
-use crate::test_fixtures::{Host, Runs, clean, dead_bus, edit_map, heals_after, marked, plant};
+use crate::test_fixtures::{
+    Host, Runs, audio_title, clean, dead_bus, edit_map, heals_after, marked, plant,
+};
 use libfreemkv::{Disc, DiscTitle, Error, Halt, SectorSource};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1162,33 +1164,6 @@ fn measured_titles_of_a_selection_needing_review_are_its_candidates() {
         crate::test_fixtures::disc_of(vec![clip(1, "a", 0, "eng"), clip(2, "b", 100, "deu")]);
     let job = raw_job(Path::new("x.iso")).with_selection(crate::Selection::Episodes);
     assert_eq!(first_lbas(&measured_titles(&disc, &job)), [0, 100]);
-}
-
-fn audio_title(extents: &[(u32, u32)], language: &str) -> DiscTitle {
-    let extents: Vec<_> = extents
-        .iter()
-        .map(|&(start_lba, sector_count)| libfreemkv::disc::Extent {
-            start_lba,
-            sector_count,
-        })
-        .collect();
-    let mut title = test_title(0, extents.iter().map(|e| e.sector_count).sum());
-    title.selection_evidence.segments =
-        libfreemkv::disc::ContentSegment::from_cell_extents(&extents);
-    title.extents = extents;
-    title
-        .streams
-        .push(libfreemkv::Stream::Audio(libfreemkv::AudioStream {
-            pid: 0x80,
-            codec: libfreemkv::Codec::Ac3,
-            channels: libfreemkv::AudioChannels::Stereo,
-            language: language.into(),
-            sample_rate: libfreemkv::SampleRate::S48,
-            secondary: false,
-            purpose: libfreemkv::LabelPurpose::Normal,
-            label: Default::default(),
-        }));
-    title
 }
 
 fn german() -> crate::StreamFilter {
