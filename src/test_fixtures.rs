@@ -1035,6 +1035,40 @@ pub(crate) fn labelled(
     })
 }
 
+/// Every read succeeds.
+pub(crate) fn all_reads() -> Before {
+    Box::new(|_, _| None)
+}
+
+/// The `sectors` from `first` on never read.
+pub(crate) fn dead_from(first: u32, sectors: u32) -> Before {
+    Box::new(move |lba, count| {
+        let hit = lba < first + sectors && lba + u32::from(count) > first;
+        hit.then(|| medium_error(lba))
+    })
+}
+
+/// A unit attention of this ASC on the first read, and a bus lost for the reads numbered `lost`.
+pub(crate) fn attention_then_lost(asc: u8, lost: std::ops::Range<u32>) -> Before {
+    let mut read = 0;
+    Box::new(move |lba, _| {
+        read += 1;
+        match read {
+            1 => Some(sense_error(lba, 0x06, asc)),
+            _ => lost.contains(&read).then(dead_bus),
+        }
+    })
+}
+
+/// The image of a disc of `disc` sectors labelled `A`, zeros but for its descriptor, cut or grown
+/// with 0x77 to `len` sectors.
+pub(crate) fn image_of_a(disc: usize, len: usize) -> Vec<u8> {
+    let mut image = vec![0u8; disc * 2048];
+    image[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'A'));
+    image.resize(len * 2048, 0x77);
+    image
+}
+
 /// Every pass tick reported, in order.
 #[derive(Default)]
 pub(crate) struct PassTicks(Mutex<Vec<libfreemkv::progress::PassProgress>>);

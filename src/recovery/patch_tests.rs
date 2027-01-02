@@ -1,8 +1,8 @@
 use super::*;
 use crate::test_api::{patch, patch_with};
 use crate::test_fixtures::{
-    Before, PassTicks, Rip, assert_err, dead_bus, filled, fn_reader, labelled, medium_error, plant,
-    pvd, sense_error,
+    Before, PassTicks, Rip, all_reads, assert_err, attention_then_lost, dead_from, filled,
+    fn_reader, image_of_a, labelled, medium_error, plant, pvd, sense_error,
 };
 use mapfile::SectorStatus::{Finished, NonTried, NonTrimmed, Unreadable};
 use std::ops::Range;
@@ -932,43 +932,10 @@ fn pass_over(image: &[u8], bad: &[u64], reader: &mut dyn SectorSource) -> After 
     }
 }
 
-/// The image of the disc labelled `A`, its other descriptor sectors `rest`, with `excess`
-/// sectors of something else past the disc's end.
-fn image_of_a(rest: u8, excess: usize) -> Vec<u8> {
-    let mut image = vec![0u8; 200 * 2048];
-    image[16 * 2048..48 * 2048].fill(rest);
-    image[16 * 2048..17 * 2048].copy_from_slice(&pvd(b'A'));
-    image.resize((200 + excess) * 2048, 0x77);
-    image
-}
-
-fn all_reads() -> Before {
-    Box::new(|_, _| None)
-}
-
-fn dead_from(first: u32, sectors: u32) -> Before {
-    Box::new(move |lba, count| {
-        let hit = lba < first + sectors && lba + u32::from(count) > first;
-        hit.then(|| medium_error(lba))
-    })
-}
-
-/// A unit attention of this ASC on the first read, and a bus lost for the reads numbered `lost`.
-fn attention_then_lost(asc: u8, lost: Range<u32>) -> Before {
-    let mut read = 0;
-    Box::new(move |lba, _| {
-        read += 1;
-        match read {
-            1 => Some(sense_error(lba, 0x06, asc)),
-            _ => lost.contains(&read).then(dead_bus),
-        }
-    })
-}
-
 #[test]
 fn a_patch_with_another_disc_in_the_drive_is_refused() {
-    let short = image_of_a(0, 0);
-    let long = image_of_a(0, 10);
+    let short = image_of_a(200, 200);
+    let long = image_of_a(200, 210);
     let cases: [(&str, &[u8], &[u64], Before); 5] = [
         ("seen at once", &short, &[100], all_reads()),
         // One dead sector does not hide the descriptor that names the disc.
@@ -1000,10 +967,11 @@ fn a_patch_with_another_disc_in_the_drive_is_refused() {
 
 #[test]
 fn a_patch_goes_on_unless_another_disc_is_proven() {
-    let image = image_of_a(0, 0);
+    let image = image_of_a(200, 200);
     // As the disc holds it.
-    let read = image_of_a(0x5A, 0);
-    let long = image_of_a(0, 10);
+    let mut read = image.clone();
+    read[17 * 2048..48 * 2048].fill(0x5A);
+    let long = image_of_a(200, 210);
     type Case<'a> = (&'a str, u8, &'a [u8], &'a [u64], Before, usize);
     let cases: [Case<'_>; 7] = [
         ("same disc", b'A', &image, &[100], all_reads(), 200),
@@ -1068,7 +1036,7 @@ fn a_patch_goes_on_unless_another_disc_is_proven() {
 // The first read reports a change (06/28), so the disc is another until shown to be the same.
 #[test]
 fn a_change_reported_before_the_pass_aborts_it_unless_the_disc_is_the_same() {
-    let image = image_of_a(0, 0);
+    let image = image_of_a(200, 200);
     for (case, lost, unreadable_image, bus) in [
         ("another disc", 0..0, 0, false),
         // One lost reply looks like a lost bus: asked again, the disc shows itself.

@@ -352,7 +352,7 @@ fn a_resumed_owner_waits_under_another_spelling() {
 // Stop's counts must all come from one.
 #[test]
 fn a_stopped_pass_reports_the_counts_of_one_save() {
-    use crate::recovery::sweep_contract_tests::{Labelled, disc};
+    use crate::recovery::sweep_contract_tests::disc;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -409,14 +409,10 @@ fn a_stopped_pass_reports_the_counts_of_one_save() {
     };
     let op = libfreemkv::Halt::new();
     let stop = op.clone();
-    let mut reader = Labelled {
-        label: b'A',
-        sectors: 200,
-        before: Box::new(move |_, _| {
-            stop.cancel();
-            None
-        }),
-    };
+    let mut reader = crate::test_fixtures::labelled(b'A', 200, move |_, _| {
+        stop.cancel();
+        None
+    });
     let halt = crate::EngineHalt::new(&op, None).with_watched_sink(&sink);
     let opts = crate::PatchOptions::for_patch_pass(false, None);
     let out = crate::recovery::patch_titled(&d, &mut reader, &iso, &opts, &halt, None, None)
