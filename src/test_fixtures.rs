@@ -790,6 +790,24 @@ pub(crate) fn clip_title(
     title
 }
 
+/// A two-hour title whose cells are `extents`, with one audio track.
+pub(crate) fn audio_title(extents: &[(u32, u32)], language: &str) -> libfreemkv::DiscTitle {
+    let extents: Vec<_> = extents
+        .iter()
+        .map(|&(start_lba, sector_count)| libfreemkv::disc::Extent {
+            start_lba,
+            sector_count,
+        })
+        .collect();
+    let mut title = clip_title(0, "a", 7200.0, language);
+    title.clips.clear();
+    let sectors: u32 = extents.iter().map(|e| e.sector_count).sum();
+    title.size_bytes = u64::from(sectors) * 2048;
+    title.selection_evidence.segments = ContentSegment::from_cell_extents(&extents);
+    title.extents = extents;
+    title
+}
+
 /// Tag `title`'s one audio stream English and add a German AC-3 one no packet carries: two
 /// tracks a mux can mark default.
 pub(crate) fn add_german_audio(title: &mut libfreemkv::DiscTitle) {
