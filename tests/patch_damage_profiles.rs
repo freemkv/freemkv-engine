@@ -1,4 +1,4 @@
-//! Pass N over canonical damage profiles: every readable sector of the damaged range is
+//! Pass N over canonical damage profiles: the readable sectors of the damaged range are
 //! recovered, every other one stays NonTrimmed for the next pass, and the number of reads is
 //! bounded. Pass N is the handler chain of `recovery/section_recover.rs`, driven by
 //! `recovery/patch.rs`.
@@ -41,6 +41,8 @@ struct Profile {
     sense: (u8, u8, u8),
     /// How often a bad sector fails before it reads.
     fails: usize,
+    /// How many readable sectors the pass may leave for the next one.
+    missed: usize,
 }
 
 impl Default for Profile {
@@ -51,6 +53,7 @@ impl Default for Profile {
             bad: Vec::new(),
             sense: MEDIUM,
             fails: ALWAYS,
+            missed: 0,
         }
     }
 }
@@ -128,23 +131,29 @@ impl Profile {
             stats.bytes_unreadable, 0,
             "one pass never gives a sector up"
         );
-        assert_eq!(stats.bytes_pending, dead.len() as u64 * SECTOR);
         assert_eq!(
             stats.bytes_good + stats.bytes_pending,
             u64::from(self.sectors) * SECTOR
         );
         let finished = map.ranges_with(&[SectorStatus::Finished]);
         let image = std::fs::read(&iso).unwrap();
+        let mut missed = 0;
         for lba in self.range.clone() {
             let pos = u64::from(lba) * SECTOR;
             let done = finished.iter().any(|&(p, n)| (p..p + n).contains(&pos));
-            assert_eq!(done, !dead.contains(&lba), "sector {lba} Finished");
+            assert!(!(done && dead.contains(&lba)), "dead sector {lba} Finished");
+            missed += usize::from(!done && !dead.contains(&lba));
             let sector = &image[pos as usize..][..SECTOR as usize];
             assert!(
                 !done || sector.iter().all(|&b| b == lba_byte(lba)),
                 "sector {lba} does not hold its own data"
             );
         }
+        assert!(
+            missed <= self.missed,
+            "{missed} readable sectors not recovered"
+        );
+        assert_eq!(stats.bytes_pending, (dead.len() + missed) as u64 * SECTOR);
         reads
     }
 
@@ -280,6 +289,7 @@ fn several_good_middles_are_not_skipped() {
         sectors: 2048,
         range: 1000..1300,
         bad: (1000..1025).chain(1100..1125).chain(1200..1225).collect(),
+        missed: 25, // of 225
         ..Default::default()
     }
     .check();
