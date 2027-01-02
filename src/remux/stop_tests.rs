@@ -6,9 +6,11 @@
 //! `sync` keeps libfreemkv's `durable_sync_file` contract (LP19): it reports each piece,
 //! fails `SyncTimeout` only after its window with no piece, and ends `Halted` on a cancel.
 
-use super::tests::{Events, job, mkv, outcome, title, writes};
+use super::tests::{job, mkv, outcome, title, writes};
 use super::*;
 use crate::image::open_image_with;
+use crate::sink::Progress;
+use crate::test_fixtures::{Answer, Calls, Fx, K1, K2, StopWhen, bd_image, factory};
 use libfreemkv::halt::Liveness as Counter;
 use libfreemkv::io::artifact_lock::lock_path as sidecar_for;
 use std::sync::Mutex;
@@ -38,6 +40,16 @@ struct ReadPlan {
     delay: Duration,
     // Bytes returned before every later read blocks until `release`.
     block_after: Option<u64>,
+}
+
+impl ReadPlan {
+    fn slow(chunk: usize, delay: Duration) -> Self {
+        Self {
+            chunk,
+            delay,
+            block_after: None,
+        }
+    }
 }
 
 // What the folder sync after the rename does. Only Unix syncs the folder (`sync_parent`),
@@ -70,6 +82,33 @@ struct FakeIo {
 }
 
 impl FakeIo {
+    /// Syncs and reads at once.
+    fn plain() -> Self {
+        Self::new(SyncPlan::default(), ReadPlan::default())
+    }
+
+    /// A sync of `pieces`, `gap` apart.
+    fn syncing(pieces: u64, gap: Duration) -> Self {
+        let plan = SyncPlan {
+            pieces,
+            gap,
+            ..SyncPlan::default()
+        };
+        Self::new(plan, ReadPlan::default())
+    }
+
+    /// Reads of `chunk` bytes, `delay` before each.
+    fn reading(chunk: usize, delay: Duration) -> Self {
+        Self::new(SyncPlan::default(), ReadPlan::slow(chunk, delay))
+    }
+
+    /// Reads that hang once `bytes` were read.
+    fn hanging_after(bytes: u64) -> Self {
+        let mut rio = Self::reading(16, Duration::ZERO);
+        rio.read.block_after = Some(bytes);
+        rio
+    }
+
     fn new(sync: SyncPlan, read: ReadPlan) -> Self {
         Self {
             timing: RemuxTiming {
@@ -211,9 +250,7 @@ impl Read for Throttled {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let so_far = self.returned.load(Ordering::SeqCst);
         if self.block_after.is_some_and(|b| so_far >= b) {
-            while !self.release.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            await_flag(&self.release);
         }
         std::thread::sleep(self.delay);
         let n = buf.len().min(self.chunk);
@@ -229,27 +266,42 @@ impl Seek for Throttled {
     }
 }
 
-// Records `(pass, bytes_done, bytes_total, at)` for every progress call, plus phase order.
+/// A front end that keeps what it is told, and stops when `cancel` is set.
 #[derive(Default)]
 struct Watch {
-    progress: Mutex<Vec<(String, u64, u64, Instant)>>,
+    progress: Mutex<Vec<(Progress, Instant)>>,
     phases: Mutex<Vec<String>>,
+    lines: Mutex<Vec<String>>,
     verdicts: AtomicUsize,
+    replaced: AtomicUsize,
     cancel: AtomicBool,
+    /// The phase whose start sets `cancel`.
+    cancel_at: Option<&'static str>,
 }
 
 impl Sink for Watch {
-    fn progress(&self, p: &crate::sink::Progress) {
-        let at = Instant::now();
-        let row = (p.pass.to_string(), p.bytes_done, p.bytes_total, at);
+    fn progress(&self, p: &Progress) {
+        let row = (p.clone(), Instant::now());
         self.progress.lock().unwrap().push(row);
     }
+    fn log(&self, _level: Level, msg: &str) {
+        self.lines.lock().unwrap().push(msg.to_string());
+    }
     fn event(&self, e: &Event<'_>) {
-        if let Event::Phase { name } = e {
-            self.phases.lock().unwrap().push(name.to_string());
-        }
-        if matches!(e, Event::Verify { .. }) {
-            self.verdicts.fetch_add(1, Ordering::SeqCst);
+        match e {
+            Event::Phase { name } => {
+                self.phases.lock().unwrap().push(name.to_string());
+                if self.cancel_at == Some(*name) {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            Event::Verify { .. } => {
+                self.verdicts.fetch_add(1, Ordering::SeqCst);
+            }
+            Event::Replaced { .. } => {
+                self.replaced.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
         }
     }
     fn should_cancel(&self) -> bool {
@@ -258,51 +310,133 @@ impl Sink for Watch {
 }
 
 impl Watch {
+    fn cancelling_at(phase: &'static str) -> Self {
+        Self {
+            cancel_at: Some(phase),
+            ..Self::default()
+        }
+    }
+
+    /// The `(bytes_done, bytes_total, at)` of each progress call of `pass`.
     fn of(&self, pass: &str) -> Vec<(u64, u64, Instant)> {
         let rows = self.progress.lock().unwrap();
         rows.iter()
-            .filter(|r| r.0 == pass)
-            .map(|r| (r.1, r.2, r.3))
+            .filter(|(p, _)| p.pass == pass)
+            .map(|(p, at)| (p.bytes_done, p.bytes_total, *at))
             .collect()
     }
-}
-
-fn run(
-    target: &Path,
-    sink: &dyn Sink,
-    op: &Halt,
-    rio: &dyn RemuxIo,
-    mux: impl FnOnce(&str) -> io::Result<libfreemkv::MuxOutcome>,
-) -> io::Result<RemuxReport> {
-    let halt = EngineHalt::new(op, None).with_sink(sink);
-    let j = job(target.to_path_buf(), true);
-    land_verified(&j, 0, &title(600.0), sink, &halt, rio, mux)
 }
 
 fn good() -> Vec<u8> {
     mkv(600.0, Some(598), 1)
 }
 
-// "`.partial` removed; target bytes and mtime unchanged; no `.lock` left" (ET14, ET16).
-fn untouched(target: &Path, mtime: std::time::SystemTime) {
-    assert_eq!(
-        std::fs::read(target).unwrap(),
-        b"old",
-        "target bytes changed"
-    );
-    assert_eq!(
-        std::fs::metadata(target).unwrap().modified().unwrap(),
-        mtime
-    );
-    assert!(!partial_path(target).exists(), ".partial left behind");
-    assert!(!sidecar_for(target).exists(), ".lock left behind");
+/// A folder of its own for the remux to `Movie.mkv`.
+struct Movie {
+    dir: tempfile::TempDir,
+    target: PathBuf,
+    /// When the movie already there was written.
+    mtime: Option<std::time::SystemTime>,
 }
 
-fn old_target(dir: &Path) -> (PathBuf, std::time::SystemTime) {
-    let target = dir.join("Movie.mkv");
-    std::fs::write(&target, b"old").unwrap();
-    let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
-    (target, mtime)
+impl Movie {
+    /// Nothing there yet.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self {
+            target: dir.path().join("Movie.mkv"),
+            dir,
+            mtime: None,
+        }
+    }
+
+    /// An old one is there.
+    fn old() -> Self {
+        let mut movie = Self::new();
+        std::fs::write(&movie.target, b"old").unwrap();
+        movie.mtime = Some(movie.modified());
+        movie
+    }
+
+    fn modified(&self) -> std::time::SystemTime {
+        std::fs::metadata(&self.target).unwrap().modified().unwrap()
+    }
+
+    /// A remux of a ten-minute title through `rio`, `mux` standing in for its mux.
+    fn remux(
+        &self,
+        sink: &dyn Sink,
+        op: &Halt,
+        rio: &dyn RemuxIo,
+        mux: impl FnOnce(&str) -> io::Result<libfreemkv::MuxOutcome>,
+    ) -> io::Result<RemuxReport> {
+        let halt = EngineHalt::new(op, None).with_sink(sink);
+        let job = job(self.target.clone(), true);
+        land_verified(&job, 0, &title(600.0), sink, &halt, rio, mux)
+    }
+
+    /// As [`Movie::remux`], of a mux that writes a whole title.
+    fn land(&self, sink: &dyn Sink, op: &Halt, rio: &dyn RemuxIo) -> io::Result<RemuxReport> {
+        self.remux(sink, op, rio, writes(good(), true))
+    }
+
+    /// The job of a remux of title 1 of a two-title image, which is written beside the target.
+    fn job_of_image(&self) -> (Fx, RemuxJob) {
+        let fx = bd_image(&[Some(K1), Some(K2)], 2);
+        let job = RemuxJob {
+            iso: ImageSource::Iso(fx.write(self.dir.path(), "d.iso")),
+            title: Some(1),
+            ..job(self.target.clone(), true)
+        };
+        (fx, job)
+    }
+
+    /// The target's `.lock`, held by another remux.
+    fn lock_held(&self) -> Cleanup {
+        Cleanup {
+            partial: None,
+            lock: Some(ArtifactLock::acquire(&self.target, &[], &Halt::new()).unwrap()),
+            remove: OsRemuxIo.remover(),
+            wait: Duration::from_secs(5),
+        }
+    }
+
+    #[track_caller]
+    fn nothing_beside(&self, case: &str) {
+        let partial = partial_path(&self.target);
+        assert!(!partial.exists(), "{case}: .partial left behind");
+        let lock = sidecar_for(&self.target);
+        assert!(!lock.exists(), "{case}: .lock left behind");
+    }
+
+    /// "`.partial` removed; target bytes and mtime unchanged; no `.lock` left" (ET14, ET16).
+    #[track_caller]
+    fn untouched(&self, case: &str) {
+        assert_eq!(std::fs::read(&self.target).unwrap(), b"old", "{case}");
+        assert_eq!(Some(self.modified()), self.mtime, "{case}");
+        self.nothing_beside(case);
+    }
+
+    /// The remux was stopped, and the movie is [`untouched`](Movie::untouched).
+    #[track_caller]
+    fn stopped(&self, result: io::Result<RemuxReport>, case: &str) {
+        let e = result.unwrap_err();
+        assert!(libfreemkv::is_halt(&e), "{case}: {e}");
+        self.untouched(case);
+    }
+
+    /// The remux failed with `code`, and the movie is [`untouched`](Movie::untouched).
+    #[track_caller]
+    fn failed(&self, result: io::Result<RemuxReport>, code: u16) {
+        let e = result.unwrap_err();
+        assert_eq!(crate::error_code(&e), Some(code), "{e}");
+        self.untouched(&e.to_string());
+    }
+}
+
+/// The keys of [`Movie::job_of_image`]'s image.
+fn online() -> libfreemkv::KeySourceFactory {
+    factory(&[(Answer::Online, &[K1, K2])], &Calls::default())
 }
 
 fn cancel_later(flag: impl FnOnce() + Send + 'static, after: Duration) {
@@ -312,505 +446,74 @@ fn cancel_later(flag: impl FnOnce() + Send + 'static, after: Duration) {
     });
 }
 
+/// Waits until `flag` is set.
+fn await_flag(flag: &AtomicBool) {
+    while !flag.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until the `.lock` of `target` is there, or is gone.
+fn await_lock(target: &Path, there: bool, at_most: Duration) {
+    let t0 = Instant::now();
+    while sidecar_for(target).exists() != there && t0.elapsed() < at_most {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(sidecar_for(target).exists(), there);
+}
+
+// ── The lock on the target ──
+
 // ET12 `remux_takes_target_lock` — §4.2: "`land_verified` … takes `<target>.lock` … **before**
 // creating `.partial`, so two remuxes of one library file cannot interleave."
 #[test]
 fn remux_takes_target_lock() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = Arc::new(dir.path().join("Movie.mkv"));
+    let movie = Movie::new();
     let (go, wait) = std::sync::mpsc::channel::<()>();
-    let second_muxed = Arc::new(AtomicBool::new(false));
-    let t1 = target.clone();
-    let first = std::thread::spawn(move || {
-        run(&t1, &Events::default(), &Halt::new(), &OsRemuxIo, |dest| {
-            let path = dest.strip_prefix("mkv://").unwrap().to_string();
-            std::fs::write(&path, good())?;
-            wait.recv().unwrap(); // holds the lock with `.partial` written
-            Ok(outcome(true))
-        })
+    let second_muxed = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let go = go; // a failed check drops it, which ends the wait below
+        let first = s.spawn(|| {
+            movie.remux(&Watch::default(), &Halt::new(), &OsRemuxIo, move |dest| {
+                let done = writes(good(), true)(dest);
+                wait.recv().unwrap(); // holds the lock with `.partial` written
+                done
+            })
+        });
+        await_lock(&movie.target, true, Duration::from_secs(30));
+        let second = s.spawn(|| {
+            movie.remux(&Watch::default(), &Halt::new(), &OsRemuxIo, |dest| {
+                second_muxed.store(true, Ordering::SeqCst);
+                writes(mkv(600.0, Some(597), 2), true)(dest)
+            })
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let muxed = second_muxed.load(Ordering::SeqCst);
+        go.send(()).unwrap();
+        assert!(!muxed, "two writers on <target>.partial");
+        first.join().unwrap().expect("the first lands");
+        let second = second.join().unwrap().expect("the second follows it");
+        assert_eq!(second.verified.tracks.len(), 2, "the second's output");
     });
-    let t0 = Instant::now();
-    while !sidecar_for(&target).exists() && t0.elapsed() < Duration::from_secs(30) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(
-        sidecar_for(&target).exists(),
-        "the first remux holds <target>.lock"
-    );
-    let (t2, seen) = (target.clone(), second_muxed.clone());
-    let second = std::thread::spawn(move || {
-        run(&t2, &Events::default(), &Halt::new(), &OsRemuxIo, |dest| {
-            seen.store(true, Ordering::SeqCst);
-            writes(mkv(600.0, Some(597), 2), true)(dest)
-        })
-    });
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        !second_muxed.load(Ordering::SeqCst),
-        "two writers on <target>.partial"
-    );
-    go.send(()).unwrap();
-    first.join().unwrap().expect("the first lands");
-    let r = second
-        .join()
-        .unwrap()
-        .expect("the second proceeds after the first");
-    assert_eq!(
-        r.verified.tracks.len(),
-        2,
-        "the target is the second's output"
-    );
-    assert!(!sidecar_for(&target).exists(), "<target>.lock is gone");
+    movie.nothing_beside("both landed");
 }
 
 // ET12, the other arm — T10 (§3.1): "`TimedOut{artifact_lock}` (E9073)" after the window with
 // no progress from a frozen holder.
 #[test]
 fn remux_lock_wait_times_out_on_a_frozen_holder() {
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let _held = Cleanup {
-        partial: None,
-        lock: Some(ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()),
-        remove: OsRemuxIo.remover(),
-        wait: Duration::from_secs(5),
-    };
-    let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    let movie = Movie::old();
+    let held = movie.lock_held();
     let muxed = AtomicBool::new(false);
-    let e = run(&target, &Events::default(), &Halt::new(), &rio, |_| {
+    let rio = FakeIo::plain();
+    let result = movie.remux(&Watch::default(), &Halt::new(), &rio, |_| {
         muxed.store(true, Ordering::SeqCst);
         Ok(outcome(true))
-    })
-    .unwrap_err();
-    assert_eq!(crate::error_code(&e), Some(libfreemkv::error::E_TIMED_OUT));
-    assert!(!muxed.load(Ordering::SeqCst));
-    assert_eq!(std::fs::read(&target).unwrap(), b"old");
-    assert_eq!(
-        std::fs::metadata(&target).unwrap().modified().unwrap(),
-        mtime
-    );
-    assert!(!partial_path(&target).exists());
-}
-
-// ET13 `remux_durable_sync_is_stall_based_and_stoppable` — T12b: "E9056 only on a true 60 s
-// stall; Stop → `Halted`"; §5.0: "(a) progresses" at 0.2 × window for over 3 windows.
-#[test]
-fn remux_durable_sync_is_stall_based_and_stoppable() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let slow = SyncPlan {
-        pieces: 16,
-        gap: WINDOW / 5,
-        ..SyncPlan::default()
-    };
-    let rio = FakeIo::new(slow, ReadPlan::default());
-    let t0 = Instant::now();
-    run(
-        &target,
-        &Events::default(),
-        &Halt::new(),
-        &rio,
-        writes(good(), true),
-    )
-    .expect("a slow but progressing sync lands");
-    assert!(t0.elapsed() > WINDOW * 2, "the sync ran past two windows");
-
-    let (target, mtime) = old_target(dir.path());
-    let stall = SyncPlan {
-        pieces: 4,
-        gap: Duration::ZERO,
-        stall_at: Some(1),
-        stop: None,
-    };
-    let rio = FakeIo::new(stall, ReadPlan::default());
-    let t0 = Instant::now();
-    let e = run(
-        &target,
-        &Events::default(),
-        &Halt::new(),
-        &rio,
-        writes(good(), true),
-    );
-    let e = e.unwrap_err();
-    assert_eq!(
-        crate::error_code(&e),
-        Some(libfreemkv::error::E_SYNC_TIMEOUT)
-    );
-    assert!(t0.elapsed() < WINDOW + STALL_SLACK);
-    untouched(&target, mtime);
-
-    let op = Halt::new();
-    let stall = SyncPlan {
-        pieces: 4,
-        gap: Duration::from_secs(30),
-        stall_at: None,
-        stop: Some(op.clone()),
-    };
-    let rio = FakeIo::new(stall, ReadPlan::default());
-    let e = run(&target, &Events::default(), &op, &rio, writes(good(), true)).unwrap_err();
-    let landed = Instant::now();
-    assert!(libfreemkv::is_halt(&e), "{e}");
-    let stopped_at = rio.sync_stopped.lock().unwrap();
-    let stopped_at = stopped_at.expect("stopped inside the sync");
-    assert!(landed.saturating_duration_since(stopped_at) < STOP_LATENCY);
-    untouched(&target, mtime);
-}
-
-// ET14 `remux_cancel_via_op_token_keeps_guarantees` — §4.2: "Cancel guarantees kept exactly,
-// whether the cancel comes from `should_cancel` or the op token".
-#[test]
-fn remux_cancel_via_op_token_keeps_guarantees() {
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let op = Halt::new();
-    let e = run(&target, &Events::default(), &op, &OsRemuxIo, |dest| {
-        writes(good(), true)(dest)?;
-        op.cancel(); // mid-mux: the mux stops incomplete
-        Ok(outcome(false))
-    })
-    .unwrap_err();
-    assert!(libfreemkv::is_halt(&e), "{e}");
-    untouched(&target, mtime);
-}
-
-// ET14 on the real path: the op token reaches the mux itself (no Sink cancel at all).
-#[test]
-fn remux_iso_with_op_token_stops_the_real_mux() {
-    use crate::test_fixtures::{Answer, Calls, K1, K2, bd_image, factory};
-    struct CancelAtMux(Halt);
-    impl Sink for CancelAtMux {
-        fn event(&self, e: &Event<'_>) {
-            if matches!(e, Event::Phase { name: "mux" }) {
-                self.0.cancel();
-            }
-        }
-    }
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let j = RemuxJob {
-        iso: ImageSource::Iso(fx.write(dir.path(), "d.iso")),
-        title: Some(1),
-        streams: StreamChoice::default(),
-        target: target.clone(),
-        replace: true,
-        default_audio_language: None,
-    };
-    let op = Halt::new();
-    let f = factory(&[(Answer::Online, &[K1, K2])], &Calls::default());
-    let e = remux_iso_sources(&j, f, &CancelAtMux(op.clone()), &op).unwrap_err();
-    assert!(libfreemkv::is_halt(&e), "{e}");
-    untouched(&target, mtime);
-}
-
-// ET16 `remux_should_cancel_still_cancels_everywhere` — §4.4: `Sink::should_cancel` is
-// "observed during the mux **and** during the durable sync, the lock wait and verify".
-// The legacy `remux_iso` (no `Halt`) runs exactly this: a never-cancelled op token.
-#[test]
-fn remux_should_cancel_still_cancels_everywhere() {
-    let dir = tempfile::tempdir().unwrap();
-    // Flips the cancel 100 ms on and returns when it did.
-    let flip = |w: &Arc<Watch>| {
-        let (w, at) = (w.clone(), Arc::new(Mutex::new(None)));
-        let at2 = at.clone();
-        cancel_later(
-            move || {
-                *at2.lock().unwrap() = Some(Instant::now());
-                w.cancel.store(true, Ordering::SeqCst);
-            },
-            Duration::from_millis(100),
-        );
-        at
-    };
-    // The run ended within the Stop latency of the cancel.
-    let lands = |at: &Arc<Mutex<Option<Instant>>>, what: &str| {
-        let landed = Instant::now();
-        let at = at.lock().unwrap().expect("the cancel was flipped");
-        assert!(
-            landed.saturating_duration_since(at) < STOP_LATENCY,
-            "{what}"
-        );
-    };
-    // (a) mid-mux.
-    let (target, mtime) = old_target(dir.path());
-    let w = Arc::new(Watch::default());
-    let e = run(&target, &*w, &Halt::new(), &OsRemuxIo, |dest| {
-        writes(good(), true)(dest)?;
-        w.cancel.store(true, Ordering::SeqCst);
-        Ok(outcome(false))
     });
-    assert!(libfreemkv::is_halt(&e.unwrap_err()), "(a)");
-    untouched(&target, mtime);
-    // (b) during the durable sync, blocked for 3 × window.
-    let w = Arc::new(Watch::default());
-    let blocked = SyncPlan {
-        pieces: 2,
-        gap: WINDOW * 3,
-        ..SyncPlan::default()
-    };
-    let rio = FakeIo::new(blocked, ReadPlan::default());
-    let at = flip(&w);
-    let e = run(&target, &*w, &Halt::new(), &rio, writes(good(), true)).unwrap_err();
-    lands(&at, "(b) the Stop waited out the sync");
-    assert!(
-        libfreemkv::is_halt(&e) && rio.in_sync.load(Ordering::SeqCst),
-        "(b) {e}"
-    );
-    untouched(&target, mtime);
-    // (c) while waiting for the sidecar lock: no `.partial` is ever created.
-    let held = Cleanup {
-        partial: None,
-        lock: Some(ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()),
-        remove: OsRemuxIo.remover(),
-        wait: Duration::from_secs(5),
-    };
-    let w = Arc::new(Watch::default());
-    let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    let _ = flip(&w);
-    let muxed = AtomicBool::new(false);
-    let e = run(&target, &*w, &Halt::new(), &rio, |_| {
-        muxed.store(true, Ordering::SeqCst);
-        Ok(outcome(true))
-    })
-    .unwrap_err();
-    assert!(libfreemkv::is_halt(&e), "(c) {e}");
-    assert!(!muxed.load(Ordering::SeqCst), "(c) nothing muxed");
+    assert!(!muxed.load(Ordering::SeqCst));
+    assert!(!partial_path(&movie.target).exists());
     drop(held);
-    untouched(&target, mtime);
-    // (d) during verify, the reader blocked.
-    let w = Arc::new(Watch::default());
-    let blocking = ReadPlan {
-        chunk: 16,
-        delay: Duration::ZERO,
-        block_after: Some(16),
-    };
-    let mut rio = FakeIo::new(SyncPlan::default(), blocking);
-    rio.timing.verify_stall = Duration::from_secs(30);
-    let at = flip(&w);
-    let e = run(&target, &*w, &Halt::new(), &rio, writes(good(), true)).unwrap_err();
-    lands(&at, "(d) the Stop waited out the verify");
-    assert!(libfreemkv::is_halt(&e), "(d) {e}");
-    assert_eq!(w.verdicts.load(Ordering::SeqCst), 0, "(d) no verdict");
-    untouched(&target, mtime);
-}
-
-// ET17 `remux_preempt_then_requeue_same_target` — §4.2: "The lock is released before
-// `remux_iso` returns, so a canceller that immediately re-queues the same target … can
-// acquire it at once."
-#[test]
-fn remux_preempt_then_requeue_same_target() {
-    use crate::test_fixtures::{Answer, Calls, K1, K2, bd_image, factory};
-    struct CancelAtMux(AtomicBool);
-    impl Sink for CancelAtMux {
-        fn event(&self, e: &Event<'_>) {
-            if matches!(e, Event::Phase { name: "mux" }) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        fn should_cancel(&self) -> bool {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let j = RemuxJob {
-        iso: ImageSource::Iso(fx.write(dir.path(), "d.iso")),
-        title: Some(1),
-        streams: StreamChoice::default(),
-        target: target.clone(),
-        replace: true,
-        default_audio_language: None,
-    };
-    let f = || factory(&[(Answer::Online, &[K1, K2])], &Calls::default());
-    let never = Halt::new();
-    let e = remux_iso_sources(&j, f(), &CancelAtMux(AtomicBool::new(false)), &never);
-    assert!(libfreemkv::is_halt(&e.unwrap_err()));
-    untouched(&target, mtime);
-    let t0 = Instant::now();
-    let r = remux_iso_sources(&j, f(), &crate::NoopSink, &never).expect("the re-queue lands");
-    assert!(
-        t0.elapsed() < Duration::from_secs(10),
-        "the lock was free at once"
-    );
-    assert!(r.replaced);
-    assert_eq!(
-        verify_mkv(&target, &fx.disc.titles[1])
-            .unwrap()
-            .tracks
-            .len(),
-        r.verified.tracks.len()
-    );
-    assert!(!sidecar_for(&target).exists());
-}
-
-// ET19 `remux_sync_emits_activity_while_healthy` — §4.4: `"sync"` progress "on **every**
-// increase of `bytes_done`, rate-limited"; "`Event::Phase { name: "sync" }` (**new name**)".
-#[test]
-fn remux_sync_emits_activity_while_healthy() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let healthy = SyncPlan {
-        pieces: 40,
-        gap: Duration::from_millis(20),
-        ..SyncPlan::default()
-    };
-    let rio = FakeIo::new(healthy, ReadPlan::default());
-    let w = Watch::default();
-    run(&target, &w, &Halt::new(), &rio, writes(good(), true)).unwrap();
-    let phases = w.phases.lock().unwrap().clone();
-    assert_eq!(phases, ["mux", "sync", "verify", "replace"]);
-    let sync = w.of("sync");
-    assert!(sync.len() >= 10, "{} sync calls", sync.len());
-    // Pieces land >= 20 ms apart and the rate limit is 10 ms: every piece is reported, so no
-    // step skips one (bytes, not wall clock: scheduler stalls delay both sides alike).
-    let piece = (good().len() as u64).div_ceil(40);
-    assert!(sync[0].0 <= piece, "a silent first piece");
-    assert!(
-        sync.windows(2).all(|p| p[1].0 - p[0].0 <= piece),
-        "a silent gap"
-    );
-    assert!(
-        sync.windows(2).all(|p| p[0].0 < p[1].0),
-        "bytes_done is monotonic"
-    );
-    let (done, total, _) = *sync.last().unwrap();
-    assert_eq!(done, total, "the phase ends at the file length");
-}
-
-// ET20 `remux_sync_stall_goes_silent_then_fails` — §4.4: "no call while no bytes become
-// durable. A truly stalled flush is silent … T12b fails with E9056 after 60 s".
-#[test]
-fn remux_sync_stall_goes_silent_then_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let stall = SyncPlan {
-        pieces: 20,
-        gap: Duration::from_millis(10),
-        stall_at: Some(5),
-        stop: None,
-    };
-    let rio = FakeIo::new(stall, ReadPlan::default());
-    let w = Watch::default();
-    let e = run(&target, &w, &Halt::new(), &rio, writes(good(), true)).unwrap_err();
-    assert_eq!(
-        crate::error_code(&e),
-        Some(libfreemkv::error::E_SYNC_TIMEOUT)
-    );
-    let sync = w.of("sync");
-    let (done, total, _) = *sync.last().unwrap();
-    assert!(
-        done < total && sync.len() <= 5,
-        "sync progress after the stall point"
-    );
-    untouched(&target, mtime);
-}
-
-// ET21 `remux_verify_emits_activity_while_healthy` — §4.5: "a counting reader that adds
-// each successful read's byte count … Seeks do not count."
-#[test]
-fn remux_verify_emits_activity_while_healthy() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let slow = ReadPlan {
-        chunk: 8,
-        delay: Duration::from_millis(15),
-        block_after: None,
-    };
-    let rio = FakeIo::new(SyncPlan::default(), slow);
-    let w = Watch::default();
-    run(&target, &w, &Halt::new(), &rio, writes(good(), true)).unwrap();
-    let verify = w.of("verify");
-    assert!(verify.len() >= 5, "{} verify calls", verify.len());
-    // Polled reports carry scheduler jitter: the gap bound is a few windows (a silent verify
-    // shows none for its whole run), so a loaded runner's stall does not fail it.
-    assert!(
-        verify
-            .windows(2)
-            .all(|p| p[0].0 < p[1].0 && p[1].2 - p[0].2 < WINDOW * 4)
-    );
-    let (done, total, _) = *verify.last().unwrap();
-    assert_eq!(total, std::fs::metadata(&target).unwrap().len());
-    assert!(
-        done <= rio.returned.load(Ordering::SeqCst),
-        "seeks add nothing"
-    );
-}
-
-// ET22 `remux_verify_stall_goes_silent_then_fails` — T30: "60 s with no bytes read →
-// `TimedOut { op: "verify" }` (E9073); `.partial` removed; target untouched; cancel → `Halted`".
-#[test]
-fn remux_verify_stall_goes_silent_then_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let blocks = ReadPlan {
-        chunk: 16,
-        delay: Duration::ZERO,
-        block_after: Some(32),
-    };
-    let rio = FakeIo::new(SyncPlan::default(), blocks);
-    let w = Watch::default();
-    let t0 = Instant::now();
-    let e = run(&target, &w, &Halt::new(), &rio, writes(good(), true)).unwrap_err();
-    assert_eq!(crate::error_code(&e), Some(libfreemkv::error::E_TIMED_OUT));
-    assert!(t0.elapsed() < WINDOW + STALL_SLACK);
-    assert!(
-        w.of("verify").iter().all(|v| v.0 <= 32),
-        "verify progress after the block"
-    );
-    untouched(&target, mtime);
-}
-
-// §4.2: "ST-E1 adds … `mux_image_titles_with(.., &Halt)`; the old functions call them with a
-// never-cancelled private `Halt`".
-#[test]
-fn mux_image_titles_with_honours_the_op_token() {
-    use crate::test_fixtures::{Answer, Calls, K1, K2, bd_image, factory};
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let f = factory(&[(Answer::Online, &[K1, K2])], &Calls::default());
-    let opened = open_image_with(&src, OpenImageOptions::resolve(f)).unwrap();
-    let dest = |i: usize| format!("mkv://{}", dir.path().join(format!("t{i}.mkv")).display());
-    let op = Halt::new();
-    op.cancel();
-    let plan = MuxPlan::new(vec![1]);
-    let out = mux_image_titles_with(&opened, &plan, &dest, &crate::NoopSink, &op);
-    assert_eq!(out, RipOutcome::Halted);
-    assert!(!dir.path().join("t1.mkv").exists());
-    let out = mux_image_titles(&opened, &plan, &dest, &crate::NoopSink);
-    assert_eq!(out, RipOutcome::Ok { titles_written: 1 });
-}
-
-// §4.5 on the real path: remux's explicit sync "calls `durable_sync_file` directly with a
-// closure onto the same Sink" — the production primitive reports the `.partial` durable.
-#[test]
-fn remux_real_sync_reports_through_the_sink() {
-    use crate::test_fixtures::{Answer, Calls, K1, K2, bd_image, factory};
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let j = RemuxJob {
-        iso: ImageSource::Iso(fx.write(dir.path(), "d.iso")),
-        title: Some(1),
-        streams: StreamChoice::default(),
-        target: dir.path().join("Movie.mkv"),
-        replace: false,
-        default_audio_language: None,
-    };
-    let w = Watch::default();
-    let f = factory(&[(Answer::Online, &[K1, K2])], &Calls::default());
-    remux_iso_sources(&j, f, &w, &Halt::new()).unwrap();
-    assert_eq!(
-        *w.phases.lock().unwrap(),
-        ["open", "mux", "sync", "verify", "replace"]
-    );
-    let (done, total, _) = *w.of("sync").last().expect("sync activity");
-    assert_eq!(
-        (done, total),
-        (total, std::fs::metadata(&j.target).unwrap().len())
-    );
-    let (done, total, _) = *w.of("verify").last().expect("verify activity");
-    assert!(done > 0 && done <= total);
+    movie.failed(result, libfreemkv::error::E_TIMED_OUT);
 }
 
 // ET11 `artifact_lock_survives_real_mapfile_flush` — §2.5: "A lock on the mapfile would pin
@@ -823,96 +526,28 @@ fn artifact_lock_survives_real_mapfile_flush() {
     let mf = crate::mapfile_path_for(&iso);
     let mut map = crate::Mapfile::create(&mf, 1 << 20, "t").unwrap();
     let held = ArtifactLock::acquire(&iso, &[&mf], &Halt::new()).unwrap();
-    let got = Arc::new(Mutex::new(None));
-    let (iso2, mf2, got2) = (iso.clone(), mf.clone(), got.clone());
-    let waiter = std::thread::spawn(move || {
-        let r = ArtifactLock::acquire(&iso2, &[&mf2], &Halt::new());
-        *got2.lock().unwrap() = Some(Instant::now());
-        r
+    let got = Mutex::new(None);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            let lock = ArtifactLock::acquire(&iso, &[&mf], &Halt::new());
+            *got.lock().unwrap() = Some(Instant::now());
+            lock
+        });
+        let mut early = false;
+        for i in 0..10u64 {
+            map.record(i * 2048, 2048, crate::SectorStatus::Finished)
+                .unwrap();
+            map.flush().unwrap(); // the real tmp + rename
+            std::thread::sleep(Duration::from_millis(50));
+            early |= got.lock().unwrap().is_some();
+        }
+        let released = Instant::now();
+        drop(held);
+        let lock = waiter.join().unwrap().expect("acquires once released");
+        assert!(!early, "acquired while held");
+        assert!(got.lock().unwrap().unwrap() >= released);
+        assert_eq!(lock.path(), sidecar_for(&iso));
     });
-    for i in 0..10u64 {
-        map.record(i * 2048, 2048, crate::SectorStatus::Finished)
-            .unwrap();
-        map.flush().unwrap(); // the real tmp + rename
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(got.lock().unwrap().is_none(), "acquired while held");
-    }
-    let released = Instant::now();
-    drop(held);
-    let lock = waiter.join().unwrap().expect("acquires once released");
-    assert!(got.lock().unwrap().unwrap() >= released);
-    assert_eq!(lock.path(), sidecar_for(&iso));
-}
-
-// §2.6: "**Done after Stop** only if the commit … happened before `t_cancel`" — the rename is
-// the commit, so a Stop that lands before it is Halted with the target untouched.
-#[test]
-fn a_stop_before_the_rename_leaves_the_target() {
-    struct CancelAtReplace(AtomicBool);
-    impl Sink for CancelAtReplace {
-        fn event(&self, e: &Event<'_>) {
-            if matches!(e, Event::Phase { name: "replace" }) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        fn should_cancel(&self) -> bool {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let sink = CancelAtReplace(AtomicBool::new(false));
-    let e = run(
-        &target,
-        &sink,
-        &Halt::new(),
-        &OsRemuxIo,
-        writes(good(), true),
-    )
-    .unwrap_err();
-    assert!(libfreemkv::is_halt(&e), "{e}");
-    untouched(&target, mtime);
-}
-
-// §2.6 and §4.4: a Stop during the folder sync lands after the rename committed, so it cuts
-// only the sync short and the remux is Done.
-#[cfg(unix)]
-#[test]
-fn a_stop_after_the_rename_is_done() {
-    let dir = tempfile::tempdir().unwrap();
-    let (target, _) = old_target(dir.path());
-    let op = Halt::new();
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.dir_sync = DirSync::Stop(op.clone());
-    let sink = Events::default();
-    let r = run(&target, &sink, &op, &rio, writes(good(), true))
-        .expect("the target was replaced before the Stop: Done");
-    assert!(
-        rio.dir_halted.load(Ordering::SeqCst),
-        "the Stop reached the folder sync"
-    );
-    assert!(r.replaced);
-    assert!(sink.0.lock().unwrap().contains(&"replaced".to_string()));
-    assert_eq!(std::fs::read(&target).unwrap(), good());
-    assert!(!partial_path(&target).exists() && !sidecar_for(&target).exists());
-}
-
-// Once the rename committed, a failed folder sync cannot undo it: the caller is told the
-// target was replaced (Done, with `Event::Replaced`), not that the remux failed.
-#[cfg(unix)]
-#[test]
-fn a_failed_folder_sync_after_the_rename_still_reports_replaced() {
-    let dir = tempfile::tempdir().unwrap();
-    let (target, _) = old_target(dir.path());
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.dir_sync = DirSync::Fail;
-    let sink = Events::default();
-    let r = run(&target, &sink, &Halt::new(), &rio, writes(good(), true))
-        .expect("the rename committed: Done");
-    assert!(r.replaced);
-    assert!(sink.0.lock().unwrap().contains(&"replaced".to_string()));
-    assert_eq!(std::fs::read(&target).unwrap(), good());
-    assert!(!partial_path(&target).exists() && !sidecar_for(&target).exists());
 }
 
 // T10 (§2.5, §3.1): a waiter on `<target>.lock` reads the holder's progress as the size or
@@ -925,170 +560,39 @@ fn remux_holder_stays_observable_during_sync_and_verify() {
     }
     impl Sink for Stamps {
         fn event(&self, e: &Event<'_>) {
-            if let Event::Phase { name } = e {
-                let m = std::fs::metadata(&self.partial).and_then(|m| m.modified());
-                if let Ok(m) = m {
-                    self.at.lock().unwrap().push((name.to_string(), m));
-                }
+            if let Event::Phase { name } = e
+                && let Ok(m) = std::fs::metadata(&self.partial).and_then(|m| m.modified())
+            {
+                self.at.lock().unwrap().push((name.to_string(), m));
             }
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let slow_sync = SyncPlan {
-        pieces: 10,
-        gap: Duration::from_millis(20),
-        ..SyncPlan::default()
-    };
-    let slow_read = ReadPlan {
-        chunk: 8,
-        delay: Duration::from_millis(5),
-        block_after: None,
-    };
-    let rio = FakeIo::new(slow_sync, slow_read);
+    let movie = Movie::new();
+    let mut rio = FakeIo::syncing(10, Duration::from_millis(20));
+    rio.read = ReadPlan::slow(8, Duration::from_millis(5));
     let sink = Stamps {
-        partial: partial_path(&target),
+        partial: partial_path(&movie.target),
         at: Mutex::default(),
     };
-    run(&target, &sink, &Halt::new(), &rio, writes(good(), true)).unwrap();
-    let at = sink.at.lock().unwrap().clone();
+    movie.land(&sink, &Halt::new(), &rio).unwrap();
+    let at = sink.at.lock().unwrap();
     let names: Vec<&str> = at.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["sync", "verify", "replace"]);
-    assert_ne!(
-        at[0].1, at[1].1,
-        "no holder progress visible during the sync"
-    );
-    assert_ne!(at[1].1, at[2].1, "no holder progress visible during verify");
-}
-
-#[cfg(unix)]
-#[derive(Default)]
-struct Logs(Mutex<Vec<String>>);
-#[cfg(unix)]
-impl Sink for Logs {
-    fn log(&self, _level: Level, msg: &str) {
-        self.0.lock().unwrap().push(msg.to_string());
-    }
-}
-
-// The folder-sync warning names a Stop only when it was one.
-#[cfg(unix)]
-#[test]
-fn the_folder_sync_warning_names_a_stop_only_when_it_was_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let (target, _) = old_target(dir.path());
-    let op = Halt::new();
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.dir_sync = DirSync::Stop(op.clone());
-    let logs = Logs::default();
-    run(&target, &logs, &op, &rio, writes(good(), true)).unwrap();
-    let said = logs.0.lock().unwrap().join("\n");
-    assert!(said.contains("stopped during the folder sync"), "{said}");
-
-    let dir = tempfile::tempdir().unwrap();
-    let (target, _) = old_target(dir.path());
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.dir_sync = DirSync::Fail;
-    let logs = Logs::default();
-    run(&target, &logs, &Halt::new(), &rio, writes(good(), true)).unwrap();
-    let said = logs.0.lock().unwrap().join("\n");
-    assert!(said.contains("folder sync failed"), "{said}");
-    assert!(!said.contains("stopped during"), "{said}");
-}
-
-// Sync and verify report a speed, and sync a time left: a front end reads 0 as a stall.
-// Verify reads only the header and the index, so it has no time left.
-#[test]
-fn remux_sync_and_verify_report_their_speed() {
-    #[derive(Default)]
-    struct Rates(Mutex<Vec<crate::sink::Progress>>);
-    impl Sink for Rates {
-        fn progress(&self, p: &crate::sink::Progress) {
-            self.0.lock().unwrap().push(p.clone());
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let healthy = SyncPlan {
-        pieces: 40,
-        gap: Duration::from_millis(20),
-        ..SyncPlan::default()
-    };
-    let slow = ReadPlan {
-        chunk: 8,
-        delay: Duration::from_millis(15),
-        block_after: None,
-    };
-    let rio = FakeIo::new(healthy, slow);
-    let rates = Rates::default();
-    // Bytes past the segment are ignored by verify; they make the sync's rate measurable.
-    let mut bytes = good();
-    bytes.resize(64 << 10, 0);
-    run(&target, &rates, &Halt::new(), &rio, writes(bytes, true)).unwrap();
-    let ticks = rates.0.lock().unwrap();
-    assert!(
-        ticks
-            .iter()
-            .any(|p| p.pass == "sync" && p.speed_bps > 0 && p.eta_secs.is_some()),
-        "{ticks:?}"
-    );
-    assert!(
-        ticks.iter().any(|p| p.pass == "verify" && p.speed_bps > 0),
-        "{ticks:?}"
-    );
-    assert!(
-        ticks
-            .iter()
-            .all(|p| p.pass != "verify" || p.eta_secs.is_none()),
-        "{ticks:?}"
-    );
-}
-
-// A share that holds the mtime bump (it writes back first) holds neither a Stop nor the stall
-// timer, in the sync and in the verify.
-#[test]
-fn a_stop_is_seen_while_a_lock_beat_hangs() {
-    for pass in ["sync", "verify"] {
-        let dir = tempfile::tempdir().unwrap();
-        let (target, mtime) = old_target(dir.path());
-        let slow_sync = SyncPlan {
-            pieces: if pass == "sync" { 200 } else { 0 },
-            gap: Duration::from_millis(10),
-            ..SyncPlan::default()
-        };
-        let slow_read = ReadPlan {
-            chunk: 8,
-            delay: Duration::from_millis(20),
-            block_after: None,
-        };
-        let mut rio = FakeIo::new(slow_sync, slow_read);
-        rio.toucher = |_| std::thread::sleep(Duration::from_secs(3));
-        let op = Halt::new();
-        let stop = op.clone();
-        let after = Duration::from_millis(100);
-        let t0 = Instant::now();
-        cancel_later(move || stop.cancel(), after);
-        let sink = Watch::default();
-        let e = run(&target, &sink, &op, &rio, writes(good(), true)).unwrap_err();
-        let took = t0.elapsed();
-        assert!(libfreemkv::is_halt(&e), "{pass}: {e}");
-        assert!(took < after + STOP_LATENCY, "{pass}: took {took:?}");
-        untouched(&target, mtime);
-    }
+    assert_ne!(at[0].1, at[1].1, "no progress visible during the sync");
+    assert_ne!(at[1].1, at[2].1, "no progress visible during the verify");
 }
 
 // The mux's final flush changes neither size nor mtime: its progress must move the file a
 // lock waiter watches.
 #[test]
 fn a_remux_holder_stays_observable_during_the_muxs_final_flush() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("Movie.mkv.partial");
+    let movie = Movie::new();
+    let path = partial_path(&movie.target);
     std::fs::write(&path, good()).unwrap();
     let dest = format!("mkv://{}", path.display());
-    let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
     let op = Halt::new();
     let halt = EngineHalt::new(&op, None);
-    let events = Events::default();
+    let (events, rio) = (Watch::default(), FakeIo::plain());
     let stamps = with_mux_beat(&dest, &events, &halt, &rio, |sink| {
         let mut stamps = Vec::new();
         for n in 1..=10 {
@@ -1101,47 +605,228 @@ fn a_remux_holder_stays_observable_during_the_muxs_final_flush() {
     assert!(stamps.windows(2).any(|w| w[0] != w[1]), "{stamps:?}");
 }
 
+// ── A Stop ──
+
+// ET14 `remux_cancel_via_op_token_keeps_guarantees` — §4.2: "Cancel guarantees kept exactly,
+// whether the cancel comes from `should_cancel` or the op token".
+#[test]
+fn remux_cancel_via_op_token_keeps_guarantees() {
+    let (movie, op) = (Movie::old(), Halt::new());
+    let result = movie.remux(&Watch::default(), &op, &OsRemuxIo, |dest| {
+        writes(good(), true)(dest)?;
+        op.cancel(); // mid-mux: the mux stops incomplete
+        Ok(outcome(false))
+    });
+    movie.stopped(result, "mid-mux");
+}
+
+// ET14 on the real path: the op token reaches the mux itself (no Sink cancel at all).
+#[test]
+fn remux_iso_with_op_token_stops_the_real_mux() {
+    struct CancelAtMux(Halt);
+    impl Sink for CancelAtMux {
+        fn event(&self, e: &Event<'_>) {
+            if matches!(e, Event::Phase { name: "mux" }) {
+                self.0.cancel();
+            }
+        }
+    }
+    let (movie, op) = (Movie::old(), Halt::new());
+    let (_fx, job) = movie.job_of_image();
+    let result = remux_iso_sources(&job, online(), &CancelAtMux(op.clone()), &op);
+    movie.stopped(result, "the real mux");
+}
+
+// ET16 `remux_should_cancel_still_cancels_everywhere` — §4.4: `Sink::should_cancel` is
+// "observed during the mux **and** during the durable sync, the lock wait and verify".
+// The legacy `remux_iso` (no `Halt`) runs exactly this: a never-cancelled op token.
+#[test]
+fn remux_should_cancel_still_cancels_everywhere() {
+    let movie = Movie::old();
+    let w = Watch::default();
+    let result = movie.remux(&w, &Halt::new(), &OsRemuxIo, |dest| {
+        writes(good(), true)(dest)?;
+        w.cancel.store(true, Ordering::SeqCst);
+        Ok(outcome(false))
+    });
+    movie.stopped(result, "mid-mux");
+
+    // Cancels `w` 100 ms on; when it did.
+    let flip = |w: &Arc<Watch>| {
+        let at = Arc::new(Mutex::new(None));
+        let (w, set) = (w.clone(), at.clone());
+        cancel_later(
+            move || {
+                *set.lock().unwrap() = Some(Instant::now());
+                w.cancel.store(true, Ordering::SeqCst);
+            },
+            Duration::from_millis(100),
+        );
+        at
+    };
+    // Blocked in the sync for three windows, or in the verify for good.
+    let mut reads = FakeIo::hanging_after(16);
+    reads.timing.verify_stall = Duration::from_secs(30);
+    for (case, rio, in_sync) in [
+        ("the durable sync", FakeIo::syncing(2, WINDOW * 3), true),
+        ("the verify", reads, false),
+    ] {
+        let w = Arc::new(Watch::default());
+        let at = flip(&w);
+        let result = movie.land(&*w, &Halt::new(), &rio);
+        let landed = Instant::now();
+        let at = at.lock().unwrap().expect("the cancel was flipped");
+        let took = landed.saturating_duration_since(at);
+        assert!(took < STOP_LATENCY, "{case}: the Stop waited it out");
+        assert_eq!(rio.in_sync.load(Ordering::SeqCst), in_sync, "{case}");
+        assert_eq!(w.verdicts.load(Ordering::SeqCst), 0, "{case}");
+        movie.stopped(result, case);
+    }
+
+    // Waiting for the sidecar lock: nothing is muxed.
+    let held = movie.lock_held();
+    let w = Arc::new(Watch::default());
+    flip(&w);
+    let muxed = AtomicBool::new(false);
+    let result = movie.remux(&*w, &Halt::new(), &FakeIo::plain(), |_| {
+        muxed.store(true, Ordering::SeqCst);
+        Ok(outcome(true))
+    });
+    assert!(!muxed.load(Ordering::SeqCst));
+    drop(held);
+    movie.stopped(result, "the lock wait");
+}
+
+// ET17 `remux_preempt_then_requeue_same_target` — §4.2: "The lock is released before
+// `remux_iso` returns, so a canceller that immediately re-queues the same target … can
+// acquire it at once."
+#[test]
+fn remux_preempt_then_requeue_same_target() {
+    let (movie, never) = (Movie::old(), Halt::new());
+    let (fx, job) = movie.job_of_image();
+    let preempted = remux_iso_sources(&job, online(), &Watch::cancelling_at("mux"), &never);
+    movie.stopped(preempted, "pre-empted");
+    let t0 = Instant::now();
+    let r = remux_iso_sources(&job, online(), &crate::NoopSink, &never).expect("it lands");
+    assert!(t0.elapsed() < Duration::from_secs(10), "the lock was free");
+    assert!(r.replaced);
+    let landed = verify_mkv(&movie.target, &fx.disc.titles[1]).unwrap();
+    assert_eq!(landed.tracks.len(), r.verified.tracks.len());
+    movie.nothing_beside("re-queued");
+}
+
+// §4.2: "ST-E1 adds … `mux_image_titles_with(.., &Halt)`; the old functions call them with a
+// never-cancelled private `Halt`".
+#[test]
+fn mux_image_titles_with_honours_the_op_token() {
+    let movie = Movie::new();
+    let (_fx, job) = movie.job_of_image();
+    let opened = open_image_with(&job.iso, OpenImageOptions::resolve(online())).unwrap();
+    let out = movie.dir.path().join("t1.mkv");
+    let dest = |_: usize| format!("mkv://{}", out.display());
+    let op = Halt::new();
+    op.cancel();
+    let plan = MuxPlan::new(vec![1]);
+    let stopped = mux_image_titles_with(&opened, &plan, &dest, &crate::NoopSink, &op);
+    assert_eq!(stopped, RipOutcome::Halted);
+    assert!(!out.exists());
+    let muxed = mux_image_titles(&opened, &plan, &dest, &crate::NoopSink);
+    assert_eq!(muxed, RipOutcome::Ok { titles_written: 1 });
+    assert!(out.exists());
+}
+
+// §2.6: "**Done after Stop** only if the commit … happened before `t_cancel`" — the rename is
+// the commit, so a Stop that lands before it is Halted with the target untouched.
+#[test]
+fn a_stop_before_the_rename_leaves_the_target() {
+    let movie = Movie::old();
+    let sink = Watch::cancelling_at("replace");
+    let result = movie.land(&sink, &Halt::new(), &OsRemuxIo);
+    movie.stopped(result, "before the rename");
+}
+
+// §2.6 and §4.4: a Stop during the folder sync lands after the rename committed, so it cuts
+// only the sync short and the remux is Done. Nor can a folder sync that fails undo the rename.
+// The warning names a Stop only when it was one.
+#[cfg(unix)]
+#[test]
+fn a_stop_or_failure_after_the_rename_is_done_with_a_warning() {
+    let op = Halt::new();
+    let stop = DirSync::Stop(op.clone());
+    for (case, op, dir_sync, warning) in [
+        ("a Stop", op, stop, "stopped during the folder sync"),
+        (
+            "a failure",
+            Halt::new(),
+            DirSync::Fail,
+            "its folder sync failed",
+        ),
+    ] {
+        let (movie, sink) = (Movie::old(), Watch::default());
+        let mut rio = FakeIo::plain();
+        rio.dir_sync = dir_sync;
+        let r = movie.land(&sink, &op, &rio).expect("the rename committed");
+        assert_eq!(rio.dir_halted.load(Ordering::SeqCst), op.is_cancelled());
+        assert!(r.replaced, "{case}");
+        assert_eq!(sink.replaced.load(Ordering::SeqCst), 1, "{case}");
+        assert_eq!(std::fs::read(&movie.target).unwrap(), good(), "{case}");
+        movie.nothing_beside(case);
+        let said = sink.lines.lock().unwrap().join("\n");
+        assert!(said.contains(warning), "{case}: {said}");
+        let both = said.contains("stopped during") && said.contains("sync failed");
+        assert!(!both, "{case}: {said}");
+    }
+}
+
+// A share that holds the mtime bump (it writes back first) holds neither a Stop nor the stall
+// timer, in the sync and in the verify.
+#[test]
+fn a_stop_is_seen_while_a_lock_beat_hangs() {
+    for (pass, mut rio) in [
+        ("sync", FakeIo::syncing(200, Duration::from_millis(10))),
+        ("verify", FakeIo::reading(8, Duration::from_millis(20))),
+    ] {
+        rio.toucher = |_| std::thread::sleep(Duration::from_secs(3));
+        let (movie, op) = (Movie::old(), Halt::new());
+        let after = Duration::from_millis(100);
+        let t0 = Instant::now();
+        let stop = op.clone();
+        cancel_later(move || stop.cancel(), after);
+        let result = movie.land(&Watch::default(), &op, &rio);
+        let took = t0.elapsed();
+        assert!(took < after + STOP_LATENCY, "{pass}: took {took:?}");
+        movie.stopped(result, pass);
+    }
+}
+
 // A Stop returns although removing the partial file hangs, as on a dead share. The target's lock
 // stays until that removal ends: it could take a later remux's file.
 #[test]
 fn a_stop_returns_although_the_cleanup_hangs() {
     static RELEASE: AtomicBool = AtomicBool::new(false);
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    let (movie, op) = (Movie::old(), Halt::new());
+    let mut rio = FakeIo::plain();
     rio.timing.cleanup_wait = Duration::from_millis(200);
     rio.remover = |path| {
-        while !RELEASE.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        await_flag(&RELEASE);
         std::fs::remove_file(path)
     };
     cancel_later(|| RELEASE.store(true, Ordering::SeqCst), STOP_LATENCY * 10);
-    let op = Halt::new();
     let mut stopped_at = None;
-    let e = run(&target, &Events::default(), &op, &rio, |dest| {
+    let result = movie.remux(&Watch::default(), &op, &rio, |dest| {
         writes(good(), true)(dest)?;
         stopped_at = Some(Instant::now());
         op.cancel();
         Ok(outcome(false))
-    })
-    .unwrap_err();
+    });
     let waited = stopped_at.expect("the mux ran").elapsed();
-    assert!(libfreemkv::is_halt(&e), "{e}");
-    assert!(
-        waited < STOP_LATENCY + Duration::from_millis(500),
-        "{waited:?}"
-    );
-    assert!(
-        sidecar_for(&target).exists(),
-        "the lock went before the removal it covers"
-    );
+    let at_most = STOP_LATENCY + Duration::from_millis(500);
+    assert!(waited < at_most, "{waited:?}");
+    let locked = sidecar_for(&movie.target).exists();
+    assert!(locked, "the lock went before the removal it covers");
     RELEASE.store(true, Ordering::SeqCst);
-    let t0 = Instant::now();
-    while sidecar_for(&target).exists() && t0.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    untouched(&target, mtime);
+    await_lock(&movie.target, false, Duration::from_secs(5));
+    movie.stopped(result, "the cleanup hangs");
 }
 
 #[test]
@@ -1149,29 +834,160 @@ fn a_stop_ends_a_hung_open_on_the_targets_share() {
     // When the open began to hang: the Sink stops from then on.
     static HUNG: Mutex<Option<Instant>> = Mutex::new(None);
     static RELEASE: AtomicBool = AtomicBool::new(false);
-    struct StopOnHang;
-    impl Sink for StopOnHang {
-        fn should_cancel(&self) -> bool {
-            HUNG.lock().unwrap().is_some()
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
+    let movie = Movie::old();
+    let mut rio = FakeIo::plain();
     rio.opener = |path| {
         *HUNG.lock().unwrap() = Some(Instant::now());
-        while !RELEASE.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        await_flag(&RELEASE);
         std::fs::File::open(path)
     };
     cancel_later(|| RELEASE.store(true, Ordering::SeqCst), STOP_LATENCY * 10);
-    let mux = writes(good(), true);
-    let e = run(&target, &StopOnHang, &Halt::new(), &rio, mux).unwrap_err();
+    let sink = StopWhen(|| HUNG.lock().unwrap().is_some());
+    let result = movie.land(&sink, &Halt::new(), &rio);
     let landed = Instant::now();
-    assert!(libfreemkv::is_halt(&e), "{e}");
     let began = HUNG.lock().unwrap().expect("it hung");
     assert!(landed.saturating_duration_since(began) < STOP_LATENCY);
     RELEASE.store(true, Ordering::SeqCst);
-    untouched(&target, mtime);
+    movie.stopped(result, "the open hangs");
+}
+
+// ── Progress, and a stall ──
+
+// ET13 `remux_durable_sync_is_stall_based_and_stoppable` — T12b: "E9056 only on a true 60 s
+// stall; Stop → `Halted`"; §5.0: "(a) progresses" at 0.2 × window for over 3 windows.
+#[test]
+fn remux_durable_sync_is_stall_based_and_stoppable() {
+    let sink = Watch::default();
+    let slow = FakeIo::syncing(16, WINDOW / 5);
+    let t0 = Instant::now();
+    let landed = Movie::new().land(&sink, &Halt::new(), &slow);
+    landed.expect("a slow but progressing sync lands");
+    assert!(t0.elapsed() > WINDOW * 2, "the sync ran past two windows");
+
+    let movie = Movie::old();
+    let mut stalls = FakeIo::syncing(4, Duration::ZERO);
+    stalls.sync.stall_at = Some(1);
+    let t0 = Instant::now();
+    let result = movie.land(&sink, &Halt::new(), &stalls);
+    assert!(t0.elapsed() < WINDOW + STALL_SLACK);
+    movie.failed(result, libfreemkv::error::E_SYNC_TIMEOUT);
+
+    let op = Halt::new();
+    let mut stopped = FakeIo::syncing(4, Duration::from_secs(30));
+    stopped.sync.stop = Some(op.clone());
+    let result = movie.land(&sink, &op, &stopped);
+    let landed = Instant::now();
+    let at = stopped.sync_stopped.lock().unwrap();
+    let at = at.expect("stopped inside the sync");
+    assert!(landed.saturating_duration_since(at) < STOP_LATENCY);
+    movie.stopped(result, "inside the sync");
+}
+
+// ET19 `remux_sync_emits_activity_while_healthy` — §4.4: `"sync"` progress "on **every**
+// increase of `bytes_done`, rate-limited"; "`Event::Phase { name: "sync" }` (**new name**)".
+#[test]
+fn remux_sync_emits_activity_while_healthy() {
+    let w = Watch::default();
+    let rio = FakeIo::syncing(40, Duration::from_millis(20));
+    Movie::new().land(&w, &Halt::new(), &rio).unwrap();
+    let phases = w.phases.lock().unwrap();
+    assert_eq!(*phases, ["mux", "sync", "verify", "replace"]);
+    let sync = w.of("sync");
+    assert!(sync.len() >= 10, "{} sync calls", sync.len());
+    // Pieces land >= 20 ms apart and the rate limit is 10 ms: every piece is reported, so no
+    // step skips one (bytes, not wall clock: scheduler stalls delay both sides alike).
+    let piece = (good().len() as u64).div_ceil(40);
+    assert!(sync[0].0 <= piece, "a silent first piece");
+    for p in sync.windows(2) {
+        assert!(p[0].0 < p[1].0, "bytes_done is monotonic");
+        assert!(p[1].0 - p[0].0 <= piece, "a silent gap");
+    }
+    let (done, total, _) = *sync.last().unwrap();
+    assert_eq!(done, total, "the phase ends at the file length");
+}
+
+// ET20 `remux_sync_stall_goes_silent_then_fails` — §4.4: "no call while no bytes become
+// durable. A truly stalled flush is silent … T12b fails with E9056 after 60 s".
+#[test]
+fn remux_sync_stall_goes_silent_then_fails() {
+    let (movie, w) = (Movie::old(), Watch::default());
+    let mut rio = FakeIo::syncing(20, Duration::from_millis(10));
+    rio.sync.stall_at = Some(5);
+    let result = movie.land(&w, &Halt::new(), &rio);
+    let sync = w.of("sync");
+    let (done, total, _) = *sync.last().unwrap();
+    assert!(done < total && sync.len() <= 5, "progress after the stall");
+    movie.failed(result, libfreemkv::error::E_SYNC_TIMEOUT);
+}
+
+// ET21 `remux_verify_emits_activity_while_healthy` — §4.5: "a counting reader that adds
+// each successful read's byte count … Seeks do not count."
+#[test]
+fn remux_verify_emits_activity_while_healthy() {
+    let (movie, w) = (Movie::new(), Watch::default());
+    let rio = FakeIo::reading(8, Duration::from_millis(15));
+    movie.land(&w, &Halt::new(), &rio).unwrap();
+    let verify = w.of("verify");
+    assert!(verify.len() >= 5, "{} verify calls", verify.len());
+    // Polled reports carry scheduler jitter: the gap bound is a few windows (a silent verify
+    // shows none for its whole run), so a loaded runner's stall does not fail it.
+    for p in verify.windows(2) {
+        assert!(p[0].0 < p[1].0 && p[1].2 - p[0].2 < WINDOW * 4, "{p:?}");
+    }
+    let (done, total, _) = *verify.last().unwrap();
+    assert_eq!(total, std::fs::metadata(&movie.target).unwrap().len());
+    let returned = rio.returned.load(Ordering::SeqCst);
+    assert!(done <= returned, "seeks add nothing");
+}
+
+// ET22 `remux_verify_stall_goes_silent_then_fails` — T30: "60 s with no bytes read →
+// `TimedOut { op: "verify" }` (E9073); `.partial` removed; target untouched; cancel → `Halted`".
+#[test]
+fn remux_verify_stall_goes_silent_then_fails() {
+    let (movie, w) = (Movie::old(), Watch::default());
+    let t0 = Instant::now();
+    let result = movie.land(&w, &Halt::new(), &FakeIo::hanging_after(32));
+    assert!(t0.elapsed() < WINDOW + STALL_SLACK);
+    let verify = w.of("verify");
+    assert!(verify.iter().all(|v| v.0 <= 32), "progress after the block");
+    movie.failed(result, libfreemkv::error::E_TIMED_OUT);
+}
+
+// §4.5 on the real path: remux's explicit sync "calls `durable_sync_file` directly with a
+// closure onto the same Sink" — the production primitive reports the `.partial` durable.
+#[test]
+fn remux_real_sync_reports_through_the_sink() {
+    let (movie, w) = (Movie::new(), Watch::default());
+    let (_fx, mut job) = movie.job_of_image();
+    job.replace = false;
+    remux_iso_sources(&job, online(), &w, &Halt::new()).unwrap();
+    let phases = w.phases.lock().unwrap();
+    assert_eq!(*phases, ["open", "mux", "sync", "verify", "replace"]);
+    let len = std::fs::metadata(&movie.target).unwrap().len();
+    let (done, total, _) = *w.of("sync").last().expect("sync activity");
+    assert_eq!((done, total), (len, len));
+    let (done, total, _) = *w.of("verify").last().expect("verify activity");
+    assert!(done > 0 && done <= total);
+}
+
+// Sync and verify report a speed, and sync a time left: a front end reads 0 as a stall.
+// Verify reads only the header and the index, so it has no time left.
+#[test]
+fn remux_sync_and_verify_report_their_speed() {
+    let w = Watch::default();
+    let mut rio = FakeIo::syncing(40, Duration::from_millis(20));
+    rio.read = ReadPlan::slow(8, Duration::from_millis(15));
+    // Bytes past the segment are ignored by verify; they make the sync's rate measurable.
+    let mut bytes = good();
+    bytes.resize(64 << 10, 0);
+    let result = Movie::new().remux(&w, &Halt::new(), &rio, writes(bytes, true));
+    result.unwrap();
+    let rows = w.progress.lock().unwrap();
+    let of = |pass: &'static str| rows.iter().map(|r| &r.0).filter(move |p| p.pass == pass);
+    assert!(
+        of("sync").any(|p| p.speed_bps > 0 && p.eta_secs.is_some()),
+        "{rows:?}"
+    );
+    assert!(of("verify").any(|p| p.speed_bps > 0), "{rows:?}");
+    assert!(of("verify").all(|p| p.eta_secs.is_none()), "{rows:?}");
 }

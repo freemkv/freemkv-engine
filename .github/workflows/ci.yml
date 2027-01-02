@@ -5,16 +5,19 @@ on:
     # A docs-only push runs nothing heavy: promote and the release gate fall back to
     # the last commit this ran on (see their docs_base).
     paths-ignore: ['.github/release-notes/**', '.github/ISSUE_TEMPLATE/**', '.github/QA.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md', 'GOVERNANCE.md', 'ROADMAP.md', 'RELEASE.md', 'TROUBLESHOOTING.md', 'fuzz/README.md']
-    # dev only: qa gets the exact commit dev already passed (qa.yml adds the
-    # release-candidate checks), and main only ever receives the release commit.
-    branches: [dev]
+    # Everything runs on the release candidate. dev takes only changes whose pull request passed
+    # all of it; `gh workflow run ci.yml --ref dev` runs it there on demand.
+    branches: [qa]
+  # A draft runs only the quick jobs. Marking it ready starts all of them.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
 
-# Rapid dev/PR pushes supersede their own in-progress runs. A version-bump push skips every
+# Rapid qa/PR pushes supersede their own in-progress runs. A version-bump push skips every
 # job, so it runs in a group of its own: it must not cancel the run of the code before it.
 concurrency:
   group: "${{ github.workflow }}-${{ (github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) && github.sha || github.ref }}"
-  cancel-in-progress: ${{ github.ref_name == 'dev' || github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref_name == 'qa' || github.event_name == 'pull_request' }}
 
 # For a runner without rustup, whose own mirror may be http, whose user may not own HOME and whose
 # /tmp may not run programs (hence TMPDIR where the toolchain is installed).
@@ -176,7 +179,7 @@ jobs:
   # checkout + path-patch so `cargo metadata` resolves the path-patched siblings
   # exactly like the real build.
   deny:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',deny,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deny,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
     steps:
@@ -209,6 +212,7 @@ jobs:
   # behaviour (wrapping instead of panicking), which recovery arithmetic cares
   # about. Cheap enough to run every push.
   test-release:
+    if: github.event.pull_request.draft != true
     needs: resolve-msrv
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',test-release,') && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     timeout-minutes: 40
@@ -253,7 +257,7 @@ jobs:
   # "does everything that depends on me still compile against this commit",
   # which is exactly the failure that went unnoticed.
   consumers:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',consumers,') && '["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     timeout-minutes: 30
     steps:
@@ -310,6 +314,7 @@ jobs:
   # llvm-cov builds this branch's tip against the sibling tips, exactly like the real
   # test build. Only a failed upload to Codecov is ignored.
   coverage:
+    if: github.event.pull_request.draft != true
     needs: resolve-msrv
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',coverage,') && '["self-hosted","linux-arm","dispatch:ram=5G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     timeout-minutes: 40

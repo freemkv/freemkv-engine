@@ -82,7 +82,7 @@ fn ssrf_rejected_url_is_dropped() {
 
 // ── KU-E1: the front door (KU §3.2) ─────────────────────────────────────
 
-use crate::test_fixtures::{Answer, Calls, K1, K2, bd_image, factory};
+use crate::test_fixtures::{Answer, Calls, K1, K2, bd_image, factory, logged};
 use libfreemkv::keys::{DecryptStatus, KeyRing, KeyScope};
 
 /// EK5 (KU §2.5): MKV/M2TS/MP4/… → `Titles(selected)`, a plain rip `Titles([main])`;
@@ -445,35 +445,6 @@ fn a_loose_clip_scan_honours_the_stop() {
     assert!(matches!(set, Err(libfreemkv::Error::Halted)), "{set:?}");
     assert_eq!(scans.get(), 0, "the stopped scan does no work");
     assert_eq!(calls.len(), 0);
-}
-
-#[derive(Clone, Default)]
-struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-impl std::io::Write for LogBuf {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-// The text `f` logs on this thread.
-fn logged(f: impl FnOnce()) -> String {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    // A second live dispatcher keeps callsite interest from being cached as `never`.
-    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-    let buf = LogBuf::default();
-    let sink = buf.clone();
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_subscriber::fmt::layer()
-            .with_writer(move || sink.clone())
-            .with_ansi(false),
-    );
-    tracing::subscriber::with_default(subscriber, f);
-    let bytes = buf.0.lock().unwrap().clone();
-    String::from_utf8(bytes).unwrap()
 }
 
 #[test]

@@ -15,7 +15,7 @@ use libfreemkv::scsi::SenseFamily;
 use libfreemkv::sector::SectorSource;
 
 /// One 2048-byte sector.
-pub(super) const SECTOR: u64 = 2048;
+pub(super) use libfreemkv::consts::SECTOR_BYTES_U64 as SECTOR;
 /// Batch size a linear handler reads at once (sectors). A failed batch is left
 /// bad whole (no per-sector re-read); Bisect salvages readable islands in it.
 const BATCH_SECTORS: u64 = 32;
@@ -195,10 +195,8 @@ pub(super) trait RecoverySink {
 
 /// What a pass reads through: a sector source that may widen reads to whole units.
 pub(super) trait PatchReader: SectorSource {
-    /// As `UnitAligned::unit_block_end`; a source without units keeps `end`.
-    fn unit_block_end(&self, _start: u64, end: u64) -> u64 {
-        end
-    }
+    /// As `UnitAligned::unit_block_end`.
+    fn unit_block_end(&self, start: u64, end: u64) -> u64;
 
     /// Units the reads so far could not decrypt.
     fn blanked_units(&self) -> u64 {

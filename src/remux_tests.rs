@@ -725,10 +725,9 @@ fn a_remux_whose_mux_does_not_complete_keeps_the_target_and_reports_its_error() 
     }
 }
 
-// Primitives whose no-replace publication is unsupported (a share that can neither hard-link
-// nor rename without replacing); everything else is the OS's. The refusal wraps the OS error
-// `errno` (libfreemkv's publish reports Linux's EINVAL from `RENAME_NOREPLACE` as `Unsupported`
-// around it).
+// A share that can neither hard-link nor rename without replacing. The refusal wraps the OS
+// error `errno`, as libfreemkv reports Linux's EINVAL from `RENAME_NOREPLACE`; everything else
+// is the OS's.
 struct NoPublish(i32);
 impl RemuxIo for NoPublish {
     fn publish(&self, _: &Path, _: &Path) -> io::Result<()> {
@@ -968,9 +967,8 @@ fn an_unpublished_remux_error_shows_its_text_once_in_the_chain() {
     assert_eq!(coded.count(), 1, "{chain:?}");
 }
 
-// A target filesystem that cannot publish without replacing fails the remux with a coded
-// error naming the verified output it keeps as `<target>.verified` (never a `.partial`, which
-// a retry sweeps): a retry that fails again leaves it. The target is not created. EINVAL is
+// A share that cannot publish without replacing: the verified output is kept beside the target
+// as `.verified` (a retry sweeps a `.partial`), which a retry that fails again leaves. EINVAL is
 // what Linux answers for no RENAME_NOREPLACE, on NFS or a FUSE share.
 #[test]
 fn an_unsupported_no_replace_publish_keeps_the_verified_output() {

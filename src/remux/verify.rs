@@ -25,9 +25,8 @@ fn nonempty_len(path: &Path) -> io::Result<u64> {
 }
 
 // Check an MKV written for `title`: at least one track, and a runtime within max(10 s, 2 %) of
-// `title.duration_secs` (skipped when the title declares none). The runtime is the last Cues
-// entry: the writer keeps a title's declared Duration in the header, so only the Cues reflect
-// what was muxed; a file without Cues falls back to the header Duration.
+// `title.duration_secs` (if it declares one). The runtime is the last Cues entry, for the header
+// keeps the declared Duration whatever was muxed; only a file without Cues falls back to it.
 pub(super) fn check_probe(
     path: &Path,
     title: &libfreemkv::DiscTitle,

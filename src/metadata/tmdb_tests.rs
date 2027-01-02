@@ -1,913 +1,526 @@
 use super::*;
+use crate::NoopSink;
+use serde_json::{Value, json};
+use std::io::{ErrorKind, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+/// A film of a `search/multi` reply.
+fn film(title: &str, date: &str, popularity: f64) -> Value {
+    json!({"media_type": "movie", "title": title, "release_date": date, "popularity": popularity})
+}
+
+/// A show of a `search/multi` reply.
+fn series(name: &str, date: &str, popularity: f64) -> Value {
+    json!({"media_type": "tv", "name": name, "first_air_date": date, "popularity": popularity})
+}
+
+fn hits(items: &[Value]) -> Fetched {
+    Ok(json!({"results": items}))
+}
+
+// What a query the test does not name gets.
+fn nothing() -> Fetched {
+    hits(&[])
+}
+fn stops() -> Fetched {
+    Err(Failure::Stop)
+}
+
+/// The lookup of `label` when TMDB finds one item for each of these queries, and `other` for any
+/// query but these.
+fn look_up(
+    label: &str,
+    answers: &[(&str, Value)],
+    other: fn() -> Fetched,
+) -> Result<Option<TmdbResult>, LookupFailed> {
+    lookup_using(label, |q| {
+        let answer = answers.iter().find(|(query, _)| *query == q);
+        answer.map_or_else(other, |(_, item)| hits(std::slice::from_ref(item)))
+    })
+}
+
+/// The title [`look_up`] settles on.
+fn title_found(label: &str, answers: &[(&str, Value)], other: fn() -> Fetched) -> String {
+    look_up(label, answers, other).unwrap().unwrap().title
+}
+
+/// The label, and the title and year a match is asked for.
+type Match<'a> = (&'a str, &'a str, u16);
+
+#[track_caller]
+fn confident(cases: &[Match<'_>]) {
+    for &(label, title, year) in cases {
+        assert!(is_confident_match(label, title, year), "{label}: {title}");
+    }
+}
+
+#[track_caller]
+fn not_confident(cases: &[Match<'_>]) {
+    for &(label, title, year) in cases {
+        assert!(!is_confident_match(label, title, year), "{label}: {title}");
+    }
+}
+
+#[track_caller]
+fn cleans(cases: &[(&str, &str)]) {
+    for &(label, want) in cases {
+        assert_eq!(clean_title(label), want, "{label}");
+    }
+}
+
+#[track_caller]
+fn queries(label: &str, want: &[&str]) {
+    assert_eq!(query_variants(label), want, "{label}");
+}
+
+fn is_asked(label: &str, title: &str) -> bool {
+    query_variants(label).iter().any(|v| v == title)
+}
+
+// ── The title in a label ──
 
 #[test]
-fn clean_title_title_cases_snake_case() {
-    assert_eq!(clean_title("AURORA_DRIFT_TWO"), "Aurora Drift Two");
-    assert_eq!(clean_title("K_FOR_KESTREL"), "K For Kestrel");
+fn clean_title_title_cases_a_label() {
+    cleans(&[
+        ("AURORA_DRIFT_TWO", "Aurora Drift Two"),
+        ("K_FOR_KESTREL", "K For Kestrel"),
+        ("STAR-RANGER", "Star Ranger"),
+        ("", ""),
+    ]);
 }
 
 #[test]
-fn clean_title_strips_uhd_suffix() {
-    assert_eq!(clean_title("AURORA_DRIFT_TWO_4K_UHD"), "Aurora Drift Two");
-    assert_eq!(
-        clean_title("AURORA_DRIFT_TWO_4K_ULTRA_HD"),
-        "Aurora Drift Two"
-    );
+fn clean_title_strips_trailing_format_words() {
+    cleans(&[
+        ("AURORA_DRIFT_TWO_4K_UHD", "Aurora Drift Two"),
+        ("AURORA_DRIFT_TWO_4K_ULTRA_HD", "Aurora Drift Two"),
+        ("THE_MATRIX_BLU_RAY", "The Matrix"),
+        ("THE_MATRIX_BLURAY", "The Matrix"),
+        ("THE_MATRIX_DVD", "The Matrix"),
+        // A chained tail peels off group by group.
+        ("MOVIE_4K_UHD_BLURAY", "Movie"),
+        ("THE_MATRIX_4K_UHD_BLURAY", "The Matrix"),
+    ]);
 }
 
+// Retail labels carry a trademark glyph or punctuation after the format word.
 #[test]
-fn clean_title_strips_bluray_suffix() {
-    assert_eq!(clean_title("THE_MATRIX_BLU_RAY"), "The Matrix");
-    assert_eq!(clean_title("THE_MATRIX_BLURAY"), "The Matrix");
+fn clean_title_strips_suffix_followed_by_trademark_or_punctuation() {
+    cleans(&[
+        ("Fight Club - Ultra HD™", "Fight Club"),
+        ("Wraithline 4K Ultra HD®", "Wraithline"),
+        ("The Matrix Blu-ray.", "The Matrix"),
+    ]);
 }
 
+// A format word that is NOT at the end must not truncate the title.
 #[test]
-fn clean_title_strips_disc_suffix() {
-    assert_eq!(clean_title("LORD_OF_THE_RINGS_DISC_1"), "Lord Of The Rings");
+fn clean_title_keeps_embedded_format_words() {
+    let about = "Documentary About Dvd Collections";
+    cleans(&[
+        ("DOCUMENTARY_ABOUT_DVD_COLLECTIONS", about),
+        ("DOCUMENTARY_ABOUT_DVD_COLLECTIONS™", about),
+        ("HOLIDAY_BLURAY_SPECIAL", "Holiday Bluray Special"),
+    ]);
 }
 
+// Left in the query, the year of a retail title ("Drive (2011)") makes TMDB find nothing. A bare
+// year is part of the title.
 #[test]
-fn clean_title_handles_hyphens() {
-    assert_eq!(clean_title("STAR-RANGER"), "Star Ranger");
-}
-
-#[test]
-fn clean_title_strips_parenthesized_year() {
-    // Retail meta-titles annotate the release year in parens; leaving it in
-    // the query makes TMDB return 0 hits ("Drive (2011)" matches nothing).
-    assert_eq!(clean_title("Drive (2011) - 4K Ultra HD"), "Drive");
-    assert_eq!(clean_title("Zombieland (2009)"), "Zombieland");
-    assert_eq!(clean_title("The Matrix (1999) BLURAY"), "The Matrix");
-}
-
-#[test]
-fn clean_title_keeps_bare_year_in_title() {
-    // A BARE (unparenthesized) year is part of the title — never stripped.
-    assert_eq!(clean_title("BLADE_RUNNER_2049"), "Blade Runner 2049");
-    assert_eq!(clean_title("1917"), "1917");
+fn clean_title_strips_only_a_parenthesized_year() {
+    cleans(&[
+        ("Drive (2011) - 4K Ultra HD", "Drive"),
+        ("Zombieland (2009)", "Zombieland"),
+        ("The Matrix (1999) BLURAY", "The Matrix"),
+        ("BLADE_RUNNER_2049", "Blade Runner 2049"),
+        ("1917", "1917"),
+    ]);
 }
 
 #[test]
 fn strip_paren_year_boundaries() {
-    // Exactly "(dddd)" is removed.
-    assert_eq!(strip_paren_year("Drive (2011)").0, "Drive ");
-    assert_eq!(strip_paren_year("(2011)").0, "");
-    // Near-miss digit counts are NOT a year group → kept verbatim.
-    assert_eq!(strip_paren_year("(201)").0, "(201)");
-    assert_eq!(strip_paren_year("(20111)").0, "(20111)");
-    assert_eq!(strip_paren_year("(20)").0, "(20)");
-    // Non-digit contents kept.
-    assert_eq!(strip_paren_year("(abcd)").0, "(abcd)");
-    assert_eq!(strip_paren_year("(20a1)").0, "(20a1)");
-    // Malformed / unbalanced parens kept (no crash, no partial strip).
-    assert_eq!(strip_paren_year("(2011").0, "(2011");
-    assert_eq!(strip_paren_year("2011)").0, "2011)");
-    // Multiple year groups all removed.
-    assert_eq!(strip_paren_year("(2001) x (2002)").0, " x ");
-    // Multibyte input must not panic and must strip correctly.
-    assert_eq!(strip_paren_year("Amélie (2001)").0, "Amélie ");
-    // A 4-digit group adjacent to the end.
-    assert_eq!(strip_paren_year("Se7en (1995)").0, "Se7en ");
+    for (label, want) in [
+        ("Drive (2011)", "Drive "),
+        ("(2011)", ""),
+        ("(2001) x (2002)", " x "),
+        ("Amélie (2001)", "Amélie "),
+        ("Se7en (1995)", "Se7en "),
+    ] {
+        assert_eq!(strip_paren_year(label).0, want, "{label}");
+    }
+    // Not four digits, or not in a pair of parentheses.
+    for kept in [
+        "(201)", "(20111)", "(20)", "(abcd)", "(20a1)", "(2011", "2011)",
+    ] {
+        assert_eq!(strip_paren_year(kept).0, kept);
+    }
 }
 
-#[test]
-fn clean_title_peels_chained_trailing_suffixes() {
-    // A chained tail of format suffixes ("4K UHD BLURAY") must peel off
-    // group by group from the END, leaving no suffix fragments behind.
-    let out = clean_title("MOVIE_4K_UHD_BLURAY");
-    assert!(!out.to_lowercase().contains("uhd"));
-    assert!(!out.to_lowercase().contains("bluray"));
-    assert_eq!(out, "Movie");
-}
-
-#[test]
-fn clean_title_empty_input() {
-    assert_eq!(clean_title(""), "");
-}
-
+// 'İ' and 'ẞ' change their byte length in lower case: an offset found in the lowercased label is
+// no char boundary of the label itself.
 #[test]
 fn clean_title_multibyte_lowercase_does_not_panic() {
-    // 'İ'/'ẞ' change byte length under to_lowercase, so slicing the
-    // original at an offset found in the lowercased string used to
-    // panic ("not a char boundary"); disc labels are disc-controlled.
-    let _ = clean_title("İẞẞdvd");
-    let _ = clean_title("İstanbul DVD");
-    let _ = clean_title("Straße ẞ Blu-ray");
-    // A pure-multibyte label with a trailing suffix still produces output
-    // without panicking.
+    for label in ["İẞẞdvd", "İstanbul DVD", "Straße ẞ Blu-ray"] {
+        let _ = clean_title(label);
+    }
     assert!(!clean_title("İẞẞ 4K UHD").is_empty());
 }
 
 #[test]
-fn clean_title_keeps_embedded_format_words() {
-    // A format word that is NOT at the end must not truncate the title.
-    assert_eq!(
-        clean_title("DOCUMENTARY_ABOUT_DVD_COLLECTIONS"),
-        "Documentary About Dvd Collections"
-    );
-    assert_eq!(
-        clean_title("HOLIDAY_BLURAY_SPECIAL"),
-        "Holiday Bluray Special"
-    );
+fn clean_title_strips_trailing_tv_season_and_disc_markers() {
+    cleans(&[
+        ("LORD_OF_THE_RINGS_DISC_1", "Lord Of The Rings"),
+        ("LONGACRE_SEASON_5_DISC_2", "Longacre"),
+        ("VICTORIA SERIES 2 DISC 2", "Victoria"),
+        ("Turn - Staffel 3 - Disc 2", "Turn"),
+        ("Les Revenants Saison 1", "Les Revenants"),
+        ("Show Season 99", "Show"),
+    ]);
+}
+
+// "Vol.", "Volume" and "Part" belong to film titles, and so does "Season" without a number.
+#[test]
+fn clean_title_keeps_volume_part_and_a_bare_season_word() {
+    cleans(&[
+        ("KILL_BILL_VOL_2", "Kill Bill Vol 2"),
+        (
+            "GUARDIANS_OF_THE_GALAXY_VOL_2",
+            "Guardians Of The Galaxy Vol 2",
+        ),
+        ("WRAITHLINE_PART_TWO", "Wraithline Part Two"),
+        ("SILLY_SEASON", "Silly Season"),
+        ("OPEN_SEASON", "Open Season"),
+    ]);
 }
 
 #[test]
-fn clean_title_strips_only_trailing_suffix() {
-    // Trailing suffix is still stripped.
-    assert_eq!(clean_title("THE_MATRIX_DVD"), "The Matrix");
-    // Chained trailing groups peel off one after another.
-    assert_eq!(clean_title("THE_MATRIX_4K_UHD_BLURAY"), "The Matrix");
+fn clean_title_strips_any_disc_number_disc_from_label_accepts() {
+    cleans(&[
+        ("THE_OFFICE_SEASON_3_DISC_5", "The Office"),
+        ("THE_OFFICE_DISK_12", "The Office"),
+        ("Heat Disc 99", "Heat"),
+        ("Heat Disc 100", "Heat Disc 100"),
+    ]);
+    assert!(is_asked("THE_OFFICE_SEASON_3_DISC_5", "The Office"));
 }
 
 #[test]
-fn clean_title_strips_suffix_followed_by_trademark_or_punctuation() {
-    // Regression: retail labels carry a trademark glyph/punctuation after
-    // the format word; whitespace-only trimming left it un-anchored, so
-    // it was never stripped. Cleaned title must drop both suffix and junk.
-    assert_eq!(clean_title("Fight Club - Ultra HD™"), "Fight Club");
-    assert_eq!(clean_title("Wraithline 4K Ultra HD®"), "Wraithline");
-    assert_eq!(clean_title("The Matrix Blu-ray."), "The Matrix");
-    // Embedded format word still protected even with trailing junk.
+fn a_season_number_out_of_range_stays_in_the_title() {
+    cleans(&[("F1_SEASON_2021", "F1 Season 2021")]);
+    queries("F1_SEASON_2021", &["F1 Season 2021"]);
+    not_confident(&[("F1_SEASON_2021", "F1", 2025)]);
+}
+
+#[test]
+fn strip_trailing_season_needs_a_marker_word_of_its_own_and_a_number() {
+    for (label, want) in [
+        ("endeavour season 5", Some("endeavour")),
+        ("victoria series 2", Some("victoria")),
+        ("off season 2", Some("off")),
+        ("season 2", Some("")),
+        ("open season", None),
+        ("kill bill vol 2", None),
+        ("blade runner 2049", None),
+        ("offseason 2", None),
+        ("postseason 3", None),
+    ] {
+        assert_eq!(strip_trailing_season(label), want, "{label}");
+    }
+}
+
+// Accented titles must be able to match, and a run of separators is one space.
+#[test]
+fn norm_keeps_accents_and_collapses_separators() {
+    for (title, want) in [
+        ("Amélie", "amélie"),
+        ("amélie", "amélie"),
+        ("Pokémon", "pokémon"),
+        ("Top  Gun", "top gun"),
+        ("Top Gun: Maverick", "top gun maverick"),
+        ("Top___Gun", "top gun"),
+        ("Jaws 3-D", "jaws 3d"),
+    ] {
+        assert_eq!(norm(title), want, "{title}");
+    }
+}
+
+// ── The season and disc numbers in a label ──
+
+#[track_caller]
+fn seasons(cases: &[(&str, Option<u16>)]) {
+    for &(label, want) in cases {
+        assert_eq!(season_from_label(label), want, "{label}");
+    }
+}
+
+#[track_caller]
+fn discs(cases: &[(&str, Option<u16>)]) {
+    for &(label, want) in cases {
+        assert_eq!(disc_from_label(label), want, "{label}");
+    }
+}
+
+#[test]
+fn season_and_disc_from_label() {
+    seasons(&[
+        ("ENDEAVOUR SEASON 5 DISC 2", Some(5)),
+        ("VICTORIA SERIES 2 DISC 2", Some(2)),
+        ("GAMEOFTHRONES_S3_DISC1", Some(3)),
+        ("Turn - Staffel 3 - Disc 2", Some(3)),
+        ("KUNG_FU_SEASON1_D3", Some(1)),
+        ("THE MATRIX", None),
+    ]);
+    discs(&[
+        ("ENDEAVOUR SEASON 5 DISC 2", Some(2)),
+        ("GOT_S3_D4", Some(4)),
+        ("BATMAN_BD1", Some(1)),
+        ("KUNG_FU_SEASON1_D3", Some(3)),
+        ("THE MATRIX", None),
+    ]);
+    confident(&[("KUNG_FU_SEASON1_D3", "Kung Fu", 1972)]);
+}
+
+#[test]
+fn season_and_disc_numbers_are_one_to_ninety_nine() {
+    seasons(&[
+        ("Show Season 0", None),
+        ("Show Season 99", Some(99)),
+        ("Show Season 100", None),
+        ("Show S2019", None),
+        ("Show Season 05", Some(5)),
+        ("Show Season 99999999", None),
+    ]);
+    discs(&[
+        ("Show Disc 0", None),
+        ("Show D100", None),
+        ("Show D2", Some(2)),
+    ]);
+}
+
+#[test]
+fn a_compound_season_word_is_no_season_marker() {
+    seasons(&[
+        ("OFFSEASON_3", None),
+        ("POSTSEASON_2", None),
+        ("The Preseason 1", None),
+        ("OFF_SEASON_3", Some(3)),
+        ("SIMPSONSSEASON12DISC1", Some(12)),
+    ]);
+    discs(&[("SIMPSONSSEASON12DISC1", Some(1))]);
+}
+
+#[test]
+fn a_capacity_code_is_no_disc_number() {
+    discs(&[
+        ("SHOW_S1_BD50", None),
+        ("SHOW_S1_BD25", None),
+        ("SHOW_S1_BD66", None),
+        ("FARGO_S2BD50", None),
+        ("SHOW_S1_BD50_D2", Some(2)),
+        ("BD1", Some(1)),
+        ("SHOW_S1_BD24", Some(24)),
+        ("FARGO_S2BD3", Some(3)),
+    ]);
+    seasons(&[("SHOW_S1_BD50", Some(1)), ("FARGO_S2BD50", Some(2))]);
+}
+
+#[test]
+fn a_joined_season_and_disc_token_names_both() {
+    for (label, season, disc) in [
+        ("FARGO_S2D3", 2, 3),
+        ("S01D02", 1, 2),
+        ("S2D1", 2, 1),
+        ("STAR_TREK_S3D2", 3, 2),
+        ("FARGO_S2DISC3", 2, 3),
+        ("FARGO_SEASON2D3", 2, 3),
+    ] {
+        seasons(&[(label, Some(season))]);
+        discs(&[(label, Some(disc))]);
+    }
+    for label in ["FARGO_S2D100", "FARGO_S0D1", "HEAT_S2D"] {
+        seasons(&[(label, None)]);
+        discs(&[(label, None)]);
+    }
+    let both = [
+        film("Fargo", "1996-03-08", 90.0),
+        series("Fargo", "2014-04-15", 10.0),
+    ];
+    let found = lookup_using("FARGO_S2D3", |q| match q {
+        "Fargo" => hits(&both),
+        _ => nothing(),
+    });
+    assert_eq!(found.unwrap().unwrap().media_type, MediaKind::Tv);
+    let media = crate::metadata::MediaMetadata::resolve(&Default::default(), None, &["FARGO_S2D3"]);
     assert_eq!(
-        clean_title("DOCUMENTARY_ABOUT_DVD_COLLECTIONS™"),
-        "Documentary About Dvd Collections"
+        (media.kind, media.season, media.disc),
+        (Some(MediaKind::Tv), Some(2), Some(3))
     );
 }
 
+// ── The request ──
+
 #[test]
-fn urlencoded_keeps_allowed_chars() {
-    assert_eq!(urlencoded("hello"), "hello");
-    assert_eq!(urlencoded("hello world"), "hello+world");
-    assert_eq!(urlencoded("name=value"), "name%3Dvalue");
-    assert_eq!(urlencoded("a-b_c.d"), "a-b_c.d");
+fn urlencoded_keeps_allowed_chars_and_encodes_each_other_byte() {
+    for (text, want) in [
+        ("hello", "hello"),
+        ("hello world", "hello+world"),
+        ("name=value", "name%3Dvalue"),
+        ("a-b_c.d", "a-b_c.d"),
+        ("Amélie", "Am%C3%A9lie"),
+        ("千", "%E5%8D%83"),
+    ] {
+        assert_eq!(urlencoded(text), want);
+    }
 }
 
+// Neither a disc's label nor a malformed key can add a parameter or a fragment to the URL.
 #[test]
 fn search_url_encodes_both_key_and_query() {
-    // Untrusted disc-label query content cannot break out of the query
-    // param or inject extra URL params (SSRF/param-injection guard), and a
-    // malformed api_key is encoded rather than corrupting the URL.
     let url = search_multi_url("a&b=c #x", "key with space&evil=1");
     assert!(url.starts_with("https://api.themoviedb.org/3/search/multi?"));
-    assert!(!url.contains(' '));
-    // Raw '&'/'#'/'=' from inputs must be percent-encoded, never literal
-    // separators that would add params or a fragment.
-    assert!(url.contains("api_key=key+with+space%26evil%3D1"));
-    assert!(url.contains("query=a%26b%3Dc+%23x"));
-    // Exactly the two intended params plus page.
-    assert_eq!(url.matches('&').count(), 2); // &query= and &page=
-    assert!(!url.contains('#'));
+    assert!(url.contains("api_key=key+with+space%26evil%3D1"), "{url}");
+    assert!(url.contains("query=a%26b%3Dc+%23x"), "{url}");
+    assert_eq!(url.matches('&').count(), 2, "&query= and &page=: {url}");
+    assert!(!url.contains(['#', ' ']), "{url}");
 }
 
-#[test]
-fn norm_keeps_accented_letters() {
-    // Accented titles must be able to match exactly (was stripped to ASCII).
-    assert_eq!(norm("Amélie"), "amélie");
-    assert_eq!(norm("Pokémon"), "pokémon");
-    assert_eq!(norm("Amélie"), norm("amélie"));
-}
-
-// --- pick_best: robust result selection from search/multi ---
-
-#[test]
-fn pick_best_skips_dateless_collection_ranked_first() {
-    // The "Wraithline Part Two" bug: a dateless collection ranks ahead of
-    // the 2024 film, so the old results.first() path got year == 0.
-    let results = serde_json::json!([
-        {"media_type": "collection", "name": "Wraithline Collection", "popularity": 90.0},
-        {"media_type": "movie", "title": "Wraithline: Part Two",
-         "release_date": "2024-02-27", "popularity": 120.0}
-    ]);
-    let r = pick_best("", results.as_array().unwrap(), false, &[]).expect("must pick the film");
-    assert_eq!(r.title, "Wraithline: Part Two");
-    assert_eq!(r.year, 2024);
-}
-
-#[test]
-fn pick_best_prefers_dated_even_at_lower_popularity() {
-    // A more popular but dateless movie must lose to the dated one —
-    // a year in the library folder matters more than popularity rank.
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Wraithline Part Two",
-         "release_date": "", "popularity": 200.0},
-        {"media_type": "movie", "title": "Wraithline: Part Two",
-         "release_date": "2024-02-27", "popularity": 10.0}
-    ]);
-    let r = pick_best("", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(r.year, 2024);
-}
-
-#[test]
-fn pick_best_breaks_dated_ties_on_popularity() {
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Low", "release_date": "2010-01-01", "popularity": 5.0},
-        {"media_type": "movie", "title": "High", "release_date": "2011-01-01", "popularity": 99.0}
-    ]);
-    let r = pick_best("", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(r.title, "High");
-}
-
-#[test]
-fn pick_best_prefers_tv_over_a_more_popular_film_namesake_when_flagged() {
-    // A season-marked disc ("Longacre Season 5") sets prefer_tv. Both a
-    // far more popular FILM and the SERIES match the cleaned title exactly
-    // and are dated — the series must win so the disc files as TV.
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Longacre",
-         "release_date": "2003-01-01", "popularity": 500.0},
-        {"media_type": "tv", "name": "Longacre",
-         "first_air_date": "2012-01-08", "popularity": 30.0}
-    ]);
-    let r = pick_best("Longacre", results.as_array().unwrap(), true, &[]).unwrap();
-    assert_eq!(r.media_type, "tv");
-    assert_eq!(r.year, 2012);
-    // Without the flag, popularity wins (the film) — proving the flag, not
-    // some incidental ordering, is what selects the series.
-    let r2 = pick_best("Longacre", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(r2.media_type, "movie");
-}
-
-#[test]
-fn pick_best_prefer_tv_does_not_override_an_exact_film_over_a_fuzzy_series() {
-    // prefer_tv is only a tie-break BELOW exactness: an exact-dated FILM
-    // still beats a non-exact (undated) series, so a stray season marker on
-    // a film disc can't drag it to an unrelated show.
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Heat",
-         "release_date": "1995-12-15", "popularity": 40.0},
-        {"media_type": "tv", "name": "Heat", "first_air_date": "", "popularity": 90.0}
-    ]);
-    let r = pick_best("Heat", results.as_array().unwrap(), true, &[]).unwrap();
-    assert_eq!(r.media_type, "movie");
-    assert_eq!(r.year, 1995);
-}
-
-#[test]
-fn pick_best_skips_person_results() {
-    let results = serde_json::json!([
-        {"media_type": "person", "name": "Denis Villeneuve", "popularity": 80.0},
-        {"media_type": "movie", "title": "Arrival", "release_date": "2016-11-11", "popularity": 40.0}
-    ]);
-    let r = pick_best("", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(r.title, "Arrival");
-}
-
-#[test]
-fn pick_best_none_when_no_movie_or_tv() {
-    let results = serde_json::json!([
-        {"media_type": "person", "name": "Someone", "popularity": 80.0},
-        {"media_type": "collection", "name": "Some Collection", "popularity": 50.0}
-    ]);
-    assert!(pick_best("", results.as_array().unwrap(), false, &[]).is_none());
-}
-
-#[test]
-fn pick_best_tv_uses_name_and_first_air_date() {
-    let results = serde_json::json!([
-        {"media_type": "tv", "name": "Severance", "first_air_date": "2022-02-18", "popularity": 60.0}
-    ]);
-    let r = pick_best("", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(r.title, "Severance");
-    assert_eq!(r.year, 2022);
-    assert_eq!(r.media_type, "tv");
-}
-
-#[test]
-fn pick_best_exact_title_beats_more_popular() {
-    // The "Undertow" disc (2024 standalone film) must NOT match the far
-    // more popular "Captain Nova: Undertow" (2016): exact title beats popularity.
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Captain Nova: Undertow",
-         "release_date": "2016-04-27", "popularity": 200.0},
-        {"media_type": "movie", "title": "Undertow",
-         "release_date": "2024-04-10", "popularity": 30.0}
-    ]);
-    let r = pick_best("Undertow", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(r.title, "Undertow");
-    assert_eq!(r.year, 2024);
-}
-
-#[test]
-fn pick_best_exact_match_ignores_punctuation_and_case() {
-    // Disc label "SKYBURNER ACE" (cleaned) must match "Skyburner: Ace"
-    // exactly (punctuation/case-insensitive), beating a more popular near-name.
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Skyburner",
-         "release_date": "1986-05-16", "popularity": 90.0},
-        {"media_type": "movie", "title": "Skyburner: Ace",
-         "release_date": "2022-05-24", "popularity": 50.0}
-    ]);
-    let r = pick_best("Skyburner Ace", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(r.title, "Skyburner: Ace");
-    assert_eq!(r.year, 2022);
-}
-
-// Reverse of prior tests: the exact+dated match arrives FIRST, then a
-// more popular non-exact/dateless candidate arrives SECOND. The correct
-// one must still win — never displaced by a later, merely-more-popular one.
-#[test]
-fn pick_best_exact_dated_first_survives_a_more_popular_non_exact_later() {
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Undertow",
-         "release_date": "2024-04-10", "popularity": 30.0},
-        {"media_type": "movie", "title": "Captain Nova: Undertow",
-         "release_date": "2016-04-27", "popularity": 200.0}
-    ]);
-    let r = pick_best("Undertow", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(
-        r.title, "Undertow",
-        "an already-exact, dated best must not be displaced by a later, \
-             merely more popular non-exact candidate"
-    );
-    assert_eq!(r.year, 2024);
-}
-
-/// Same "wrong order" shape for the dated-vs-undated tie-break (not the
-/// exact-match tier): a DATED best found first must survive a later,
-/// more popular but UNDATED candidate.
-#[test]
-fn pick_best_dated_first_survives_a_more_popular_undated_later() {
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Wraithline: Part Two",
-         "release_date": "2024-02-27", "popularity": 10.0},
-        {"media_type": "movie", "title": "Wraithline Part Two",
-         "release_date": "", "popularity": 500.0}
-    ]);
-    let r = pick_best("", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(
-        r.year, 2024,
-        "a dated best found first must not be displaced by a later, \
-             more popular but undated candidate"
-    );
-}
-
+// The URL carries the api_key: a followed redirect would hand it to whatever host it names.
 #[test]
 fn tmdb_agent_follows_no_redirects() {
-    // The request URL carries the api_key in its query string, so
-    // following a 3xx (TMDB compromise, misconfig, or on-path tampering)
-    // would hand that key to whatever host the redirect names.
-    assert_eq!(
-        AGENT.config().max_redirects(),
-        0,
-        "the TMDB agent must not follow redirects — the request URL \
-             carries the api_key"
-    );
-}
-
-#[derive(Clone, Default)]
-struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-impl std::io::Write for LogBuf {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-// A BadUri failure whose own Display prints the rejected URL (and so the api_key in
-// its query string) must reach the log only as a fixed label.
-#[test]
-fn a_transport_failure_never_logs_the_api_key() {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    // With one dispatcher registered, tracing caches a callsite's interest from whichever
-    // thread hits it first: a parallel test with no subscriber caches `never` and this
-    // test's event is dropped. A second live dispatcher makes interest cover all of them.
-    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-    let buf = LogBuf::default();
-    let sink = buf.clone();
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_subscriber::fmt::layer()
-            .with_writer(move || sink.clone())
-            .with_ansi(false),
-    );
-    let got = tracing::subscriber::with_default(subscriber, || {
-        fetch_url_checked(
-            "api_key=SECRETKEY123",
-            "q",
-            &Client::new("", &crate::NoopSink),
-        )
-    });
-    assert!(got.is_err());
-    let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-    assert!(out.contains("tmdb: request failed"), "logged: {out}");
-    assert!(!out.contains("SECRETKEY123"), "key leaked: {out}");
-}
-
-#[test]
-fn a_body_that_stalls_after_the_headers_times_out() {
-    use std::io::Write as _;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (mut c, _) = listener.accept().unwrap();
-        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{");
-        std::thread::sleep(std::time::Duration::from_secs(4));
-    });
-    let agent = build_agent(std::time::Duration::from_millis(300));
-    let started = std::time::Instant::now();
-    let resp = agent
-        .get(format!("http://127.0.0.1:{port}/"))
-        .call()
-        .unwrap();
-    assert!(read_capped_json(resp).is_err());
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(3),
-        "the body read has its own deadline"
-    );
-    server.join().unwrap();
+    assert_eq!(AGENT.config().max_redirects(), 0);
 }
 
 #[test]
 fn a_name_lookup_has_its_own_deadline() {
-    let agent = build_agent(std::time::Duration::from_secs(10));
+    let agent = build_agent(Duration::from_secs(10));
     let limits = agent.config().timeouts();
-    assert_eq!(limits.resolve, Some(std::time::Duration::from_secs(30)));
+    assert_eq!(limits.resolve, Some(Duration::from_secs(30)));
 }
 
-// --- read_capped_bytes: the DoS-cap boundary itself ----------------------
-
+// A URL `ureq` refuses is printed by the error's own Display, api_key and all; and the label,
+// which is untrusted, reaches the log escaped.
 #[test]
-fn read_capped_bytes_accepts_exactly_at_cap() {
-    let body = vec![b'x'; 100];
-    let got = read_capped_bytes(std::io::Cursor::new(&body), 100).unwrap();
-    assert_eq!(got.len(), 100);
-}
-
-#[test]
-fn read_capped_bytes_rejects_one_byte_over_cap() {
-    let body = vec![b'x'; 101];
-    let err = read_capped_bytes(std::io::Cursor::new(&body), 100).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-}
-
-#[test]
-fn read_capped_bytes_accepts_well_under_cap() {
-    let body = b"short body".to_vec();
-    let got = read_capped_bytes(std::io::Cursor::new(&body), MAX_TMDB_BYTES).unwrap();
-    assert_eq!(got, body);
-}
-
-#[test]
-fn read_capped_json_end_to_end_rejects_oversized_body_via_real_response() {
-    // Exercise the actual `read_capped_json` against a real
-    // `ureq::Response` from a local TCP listener streaming a body over
-    // `MAX_TMDB_BYTES` — proving the real function enforces the cap.
-    use std::io::Write;
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let oversized_len = MAX_TMDB_BYTES + 1024;
-
-    let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 1024];
-        let _ = std::io::Read::read(&mut stream, &mut buf); // drain the request
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(header.as_bytes()).unwrap();
-        stream
-            .write_all(&vec![b'{'; oversized_len as usize])
-            .unwrap();
+fn a_transport_failure_logs_no_api_key_and_no_control_character() {
+    let client = Client::new("", &NoopSink);
+    let out = crate::test_fixtures::logged(|| {
+        let got = fetch_url_checked("api_key=SECRETKEY123", "a\u{1b}[31mb\nc", &client);
+        assert!(got.is_err());
     });
-
-    let resp = ureq::get(&format!("http://{addr}/"))
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(5)))
-        .build()
-        .call()
-        .expect("local server must respond");
-    let err = read_capped_json(resp).expect_err("oversized body must be rejected");
-    // Check the SPECIFIC message, not just io::ErrorKind: a regressed
-    // `take(cap)` would hand serde_json a truncated body, which is ALSO
-    // invalid JSON with the SAME ErrorKind — only the message differs.
-    assert_eq!(
-        err.to_string(),
-        "tmdb response exceeded size cap",
-        "must be rejected by the SIZE CAP specifically, not a downstream JSON parse failure \
-             on a silently-truncated body — got {err}"
-    );
-    handle.join().unwrap();
+    assert!(out.contains("tmdb: request failed"), "logged: {out}");
+    assert!(!out.contains("SECRETKEY123"), "key leaked: {out}");
+    assert!(out.contains(r"a\u{1b}[31mb\nc"), "logged: {out}");
+    assert!(!out.contains('\u{1b}'), "raw escape: {out}");
 }
 
-// --- norm(): pin the actual character content, not just cross-equality ---
-
-#[test]
-fn norm_collapses_separator_runs_to_single_space() {
-    // Other norm() tests compare both sides of an equality with
-    // parallel inputs, so a regressed collapse-to-space step could
-    // degrade both sides identically and still compare equal.
-    assert_eq!(norm("Top  Gun"), "top gun");
-    assert_eq!(norm("Top Gun: Maverick"), "top gun maverick");
-    assert_eq!(norm("Top___Gun"), "top gun");
-}
-
-// --- search(): the manual "needs review" correction picker ---------------
-// No existing test called `search()` before — every mutation inside it,
-// including replacing the whole body with an empty Vec, passed trivially.
-
+// An unusable address turns any request into a recorded problem, with no network.
 #[test]
 fn search_empty_api_key_or_query_yields_empty() {
-    // An unusable address turns any request into a recorded problem, with no network.
     TEST_API_BASE.with(|b| *b.borrow_mut() = Some("api_key".to_string()));
     for (key, query) in [("", "Some Movie"), ("key", ""), ("key", "   ")] {
-        let client = Client::new(key, &crate::NoopSink);
+        let client = Client::new(key, &NoopSink);
         assert!(client.search(query, 5).is_empty());
         assert_eq!(client.problem(), None, "{key:?} {query:?} was sent");
     }
     TEST_API_BASE.with(|b| *b.borrow_mut() = None);
 }
 
+// TMDB would answer each of these with an error: 401 without a key, 422 without a query.
 #[test]
-fn rank_search_results_orders_exact_dated_first_then_dated_then_popularity() {
-    // The pure ranking logic `search()` calls after `fetch_multi`, driven
-    // directly to avoid a network round trip. Checks the FULL returned
-    // order, including a highly-popular but DATELESS decoy sorting last.
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Captain Nova: Undertow",
-         "release_date": "2016-04-27", "popularity": 200.0},
-        {"media_type": "movie", "title": "Undertow",
-         "release_date": "2024-04-10", "popularity": 30.0},
-        {"media_type": "movie", "title": "Some Undated Undertow Thing",
-         "release_date": "", "popularity": 500.0}
-    ]);
-    let ranked = rank_search_results("Undertow", results.as_array().unwrap(), 10);
-    let titles: Vec<&str> = ranked.iter().map(|r| r.title.as_str()).collect();
-    assert_eq!(
-        titles,
-        vec![
-            "Undertow",                    // exact + dated: wins outright
-            "Captain Nova: Undertow",      // dated, non-exact
-            "Some Undated Undertow Thing", // undated, even though most popular
-        ]
-    );
+fn lookup_without_a_key_or_a_title_asks_nothing() {
+    for (label, key) in [("Some Movie", ""), ("", "some_key"), ("   ", "some_key")] {
+        assert!(lookup(label, key).unwrap().is_none(), "{label:?} {key:?}");
+    }
 }
 
-#[test]
-fn rank_search_results_respects_limit() {
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "A", "release_date": "2001-01-01", "popularity": 1.0},
-        {"media_type": "movie", "title": "B", "release_date": "2002-01-01", "popularity": 2.0},
-        {"media_type": "movie", "title": "C", "release_date": "2003-01-01", "popularity": 3.0}
-    ]);
-    let ranked = rank_search_results("", results.as_array().unwrap(), 2);
-    assert_eq!(ranked.len(), 2, "must cap at the requested limit");
+// ── The reply ──
+
+/// A server that hands its one connection to `reply`; its address, and its thread.
+fn serve(reply: impl FnOnce(TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || reply(listener.accept().unwrap().0));
+    (url, server)
 }
 
+// However quick each read is, the body as a whole has its deadline.
 #[test]
-fn rank_search_results_empty_input_yields_empty() {
-    assert!(rank_search_results("anything", &[], 5).is_empty());
-}
-
-// --- lookup(): the guard logic ahead of the untestable network call ------
-// `lookup()` has zero coverage otherwise (happy path needs HTTP mocking,
-// out of scope); the guards deciding whether it attempts a request are pure.
-
-#[test]
-fn lookup_empty_api_key_returns_none_without_network() {
-    // No api_key configured: must short-circuit before ever building a
-    // request (an empty key would otherwise round-trip to TMDB and get
-    // a 401 on every single insert).
-    assert!(lookup("Some Movie", "").unwrap().is_none());
-}
-
-#[test]
-fn lookup_blank_query_returns_none_without_network() {
-    // A separator-only volume label reduces to an empty query after
-    // clean_title; must short-circuit rather than firing a bare
-    // `query=&...` request that TMDB answers with HTTP 422.
-    assert!(lookup("", "some_api_key").unwrap().is_none());
-    assert!(lookup("   ", "some_api_key").unwrap().is_none());
-}
-
-// --- TV season-marker stripping ------------------------------------------
-
-#[test]
-fn clean_title_strips_trailing_tv_season_markers() {
-    // A series disc must resolve to the base show title.
-    assert_eq!(clean_title("LONGACRE_SEASON_5_DISC_2"), "Longacre");
-    assert_eq!(clean_title("VICTORIA SERIES 2 DISC 2"), "Victoria");
-    assert_eq!(clean_title("Turn - Staffel 3 - Disc 2"), "Turn");
-    assert_eq!(clean_title("Les Revenants Saison 1"), "Les Revenants");
-}
-
-#[test]
-fn clean_title_keeps_volume_and_part_which_are_real_film_titles() {
-    // "Vol."/"Volume"/"Part" are NOT season markers — they belong to real
-    // movie titles and must never be peeled.
-    assert_eq!(clean_title("KILL_BILL_VOL_2"), "Kill Bill Vol 2");
-    assert_eq!(
-        clean_title("GUARDIANS_OF_THE_GALAXY_VOL_2"),
-        "Guardians Of The Galaxy Vol 2"
-    );
-    assert_eq!(clean_title("WRAITHLINE_PART_TWO"), "Wraithline Part Two");
-}
-
-#[test]
-fn clean_title_keeps_bare_season_word_without_a_number() {
-    // "Season" as an actual title word (no trailing number) is preserved.
-    assert_eq!(clean_title("SILLY_SEASON"), "Silly Season");
-    assert_eq!(clean_title("OPEN_SEASON"), "Open Season");
-}
-
-#[test]
-fn season_and_disc_from_label() {
-    assert_eq!(season_from_label("ENDEAVOUR SEASON 5 DISC 2"), Some(5));
-    assert_eq!(season_from_label("VICTORIA SERIES 2 DISC 2"), Some(2));
-    assert_eq!(season_from_label("GAMEOFTHRONES_S3_DISC1"), Some(3));
-    assert_eq!(season_from_label("Turn - Staffel 3 - Disc 2"), Some(3));
-    assert_eq!(season_from_label("THE MATRIX"), None);
-    assert_eq!(disc_from_label("ENDEAVOUR SEASON 5 DISC 2"), Some(2));
-    assert_eq!(disc_from_label("GOT_S3_D4"), Some(4));
-    assert_eq!(disc_from_label("BATMAN_BD1"), Some(1));
-    assert_eq!(disc_from_label("THE MATRIX"), None);
-}
-
-#[test]
-fn parse_episodes_reads_number_name_runtime() {
-    let json = serde_json::json!({
-        "episodes": [
-            {"episode_number": 1, "name": "Muse", "runtime": 89},
-            {"episode_number": 2, "name": "Cartouche", "runtime": 89},
-            {"episode_number": 3, "name": "Passenger"} // runtime absent -> 0
-        ]
-    });
-    let eps = parse_episodes(&json);
-    assert_eq!(eps.len(), 3);
-    assert_eq!(
-        eps[0],
-        Episode {
-            number: 1,
-            name: "Muse".into(),
-            runtime_min: 89
+fn a_body_that_stalls_or_trickles_times_out() {
+    type Body = fn(TcpStream);
+    let stalls: Body = |_| std::thread::sleep(Duration::from_secs(4));
+    let trickles: Body = |mut c| {
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(50));
+            if c.write_all(b" ").is_err() {
+                break;
+            }
         }
-    );
-    assert_eq!(eps[2].runtime_min, 0);
-}
-
-#[test]
-fn parse_episodes_empty_on_missing_array() {
-    assert!(parse_episodes(&serde_json::json!({})).is_empty());
-}
-
-#[test]
-fn numbered_episode_names_ignores_tmdb_runtime_and_count() {
-    let episodes = vec![Episode {
-        number: 4,
-        name: "Fourth".into(),
-        runtime_min: 180,
-    }];
-    let got = numbered_episode_names(3, &episodes, 3);
-    assert_eq!(got.iter().map(|a| a.episode).collect::<Vec<_>>(), [3, 4, 5]);
-    assert_eq!(
-        got.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-        ["", "Fourth", ""]
-    );
-}
-
-#[test]
-fn tv_disc_label_with_season_and_disc_resolves_to_show_name() {
-    assert!(is_confident_match("KUNG_FU_SEASON1_D3", "Kung Fu", 1972));
-    assert_eq!(season_from_label("KUNG_FU_SEASON1_D3"), Some(1));
-    assert_eq!(disc_from_label("KUNG_FU_SEASON1_D3"), Some(3));
-}
-
-#[test]
-fn strip_trailing_season_unit() {
-    assert_eq!(
-        strip_trailing_season("endeavour season 5"),
-        Some("endeavour")
-    );
-    assert_eq!(strip_trailing_season("victoria series 2"), Some("victoria"));
-    assert_eq!(strip_trailing_season("open season"), None); // no number
-    assert_eq!(strip_trailing_season("kill bill vol 2"), None); // vol not a marker
-    assert_eq!(strip_trailing_season("blade runner 2049"), None); // no marker word
-}
-
-// --- progressive fallback: query_variants + is_trailing_junk -------------
-
-#[test]
-fn trailing_junk_peels_edition_region_format_and_codes() {
-    for j in [
-        "UE", "SE", "Ultimate", "Edition", "Cut", "UK", "NA", "BD", "UHD",
-    ] {
-        assert!(is_trailing_junk(j), "{j} should be peelable junk");
-    }
-    for code in ["UPT1", "G51", "BD3", "3D", "4K", "D2"] {
-        assert!(is_trailing_junk(code), "{code} (alnum code) should be junk");
+    };
+    for (case, body) in [("stalls", stalls), ("trickles", trickles)] {
+        let (url, server) = serve(move |mut c| {
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n{");
+            body(c)
+        });
+        let agent = build_agent(Duration::from_millis(300));
+        let started = Instant::now();
+        let resp = agent.get(url).call().unwrap();
+        assert!(read_capped_json(resp).is_err(), "{case}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{case}");
+        server.join().unwrap();
     }
 }
 
 #[test]
-fn trailing_junk_never_peels_sequel_markers() {
-    // Pure numbers and roman numerals are sequel markers, not junk —
-    // peeling them would resolve a sequel to the original film.
-    for keep in ["3", "2049", "II", "III", "IV", "X", "1917"] {
-        assert!(
-            !is_trailing_junk(keep),
-            "{keep} is a sequel/title marker and must be kept"
-        );
-    }
+fn read_capped_bytes_takes_a_body_of_the_cap_and_no_more() {
+    let read = |len: usize, cap| read_capped_bytes(std::io::Cursor::new(vec![b'x'; len]), cap);
+    assert_eq!(read(10, MAX_TMDB_BYTES).unwrap(), [b'x'; 10]);
+    assert_eq!(read(100, 100).unwrap().len(), 100);
+    assert_eq!(read(101, 100).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(MAX_TMDB_BYTES, 2_097_152);
 }
 
 #[test]
-fn query_variants_peels_the_ue_that_zeroes_out_tmdb() {
-    // The live bug: "Batman v Superman: Dawn of Justice: UE" returns ZERO
-    // TMDB hits until the trailing "UE" is peeled. The variant list must
-    // include the clean full label first, then the peeled title.
-    let v = query_variants("Batman v Superman: Dawn of Justice: UE");
-    assert_eq!(v[0], clean_title("Batman v Superman: Dawn of Justice: UE"));
-    assert!(
-        v.iter()
-            .any(|q| norm(q) == norm("Batman v Superman Dawn of Justice")),
-        "must produce the UE-stripped title as a fallback variant: {v:?}"
-    );
-}
-
-#[test]
-fn query_variants_stops_at_a_sequel_number() {
-    // "ALIEN 3" must NOT fan out to "ALIEN": the trailing 3 is meaningful.
-    let v = query_variants("ALIEN_3");
-    assert_eq!(v, vec!["Alien 3".to_string()]);
-    // Same for a roman-numeral sequel.
-    let v = query_variants("ROCKY_II");
-    assert_eq!(v, vec!["Rocky Ii".to_string()]);
-}
-
-#[test]
-fn query_variants_peels_multiple_trailing_codes() {
-    // Chained trailing codes peel one at a time, most-specific first.
-    let v = query_variants("SPRITELINGS_UPT1");
-    assert!(v.contains(&"Spritelings".to_string()), "{v:?}");
-    let v = query_variants("NIGHTLINER_3D");
-    assert!(v.contains(&"Nightliner".to_string()), "{v:?}");
-}
-
-#[test]
-fn is_confident_match_agrees_with_a_fallback_resolved_title() {
-    // The gate must accept a title that `lookup` could only reach via a
-    // peeled variant — otherwise every edition disc parks in review even
-    // though the lookup found it. Uses the RAW label (not pre-cleaned).
-    assert!(
-        is_confident_match(
-            "Batman v Superman: Dawn of Justice: UE",
-            "Batman v Superman: Dawn of Justice",
-            2016
-        ),
-        "a UE-suffixed label must confidently match the un-suffixed film"
-    );
-}
-
-#[test]
-fn is_confident_match_still_requires_a_year() {
-    assert!(!is_confident_match("Some Film UE", "Some Film", 0));
-}
-
-#[test]
-fn is_confident_match_does_not_accept_a_peeled_sequel_collision() {
-    // "ALIEN 3" must NOT be confidently matched to "Alien" (1979): the 3 is
-    // never peeled, so no variant equals "Alien".
-    assert!(
-        !is_confident_match("ALIEN_3", "Alien", 1979),
-        "a sequel label must never confidently resolve to the original film"
-    );
-}
-
-#[test]
-fn urlencoded_percent_encodes_each_utf8_byte() {
-    assert_eq!(urlencoded("Amélie"), "Am%C3%A9lie");
-    assert_eq!(urlencoded("千"), "%E5%8D%83");
+fn read_capped_json_rejects_an_oversized_body_of_a_real_response() {
+    let (url, server) = serve(|mut c| {
+        let _ = std::io::Read::read(&mut c, &mut [0u8; 1024]); // the request
+        let len = MAX_TMDB_BYTES + 1024;
+        let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close");
+        c.write_all(format!("{header}\r\n\r\n").as_bytes()).unwrap();
+        c.write_all(&vec![b'{'; len as usize]).unwrap();
+    });
+    let resp = build_agent(Duration::from_secs(5)).get(url).call().unwrap();
+    // The message, for a body cut off at the cap is invalid JSON of the same `ErrorKind`.
+    let err = read_capped_json(resp).unwrap_err().to_string();
+    assert_eq!(err, "tmdb response exceeded size cap");
+    server.join().unwrap();
 }
 
 #[test]
 fn parse_result_carries_poster_overview_id_and_the_right_date() {
-    let movie = serde_json::json!({"media_type": "movie", "title": "Heat", "id": 949,
-            "release_date": "1995-12-15", "first_air_date": "2001-01-01",
-            "poster_path": "/h.jpg", "overview": "A heist.", "popularity": 3.0});
-    let (r, pop) = parse_result(&movie).unwrap();
-    assert_eq!(
-        (r.year, r.tmdb_id, r.overview.as_str()),
-        (1995, 949, "A heist.")
-    );
+    let movie = json!({"media_type": "movie", "title": "Heat", "id": 949,
+        "release_date": "1995-12-15", "first_air_date": "2001-01-01",
+        "poster_path": "/h.jpg", "overview": "A heist.", "popularity": 3.0});
+    let (r, popularity) = parse_result(&movie).unwrap();
+    assert_eq!((r.title.as_str(), r.year, r.tmdb_id), ("Heat", 1995, 949));
+    assert_eq!(r.media_type, "movie");
+    assert_eq!(r.overview, "A heist.");
     assert_eq!(r.poster_url, "https://image.tmdb.org/t/p/w300/h.jpg");
-    assert_eq!(pop, 3.0);
-    let tv = serde_json::json!({"media_type": "tv", "name": "Severance", "id": 95396,
-            "release_date": "1999-01-01", "first_air_date": "2022-02-18"});
+    assert_eq!(popularity, 3.0);
+    let tv = json!({"media_type": "tv", "name": "Severance", "id": 95396,
+        "release_date": "1999-01-01", "first_air_date": "2022-02-18"});
     let (r, _) = parse_result(&tv).unwrap();
     assert_eq!(
-        (r.year, r.tmdb_id, r.title.as_str()),
-        (2022, 95396, "Severance")
+        (r.title.as_str(), r.year, r.tmdb_id),
+        ("Severance", 2022, 95396)
     );
-    let slashless = serde_json::json!({"media_type": "movie", "title": "X",
-            "poster_path": "h.jpg"});
+    assert_eq!(r.media_type, "tv");
+    let slashless = json!({"media_type": "movie", "title": "X", "poster_path": "h.jpg"});
     assert_eq!(parse_result(&slashless).unwrap().0.poster_url, "");
-    let untitled = serde_json::json!({"media_type": "movie", "title": ""});
-    assert!(parse_result(&untitled).is_none());
-}
-
-#[test]
-fn season_and_disc_numbers_are_one_to_ninety_nine() {
-    assert_eq!(season_from_label("Show Season 0"), None);
-    assert_eq!(season_from_label("Show Season 99"), Some(99));
-    assert_eq!(season_from_label("Show Season 100"), None);
-    assert_eq!(season_from_label("Show S2019"), None);
-    assert_eq!(season_from_label("Show Season 05"), Some(5));
-    assert_eq!(season_from_label("Show Season 99999999"), None);
-    assert_eq!(disc_from_label("Show Disc 0"), None);
-    assert_eq!(disc_from_label("Show D100"), None);
-    assert_eq!(disc_from_label("Show D2"), Some(2));
-}
-
-#[test]
-fn a_season_word_inside_a_longer_word_is_not_a_season_marker() {
-    assert_eq!(strip_trailing_season("offseason 2"), None);
-    assert_eq!(strip_trailing_season("postseason 3"), None);
-    assert_eq!(strip_trailing_season("off season 2"), Some("off"));
-    assert_eq!(strip_trailing_season("season 2"), Some(""));
-}
-
-fn results_for(title: &str, year: &str, kind: &str) -> serde_json::Value {
-    let (name, date) = if kind == "tv" {
-        ("name", "first_air_date")
-    } else {
-        ("title", "release_date")
-    };
-    serde_json::json!({"results": [{"media_type": kind, name: title, date: year,
-            "popularity": 1.0}]})
-}
-
-#[test]
-fn lookup_returns_the_first_confident_variant_else_the_first_fallback() {
-    // "Heat UE" peels to "Heat". The full label finds a loose, undated guess; the
-    // peeled variant finds the exact dated film, which must win.
-    let found = lookup_using("HEAT_UE", |q| match q {
-        "Heat Ue" => Ok(results_for("Heat Wave", "", "movie")),
-        "Heat" => Ok(results_for("Heat", "1995-12-15", "movie")),
-        _ => Err(Failure::Stop),
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!((found.title.as_str(), found.year), ("Heat", 1995));
-    // No variant is confident: the first variant's guess is kept, not a later one.
-    let guess = lookup_using("HEAT_UE", |q| match q {
-        "Heat Ue" => Ok(results_for("Heat Wave", "2001-01-01", "movie")),
-        "Heat" => Ok(results_for("Heated", "2002-02-02", "movie")),
-        _ => Err(Failure::Stop),
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(guess.title, "Heat Wave");
-    // An exact title with no year is not confident either.
-    let undated = lookup_using("HEAT", |_| Ok(results_for("Heat", "", "movie")));
-    assert_eq!(undated.unwrap().unwrap().year, 0);
-}
-
-#[test]
-fn lookup_prefers_the_series_for_a_season_marked_label() {
-    let both = serde_json::json!({"results": [
-            {"media_type": "movie", "title": "Longacre", "release_date": "2003-01-01",
-             "popularity": 500.0},
-            {"media_type": "tv", "name": "Longacre", "first_air_date": "2012-01-08",
-             "popularity": 30.0}]});
-    let tv = lookup_using("Longacre Season 5", |_| Ok(both.clone()))
-        .unwrap()
-        .unwrap();
-    assert_eq!(tv.media_type, "tv");
-    let film = lookup_using("Longacre", |_| Ok(both.clone()))
-        .unwrap()
-        .unwrap();
-    assert_eq!(film.media_type, "movie");
-}
-
-#[test]
-fn checked_lookup_reports_a_failed_query_unless_another_is_confident() {
-    assert!(lookup_using("HEAT_UE", |_| Err(Failure::Stop)).is_err());
-    let empty = serde_json::json!({"results": []});
-    assert!(matches!(
-        lookup_using("HEAT_UE", |_| Ok(empty.clone())),
-        Ok(None)
-    ));
-    let found = lookup_using("HEAT_UE", |q| match q {
-        "Heat" => Ok(results_for("Heat", "1995-12-15", "movie")),
-        _ => Ok(serde_json::json!({})),
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(found.year, 1995);
-    // A guess that is not confident is no answer while a query failed.
-    let guess = lookup_using("HEAT_UE", |q| match q {
-        "Heat Ue" => Ok(results_for("Heat Wave", "2001-01-01", "movie")),
-        _ => Err(Failure::Stop),
-    });
-    assert!(guess.is_err());
+    assert!(parse_result(&json!({"media_type": "movie", "title": ""})).is_none());
 }
 
 #[test]
 fn old_tmdb_result_json_reads_media_type_leniently() {
-    use crate::metadata::MediaKind;
     let base = r#"{"title":"T","year":2020,"poster_url":"","overview":"""#;
     for (extra, want) in [
         (r#","media_type":"tv"}"#, MediaKind::Tv),
@@ -919,28 +532,190 @@ fn old_tmdb_result_json_reads_media_type_leniently() {
         let r: TmdbResult = serde_json::from_str(&format!("{base}{extra}")).unwrap();
         assert_eq!(r.media_type, want, "{extra}");
     }
-    let tv = TmdbResult {
-        title: "T".into(),
-        year: 1,
-        poster_url: String::new(),
-        overview: String::new(),
-        media_type: MediaKind::Tv,
-        tmdb_id: 0,
-    };
+    let tv = result("T", 1, MediaKind::Tv, 0);
     assert_eq!(serde_json::to_value(&tv).unwrap()["media_type"], "tv");
 }
 
 #[test]
-fn a_failed_variant_still_hands_the_rip_the_best_guess() {
-    // The first query guesses a TV show (not confident); the peeled query fails.
-    let answer = lookup_using("HEAT_UE", |q| match q {
-        "Heat Ue" => Ok(results_for("Heat Wave", "2001-01-01", "tv")),
-        _ => Err(Failure::Stop),
-    });
-    assert!(answer.is_err(), "the worker still sees the failure");
-    let guess = best_effort(answer).unwrap();
-    assert_eq!(guess.media_type, crate::metadata::MediaKind::Tv);
-    assert!(best_effort(lookup_using("HEAT_UE", |_| Err(Failure::Stop))).is_none());
+fn parse_episodes_reads_number_name_runtime() {
+    let eps = parse_episodes(&json!({"episodes": [
+        {"episode_number": 1, "name": "Muse", "runtime": 89},
+        {"episode_number": 2, "name": "Cartouche", "runtime": 89},
+        {"episode_number": 3, "name": "Passenger"}
+    ]}));
+    let eps: Vec<_> = eps
+        .iter()
+        .map(|e| (e.number, e.name.as_str(), e.runtime_min))
+        .collect();
+    assert_eq!(
+        eps,
+        [(1, "Muse", 89), (2, "Cartouche", 89), (3, "Passenger", 0)]
+    );
+    assert!(parse_episodes(&json!({})).is_empty());
+}
+
+#[test]
+fn numbered_episode_names_ignores_tmdb_runtime_and_count() {
+    let episodes = [Episode {
+        number: 4,
+        name: "Fourth".into(),
+        runtime_min: 180,
+    }];
+    let got = numbered_episode_names(3, &episodes, 3);
+    let got: Vec<_> = got.iter().map(|a| (a.episode, a.name.as_str())).collect();
+    assert_eq!(got, [(3, ""), (4, "Fourth"), (5, "")]);
+}
+
+// ── The best of several results ──
+
+fn pick(query: &str, items: &[Value], prefer_tv: bool) -> TmdbResult {
+    pick_best(query, items, prefer_tv, &[]).unwrap()
+}
+
+// An exact title first, then one with a date (the library folder needs its year), then the most
+// popular: whichever of the two TMDB lists first.
+#[test]
+fn pick_best_ranks_exact_then_dated_then_popular() {
+    let collection = json!({"media_type": "collection", "name": "Wraithline Collection",
+        "popularity": 190.0});
+    let person = json!({"media_type": "person", "name": "Someone", "popularity": 80.0});
+    for (case, query, other, best) in [
+        (
+            "a collection is no film",
+            "",
+            collection.clone(),
+            film("Wraithline: Part Two", "2024-02-27", 120.0),
+        ),
+        (
+            "a person is no film",
+            "",
+            person.clone(),
+            film("Arrival", "2016-11-11", 40.0),
+        ),
+        (
+            "a date beats popularity",
+            "",
+            film("Wraithline Part Two", "", 500.0),
+            film("Wraithline: Part Two", "2024-02-27", 10.0),
+        ),
+        (
+            "both dated: the more popular",
+            "",
+            film("Low", "2010-01-01", 5.0),
+            film("High", "2011-01-01", 99.0),
+        ),
+        (
+            "an exact title beats popularity",
+            "Undertow",
+            film("Captain Nova: Undertow", "2016-04-27", 200.0),
+            film("Undertow", "2024-04-10", 30.0),
+        ),
+        (
+            "exact whatever the punctuation and case",
+            "Skyburner Ace",
+            film("Skyburner", "1986-05-16", 90.0),
+            film("Skyburner: Ace", "2022-05-24", 50.0),
+        ),
+        (
+            "an undated title is not exact",
+            "Heat",
+            film("Heat", "", 10.0),
+            film("Heat Wave", "2001-01-01", 1.0),
+        ),
+    ] {
+        for items in [[&other, &best], [&best, &other]] {
+            let r = pick(query, &items.map(Value::clone), false);
+            assert_eq!(best["title"], r.title, "{case}");
+            let date = best["release_date"].as_str().unwrap();
+            assert!(date.starts_with(&r.year.to_string()), "{case}: {}", r.year);
+        }
+    }
+    assert!(pick_best("", &[person, collection], false, &[]).is_none());
+}
+
+#[test]
+fn pick_best_keeps_the_first_of_equally_popular_candidates() {
+    let equal = ["First", "Second"].map(|title| film(title, "2001-01-01", 5.0));
+    assert_eq!(pick("Q", &equal, false).title, "First");
+}
+
+#[test]
+fn pick_best_ranks_an_exact_title_above_a_non_exact_even_when_the_year_differs() {
+    let items = [
+        film("Heat Wave", "1995-01-01", 99.0),
+        film("Heat", "2001-01-01", 1.0),
+    ];
+    let best = pick_best("Heat", &items, false, &[1995]).unwrap();
+    assert_eq!(best.title, "Heat");
+}
+
+// A season in the label makes it a show, among exact titles only: a stray marker on a film's disc
+// cannot drag it to an undated or unrelated show.
+#[test]
+fn pick_best_prefers_tv_only_among_equally_good_titles() {
+    let exact = [
+        film("Longacre", "2003-01-01", 500.0),
+        series("Longacre", "2012-01-08", 30.0),
+    ];
+    let show = pick("Longacre", &exact, true);
+    assert_eq!((show.media_type, show.year), (MediaKind::Tv, 2012));
+    assert_eq!(pick("Longacre", &exact, false).media_type, "movie");
+
+    for (query, film, undated) in [
+        (
+            "Heat",
+            film("Heat", "1995-12-15", 40.0),
+            series("Heat", "", 90.0),
+        ),
+        (
+            "Nightliner",
+            film("Nightliner Rising", "2001-01-01", 1.0),
+            series("Nightliner Falls", "", 90.0),
+        ),
+    ] {
+        for items in [[film.clone(), undated.clone()], [undated, film]] {
+            assert_eq!(pick(query, &items, true).media_type, "movie", "{query}");
+        }
+    }
+}
+
+// ── The list a user corrects a title from ──
+
+fn ranked(query: &str, items: &[Value]) -> Vec<String> {
+    let ranked = rank_search_results(query, items, 10);
+    ranked.into_iter().map(|r| r.title).collect()
+}
+
+#[test]
+fn rank_search_results_orders_exact_dated_first_then_dated_then_popularity() {
+    let undertow = [
+        film("Captain Nova: Undertow", "2016-04-27", 200.0),
+        film("Undertow", "2024-04-10", 30.0),
+        film("Some Undated Undertow Thing", "", 500.0),
+    ];
+    assert_eq!(
+        ranked("Undertow", &undertow),
+        [
+            "Undertow",
+            "Captain Nova: Undertow",
+            "Some Undated Undertow Thing"
+        ]
+    );
+    // An undated title is neither exact nor dated.
+    let heat = [film("Heat", "", 90.0), film("Heat Wave", "2001-01-01", 1.0)];
+    assert_eq!(ranked("Heat", &heat), ["Heat Wave", "Heat"]);
+    let low = film("Low", "2001-01-01", 1.0);
+    let high = film("High", "2002-01-01", 50.0);
+    for items in [[low.clone(), high.clone()], [high, low]] {
+        assert_eq!(ranked("Q", &items), ["High", "Low"]);
+    }
+}
+
+#[test]
+fn rank_search_results_respects_limit() {
+    let three = ["A", "B", "C"].map(|title| film(title, "2001-01-01", 1.0));
+    assert_eq!(rank_search_results("", &three, 2).len(), 2);
+    assert!(rank_search_results("anything", &[], 5).is_empty());
 }
 
 fn result(title: &str, year: u16, kind: MediaKind, id: u64) -> TmdbResult {
@@ -954,6 +729,10 @@ fn result(title: &str, year: u16, kind: MediaKind, id: u64) -> TmdbResult {
     }
 }
 
+fn exact_id(results: &[TmdbResult], name: &str, kind: MediaKind, year: u16) -> Option<u64> {
+    exact_match(results, name, kind, year).map(|r| r.tmdb_id)
+}
+
 #[test]
 fn exact_match_takes_the_one_title_of_that_kind() {
     let results = [
@@ -961,8 +740,8 @@ fn exact_match_takes_the_one_title_of_that_kind() {
         result("Aurora Drift Three", 2023, MediaKind::Tv, 2),
         result("Aurora Drift Two", 2016, MediaKind::Movie, 3),
     ];
-    let hit = exact_match(&results, "aurora drift two", MediaKind::Tv, 0);
-    assert_eq!(hit.map(|r| r.tmdb_id), Some(1));
+    let hit = exact_id(&results, "aurora drift two", MediaKind::Tv, 0);
+    assert_eq!(hit, Some(1));
 }
 
 #[test]
@@ -972,262 +751,78 @@ fn exact_match_refuses_remakes_and_near_names() {
         result("K For Kestrel", 2017, MediaKind::Movie, 2),
         result("K For Kestrel II", 2019, MediaKind::Movie, 3),
     ];
-    assert!(exact_match(&results, "K For Kestrel", MediaKind::Movie, 0).is_none());
-    assert!(exact_match(&results, "K For Kestre", MediaKind::Movie, 0).is_none());
-    let dated = exact_match(&results, "K For Kestrel", MediaKind::Movie, 2017);
-    assert_eq!(dated.map(|r| r.tmdb_id), Some(2));
+    let of = |name, year| exact_id(&results, name, MediaKind::Movie, year);
+    assert_eq!(of("K For Kestrel", 0), None);
+    assert_eq!(of("K For Kestre", 0), None);
+    assert_eq!(of("K For Kestrel", 2017), Some(2));
 }
 
+// ── The shorter titles asked when a label finds nothing ──
+
+// "Batman v Superman: Dawn of Justice: UE" finds nothing until its last word is peeled. Numbers
+// and roman numerals name a sequel: peeled, they would find the first film.
 #[test]
-fn clean_title_strips_any_disc_number_disc_from_label_accepts() {
-    assert_eq!(clean_title("THE_OFFICE_SEASON_3_DISC_5"), "The Office");
-    assert_eq!(clean_title("THE_OFFICE_DISK_12"), "The Office");
-    assert_eq!(clean_title("Heat Disc 99"), "Heat");
-    assert_eq!(clean_title("Heat Disc 100"), "Heat Disc 100");
-    assert!(query_variants("THE_OFFICE_SEASON_3_DISC_5").contains(&"The Office".to_string()));
-}
-
-#[test]
-fn query_variants_peel_past_a_spaced_disc_suffix() {
-    for label in ["SHOW_S1_DISC_2", "SHOW_S1_DISC2"] {
-        assert!(
-            query_variants(label).contains(&"Show".to_string()),
-            "{label}: {:?}",
-            query_variants(label)
-        );
-    }
-}
-
-#[test]
-fn a_failed_fetch_stops_the_variant_loop() {
-    let calls = std::cell::Cell::new(0);
-    let answer = lookup_using("HEAT_UE_BD3", |_| {
-        calls.set(calls.get() + 1);
-        Err(Failure::Stop)
-    });
-    assert_eq!(calls.get(), 1, "one failure must not trigger more requests");
-    assert!(matches!(answer, Err(LookupFailed(None))));
-}
-
-#[test]
-fn the_tmdb_body_cap_is_two_mebibytes() {
-    assert_eq!(MAX_TMDB_BYTES, 2_097_152);
-}
-
-#[test]
-fn a_confident_fallback_survives_a_later_failed_variant() {
-    let found = lookup_using("HEAT_UE", |q| match q {
-        "Heat Ue" => Ok(results_for("Heat", "1995-12-15", "movie")),
-        _ => Err(Failure::Stop),
-    });
-    assert_eq!(found.unwrap().unwrap().year, 1995);
-}
-
-fn ranked(items: serde_json::Value, query: &str) -> Vec<String> {
-    rank_search_results(query, items.as_array().unwrap(), 10)
-        .into_iter()
-        .map(|r| r.title)
-        .collect()
-}
-
-#[test]
-fn rank_search_results_does_not_treat_a_dateless_title_as_exact_or_dated() {
-    let items = serde_json::json!([
-        {"media_type": "movie", "title": "Heat", "release_date": "", "popularity": 90.0},
-        {"media_type": "movie", "title": "Heat Wave", "release_date": "2001-01-01",
-         "popularity": 1.0}
-    ]);
-    assert_eq!(ranked(items, "Heat"), ["Heat Wave", "Heat"]);
-}
-
-#[test]
-fn rank_search_results_orders_dated_by_popularity_whatever_the_input_order() {
-    let low = serde_json::json!({"media_type": "movie", "title": "Low",
-        "release_date": "2001-01-01", "popularity": 1.0});
-    let high = serde_json::json!({"media_type": "movie", "title": "High",
-        "release_date": "2002-01-01", "popularity": 50.0});
-    assert_eq!(ranked(serde_json::json!([low, high]), "Q"), ["High", "Low"]);
-    assert_eq!(ranked(serde_json::json!([high, low]), "Q"), ["High", "Low"]);
-}
-
-#[test]
-fn pick_best_does_not_treat_a_dateless_title_as_exact() {
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Heat", "release_date": "", "popularity": 10.0},
-        {"media_type": "movie", "title": "Heat Wave", "release_date": "2001-01-01",
-         "popularity": 1.0}
-    ]);
-    let r = pick_best("Heat", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(r.title, "Heat Wave");
-}
-
-#[test]
-fn pick_best_ranks_an_exact_title_above_a_non_exact_even_when_the_year_differs() {
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "Heat Wave", "release_date": "1995-01-01",
-         "popularity": 99.0},
-        {"media_type": "movie", "title": "Heat", "release_date": "2001-01-01",
-         "popularity": 1.0}
-    ]);
-    let r = pick_best("Heat", results.as_array().unwrap(), false, &[1995]).unwrap();
-    assert_eq!(r.title, "Heat");
-}
-
-#[test]
-fn pick_best_keeps_the_first_of_equally_popular_candidates() {
-    let results = serde_json::json!([
-        {"media_type": "movie", "title": "First", "release_date": "2001-01-01",
-         "popularity": 5.0},
-        {"media_type": "movie", "title": "Second", "release_date": "2001-01-01",
-         "popularity": 5.0}
-    ]);
-    let r = pick_best("Q", results.as_array().unwrap(), false, &[]).unwrap();
-    assert_eq!(r.title, "First");
-}
-
-#[test]
-fn trailing_junk_words_come_from_each_word_list_and_plain_words_are_kept() {
-    for junk in ["Region", "Usa", "Ultimate", "Video", "Bluray", "Hd"] {
+fn trailing_junk_is_editions_regions_formats_and_codes_but_no_sequel_marker() {
+    for junk in [
+        "UE", "SE", "Ultimate", "Edition", "Cut", "UK", "NA", "BD", "UHD", "Region", "Usa",
+        "Video", "Bluray", "Hd", "UPT1", "G51", "BD3", "3D", "4K", "D2",
+    ] {
         assert!(is_trailing_junk(junk), "{junk}");
     }
-    for keep in ["Heat", "Maverick", "ABCDEFG", "Alien"] {
+    for keep in [
+        "3", "2049", "II", "III", "IV", "X", "1917", "Heat", "Maverick", "ABCDEFG", "Alien",
+    ] {
         assert!(!is_trailing_junk(keep), "{keep}");
     }
 }
 
 #[test]
+fn query_variants_peel_an_edition_after_asking_the_whole_label() {
+    let label = "Batman v Superman: Dawn of Justice: UE";
+    let asked = query_variants(label);
+    assert_eq!(asked[0], clean_title(label));
+    let film = "Batman v Superman: Dawn of Justice";
+    assert!(asked.iter().any(|q| norm(q) == norm(film)), "{asked:?}");
+    // The match is judged by the same peeled titles, or every edition would go to review.
+    confident(&[(label, film, 2016)]);
+    not_confident(&[("Some Film UE", "Some Film", 0)]);
+}
+
+#[test]
+fn query_variants_stop_at_a_sequel_number() {
+    queries("ALIEN_3", &["Alien 3"]);
+    queries("ROCKY_II", &["Rocky Ii"]);
+    not_confident(&[("ALIEN_3", "Alien", 1979)]);
+}
+
+#[test]
+fn query_variants_peel_trailing_codes_and_disc_suffixes() {
+    for (label, title) in [
+        ("SPRITELINGS_UPT1", "Spritelings"),
+        ("NIGHTLINER_3D", "Nightliner"),
+        ("SHOW_S1_DISC_2", "Show"),
+        ("SHOW_S1_DISC2", "Show"),
+    ] {
+        assert!(is_asked(label, title), "{:?}", query_variants(label));
+    }
+}
+
+#[test]
 fn query_variants_of_nothing_are_empty() {
-    assert!(query_variants("").is_empty());
-    assert!(query_variants("___").is_empty());
-}
-
-#[test]
-fn a_compound_season_word_is_no_season_marker() {
-    for label in ["OFFSEASON_3", "POSTSEASON_2", "The Preseason 1"] {
-        assert_eq!(season_from_label(label), None, "{label}");
+    for label in ["", "___", "SEASON_2", "DISC1"] {
+        queries(label, &[]);
     }
-    assert_eq!(season_from_label("OFF_SEASON_3"), Some(3));
-    assert_eq!(season_from_label("SIMPSONSSEASON12DISC1"), Some(12));
-    assert_eq!(disc_from_label("SIMPSONSSEASON12DISC1"), Some(1));
-}
-
-#[test]
-fn a_film_named_like_a_season_is_found_under_its_whole_title() {
-    let found = lookup_using("OPEN_SEASON_2", |q| match q {
-        "Open Season 2" => Ok(results_for("Open Season 2", "2008-01-01", "movie")),
-        "Open" => Ok(results_for("Open", "2011-01-01", "movie")),
-        _ => Err(Failure::Stop),
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(found.title, "Open Season 2");
-    assert!(is_confident_match("OPEN_SEASON_2", "Open Season 2", 2008));
-    assert_eq!(
-        query_variants("LONGACRE_SEASON_5_DISC_2"),
-        ["Longacre Season 5", "Longacre"]
-    );
-    assert!(query_variants("SEASON_2").is_empty());
-}
-
-#[test]
-fn an_all_caps_label_is_not_confidently_shortened() {
-    for (label, title, year) in [
-        ("STAR_TREK_TMP", "Star Trek", 2009),
-        ("X_MEN_DOFP", "X-Men", 2000),
-        ("SPIDERMAN_FAR_FROM_HOME", "Spiderman", 2002),
-    ] {
-        assert!(!is_confident_match(label, title, year), "{label}");
-    }
-    // The shortened title is still asked, and offered as a guess.
-    let guess = lookup_using("STAR_TREK_TMP", |q| match q {
-        "Star Trek" => Ok(results_for("Star Trek", "2009-01-01", "movie")),
-        _ => Ok(serde_json::json!({"results": []})),
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(guess.title, "Star Trek");
-    assert!(is_confident_match("HEAT_UE", "Heat", 1995));
-    for label in ["THE_THING_WS", "THE_THING_FS", "THE_THING_PAL"] {
-        assert!(is_confident_match(label, "The Thing", 1982), "{label}");
-    }
-    assert!(is_confident_match("Some Film XYZ", "Some Film", 2001));
-}
-
-#[test]
-fn pick_best_ranks_a_dated_film_above_an_undated_series_for_a_season_label() {
-    let film = serde_json::json!({"media_type": "movie", "title": "Nightliner Rising",
-        "release_date": "2001-01-01", "popularity": 1.0});
-    let series = serde_json::json!({"media_type": "tv", "name": "Nightliner Falls",
-        "popularity": 90.0});
-    for results in [[film.clone(), series.clone()], [series, film]] {
-        let best = pick_best("Nightliner", &results, true, &[]).unwrap();
-        assert_eq!(best.title, "Nightliner Rising");
-    }
-}
-
-// The title asked with its season marker is an extra query: its loose hit or its failure
-// must not displace what the show's own title answers.
-#[test]
-fn a_season_label_takes_the_shortened_titles_guess() {
-    let show = "Law And Order";
-    for full in [
-        Ok(results_for("Law And Order Marathon", "2001-01-01", "tv")),
-        Err(Failure::Next),
-    ] {
-        let full = std::cell::Cell::new(Some(full));
-        let found = lookup_using("LAW_AND_ORDER_SEASON_5", |q| match q {
-            "Law And Order Season 5" => full.take().unwrap(),
-            q if q == show => Ok(results_for("Law And Order UK", "2009-01-01", "tv")),
-            _ => Err(Failure::Stop),
-        });
-        assert_eq!(found.unwrap().unwrap().title, "Law And Order UK");
-    }
-}
-
-#[test]
-fn an_exact_shortened_title_is_the_guess_in_an_all_caps_label() {
-    let found = lookup_using("STAR_TREK_TMP", |q| match q {
-        "Star Trek Tmp" => Ok(results_for("Star Trek Memories", "2001-01-01", "movie")),
-        "Star Trek" => Ok(results_for("Star Trek", "2009-01-01", "movie")),
-        _ => Ok(serde_json::json!({"results": []})),
-    });
-    assert_eq!(found.unwrap().unwrap().title, "Star Trek");
-}
-
-#[test]
-fn no_query_follows_an_exact_shortened_title() {
-    let found = lookup_using("STAR_TREK_TMP", |q| match q {
-        "Star Trek Tmp" => Ok(serde_json::json!({"results": []})),
-        "Star Trek" => Ok(results_for("Star Trek", "2009-01-01", "movie")),
-        _ => Err(Failure::Stop),
-    });
-    assert_eq!(found.unwrap().unwrap().title, "Star Trek");
-}
-
-#[test]
-fn a_season_number_out_of_range_stays_in_the_title() {
-    assert_eq!(clean_title("F1_SEASON_2021"), "F1 Season 2021");
-    assert_eq!(query_variants("F1_SEASON_2021"), ["F1 Season 2021"]);
-    assert!(!is_confident_match("F1_SEASON_2021", "F1", 2025));
-    assert_eq!(clean_title("Show Season 99"), "Show");
 }
 
 #[test]
 fn a_sequel_number_run_on_is_never_peeled() {
-    for (label, title, year) in [
+    let guardians = "Guardians of the Galaxy";
+    not_confident(&[
         ("DUNE_PART2", "Dune", 2021),
         ("Dune Part2", "Dune", 2021),
         ("DUNE_PART2_UHD_BD3", "Dune", 2021),
-        (
-            "GUARDIANS_OF_THE_GALAXY_VOL2",
-            "Guardians of the Galaxy",
-            2014,
-        ),
-        (
-            "GUARDIANS_OF_THE_GALAXY_VOL.2",
-            "Guardians of the Galaxy",
-            2014,
-        ),
+        ("GUARDIANS_OF_THE_GALAXY_VOL2", guardians, 2014),
+        ("GUARDIANS_OF_THE_GALAXY_VOL.2", guardians, 2014),
         ("IT_CHAPTER2", "It", 2017),
         ("TOY_STORY3", "Toy", 2001),
         ("SPIDER_MAN3", "Spider", 2002),
@@ -1239,115 +834,66 @@ fn a_sequel_number_run_on_is_never_peeled() {
         ("IT_CH2", "It", 2017),
         ("STAR_WARS_EP5", "Star Wars", 1977),
         ("DUNE_PART2DISC1", "Dune", 2021),
-    ] {
-        assert!(!is_confident_match(label, title, year), "{label}: {title}");
-    }
+    ]);
     let vol2 = "Guardians of the Galaxy Vol. 2";
-    assert!(is_confident_match(
-        "GUARDIANS_OF_THE_GALAXY_VOL2",
-        vol2,
-        2017
-    ));
-    assert!(is_confident_match("TOY_STORY3", "Toy Story 3", 2010));
-}
-
-#[test]
-fn a_sequel_is_looked_up_under_its_own_number() {
-    let seen = std::cell::RefCell::new(Vec::new());
-    let found = lookup_using("DUNE_PART2", |q| {
-        seen.borrow_mut().push(q.to_string());
-        match q {
-            "Dune" => Ok(results_for("Dune", "2021-09-15", "movie")),
-            _ => Ok(serde_json::json!({"results": []})),
-        }
-    });
-    assert_eq!(seen.into_inner(), ["Dune Part2", "Dune Part 2"]);
-    assert!(found.unwrap().is_none());
+    confident(&[
+        ("GUARDIANS_OF_THE_GALAXY_VOL2", vol2, 2017),
+        ("TOY_STORY3", "Toy Story 3", 2010),
+    ]);
 }
 
 #[test]
 fn packaging_codes_are_still_peeled() {
-    for code in [
+    for suffix in [
         "BD3", "UPT1", "UPB1", "G51", "D2", "3D", "4K", "BDROM1", "DVD5", "DVD9", "DVDROM1",
-        "CDROM1", "DISCO1", "DISQUE1",
+        "CDROM1", "DISCO1", "DISQUE1", "4KUHD", "3DBD", "1080P", "10BIT", "2DISC", "1OF2",
     ] {
-        let label = format!("HEAT_{code}");
-        assert!(is_confident_match(&label, "Heat", 1995), "{label}");
+        confident(&[(&format!("HEAT_{suffix}"), "Heat", 1995)]);
     }
+    confident(&[
+        ("HEAT_50TH_ANNIVERSARY_EDITION", "Heat", 1995),
+        ("HEAT_2ND_EDITION", "Heat", 1995),
+        ("FRIDAY_THE_13TH", "Friday the 13th", 1980),
+        ("THE_WIZARD_OF_OZ_75TH", "The Wizard of Oz", 1939),
+        ("APOLLO_13_20TH_UPB1", "Apollo 13", 1995),
+        ("BLADE_RUNNER_30TH_CE", "Blade Runner", 1982),
+        ("PARANORMAN_3D2D_G72", "ParaNorman", 2012),
+    ]);
 }
 
 #[test]
 fn a_season_part_or_disc_number_still_reaches_the_bare_title() {
-    for (label, title) in [
-        ("BREAKING_BAD_S5_PART2", "Breaking Bad"),
-        ("SAMURAI_CHAMPLOO_VOL1", "Samurai Champloo"),
-        ("SAMURAI_CHAMPLOO_VOL2_SEASON_1", "Samurai Champloo"),
-        ("SAMURAI_CHAMPLOO_VOL2_S1", "Samurai Champloo"),
-        ("DUNE_PART1", "Dune"),
-        ("HEAT_DISC1OF2", "Heat"),
-    ] {
-        assert!(is_confident_match(label, title, 2000), "{label}: {title}");
-    }
+    confident(&[
+        ("BREAKING_BAD_S5_PART2", "Breaking Bad", 2000),
+        ("SAMURAI_CHAMPLOO_VOL1", "Samurai Champloo", 2000),
+        ("SAMURAI_CHAMPLOO_VOL2_SEASON_1", "Samurai Champloo", 2000),
+        ("SAMURAI_CHAMPLOO_VOL2_S1", "Samurai Champloo", 2000),
+        ("DUNE_PART1", "Dune", 2000),
+        ("HEAT_DISC1OF2", "Heat", 2000),
+    ]);
 }
 
 // Each of the marked and the bare title is the right one for some label with four codes.
 #[test]
 fn a_season_named_title_survives_four_packaging_codes() {
-    let film = "OPEN_SEASON_2_US_BD_UE_SE";
-    assert!(is_confident_match(film, "Open Season 2", 2008));
-    assert!(is_confident_match("Foo_Season_2_US_BD_UE_SE", "Foo", 2008));
-}
-
-#[test]
-fn a_joined_season_and_disc_token_names_both() {
-    for (label, season, disc) in [
-        ("FARGO_S2D3", 2, 3),
-        ("S01D02", 1, 2),
-        ("S2D1", 2, 1),
-        ("STAR_TREK_S3D2", 3, 2),
-        ("FARGO_S2DISC3", 2, 3),
-        ("FARGO_SEASON2D3", 2, 3),
-    ] {
-        assert_eq!(season_from_label(label), Some(season), "{label}");
-        assert_eq!(disc_from_label(label), Some(disc), "{label}");
-    }
-    for label in ["FARGO_S2D100", "FARGO_S0D1", "HEAT_S2D"] {
-        assert_eq!(season_from_label(label), None, "{label}");
-        assert_eq!(disc_from_label(label), None, "{label}");
-    }
-    let both = serde_json::json!({"results": [
-            {"media_type": "movie", "title": "Fargo", "release_date": "1996-03-08",
-             "popularity": 90.0},
-            {"media_type": "tv", "name": "Fargo", "first_air_date": "2014-04-15",
-             "popularity": 10.0}]});
-    let found = lookup_using("FARGO_S2D3", |q| match q {
-        "Fargo" => Ok(both.clone()),
-        _ => Ok(serde_json::json!({"results": []})),
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(found.media_type, MediaKind::Tv);
-    let media = crate::metadata::MediaMetadata::resolve(&Default::default(), None, &["FARGO_S2D3"]);
-    assert_eq!(
-        (media.kind, media.season, media.disc),
-        (Some(MediaKind::Tv), Some(2), Some(3))
-    );
+    confident(&[
+        ("OPEN_SEASON_2_US_BD_UE_SE", "Open Season 2", 2008),
+        ("Foo_Season_2_US_BD_UE_SE", "Foo", 2008),
+    ]);
 }
 
 #[test]
 fn a_format_code_run_on_is_no_sequel_number() {
-    for (label, title, year) in [
+    not_confident(&[
         ("TOY_STORY4K", "Toy Story 4", 2019),
         ("DESPICABLE_ME3D", "Despicable Me 3", 2017),
         ("SPIDER_MAN3D", "Spider Man 3", 2007),
         ("TOY_STORY4KBD3", "Toy Story 4", 2019),
         ("TOY_STORY4K", "Toy", 2001),
         ("TOY_STORY4K", "Toy Story", 1995),
-    ] {
-        assert!(!is_confident_match(label, title, year), "{label}: {title}");
-    }
-    assert_eq!(query_variants("TOY_STORY4K"), ["Toy Story4k", "Toy Story"]);
-    for (label, title, year) in [
+    ]);
+    queries("TOY_STORY4K", &["Toy Story4k", "Toy Story"]);
+    confident(&[
         ("DUNE_PART2DISC1", "Dune Part 2", 2024),
         ("TOY_STORY3UHD", "Toy Story 3", 2010),
         ("TOY_STORY3DVD1", "Toy Story 3", 2010),
@@ -1357,24 +903,21 @@ fn a_format_code_run_on_is_no_sequel_number() {
         ("LOST_SEASON13D2", "Lost", 2004),
         ("BREAKING_BAD_SEASON5PART2", "Breaking Bad", 2008),
         ("TOY_STORY3BLU_RAY", "Toy Story 3", 2010),
-    ] {
-        assert!(is_confident_match(label, title, year), "{label}: {title}");
-    }
+    ]);
 }
 
 #[test]
 fn a_one_word_sequel_is_asked_with_its_space() {
-    for (label, title, year) in [
+    confident(&[
         ("CARS2", "Cars 2", 2011),
         ("CARS2_DISC1", "Cars 2", 2011),
         ("CARS2_BD", "Cars 2", 2011),
         ("SHREK2", "Shrek 2", 2004),
         ("APOLLO13", "Apollo 13", 1995),
         ("DISTRICT9", "District 9", 2009),
-    ] {
-        assert!(is_confident_match(label, title, year), "{label}: {title}");
-    }
-    assert_eq!(query_variants("CARS2_BD"), ["Cars2 Bd", "Cars2", "Cars 2"]);
+    ]);
+    not_confident(&[("CARS2", "Cars", 2006)]);
+    queries("CARS2_BD", &["Cars2 Bd", "Cars2", "Cars 2"]);
     for (label, only) in [
         ("SE7EN", "Se7en"),
         ("Se7en", "Se7en"),
@@ -1386,16 +929,14 @@ fn a_one_word_sequel_is_asked_with_its_space() {
         ("S2D1", "S2d1"),
         ("AVATAR4K", "Avatar4k"),
     ] {
-        assert_eq!(query_variants(label), [only], "{label}");
+        queries(label, &[only]);
     }
-    assert!(query_variants("DISC1").is_empty());
-    assert!(!is_confident_match("CARS2", "Cars", 2006));
 }
 
 // A number with a word run onto it may be the title's: peeling it is only a guess.
 #[test]
 fn a_word_run_onto_its_number_is_the_titles() {
-    for (label, title, year) in [
+    not_confident(&[
         ("STEP_UP_2THESTREETS", "Step Up", 2006),
         ("Step_Up_2TheStreets", "Step Up", 2006),
         ("ANOTHER_48HRS", "Another", 2001),
@@ -1406,226 +947,59 @@ fn a_word_run_onto_its_number_is_the_titles() {
         ("TOY_STORY_2D1", "Toy Story", 1995),
         ("NEXT_3DAYS", "Next", 2007),
         ("LUPIN_2ND_BD1", "Lupin", 2021),
-    ] {
-        assert!(!is_confident_match(label, title, year), "{label}: {title}");
-    }
-}
-
-// A disc label is untrusted: it reaches the log escaped.
-#[test]
-fn a_query_is_logged_with_its_control_characters_escaped() {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    // As in `a_transport_failure_never_logs_the_api_key`.
-    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-    let buf = LogBuf::default();
-    let sink = buf.clone();
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_subscriber::fmt::layer()
-            .with_writer(move || sink.clone())
-            .with_ansi(false),
-    );
-    let got = tracing::subscriber::with_default(subscriber, || {
-        fetch_url_checked(
-            "api_key=SECRETKEY123",
-            "a\u{1b}[31mb\nc",
-            &Client::new("", &crate::NoopSink),
-        )
-    });
-    assert!(got.is_err());
-    let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-    assert!(out.contains(r"a\u{1b}[31mb\nc"), "logged: {out}");
-    assert!(!out.contains('\u{1b}'), "raw escape: {out}");
-}
-
-#[test]
-fn a_number_of_the_packaging_is_still_peeled() {
-    for suffix in [
-        "3D",
-        "4K",
-        "4KUHD",
-        "3DBD",
-        "1080P",
-        "10BIT",
-        "2DISC",
-        "1OF2",
-        "50TH_ANNIVERSARY_EDITION",
-        "2ND_EDITION",
-    ] {
-        let label = format!("HEAT_{suffix}");
-        assert!(is_confident_match(&label, "Heat", 1995), "{label}");
-    }
-    for (label, title, year) in [
-        ("FRIDAY_THE_13TH", "Friday the 13th", 1980),
-        ("THE_WIZARD_OF_OZ_75TH", "The Wizard of Oz", 1939),
-        ("APOLLO_13_20TH_UPB1", "Apollo 13", 1995),
-        ("BLADE_RUNNER_30TH_CE", "Blade Runner", 1982),
-        ("PARANORMAN_3D2D_G72", "ParaNorman", 2012),
-    ] {
-        assert!(is_confident_match(label, title, year), "{label}: {title}");
-    }
-}
-
-// Each read is quick, but the body as a whole still has its deadline.
-#[test]
-fn a_trickled_body_still_times_out() {
-    use std::io::Write as _;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (mut c, _) = listener.accept().unwrap();
-        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n");
-        for _ in 0..80 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            if c.write_all(b" ").is_err() {
-                break;
-            }
-        }
-    });
-    let agent = build_agent(std::time::Duration::from_millis(300));
-    let started = std::time::Instant::now();
-    let resp = agent
-        .get(format!("http://127.0.0.1:{port}/"))
-        .call()
-        .unwrap();
-    assert!(read_capped_json(resp).is_err());
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
-    server.join().unwrap();
-}
-
-#[test]
-fn a_3d_title_is_not_filed_as_the_first_film() {
-    let found = lookup_using("SPY_KIDS_3D", |q| match q {
-        "Spy Kids 3d" => Ok(results_for(
-            "Spy Kids 3-D: Game Over",
-            "2003-07-25",
-            "movie",
-        )),
-        "Spy Kids" => Ok(results_for("Spy Kids", "2001-03-30", "movie")),
-        _ => Err(Failure::Stop),
-    });
-    let found = found.unwrap().unwrap();
-    assert_eq!(found.title, "Spy Kids 3-D: Game Over");
-    assert!(!is_confident_match("SPY_KIDS_3D", &found.title, found.year));
-}
-
-#[test]
-fn a_3_d_title_is_its_3d_label() {
-    assert!(is_confident_match("JAWS_3D", "Jaws 3-D", 1983));
-    assert!(is_confident_match(
-        "SPY_KIDS_3D_GAME_OVER",
-        "Spy Kids 3-D: Game Over",
-        2003
-    ));
-    assert_eq!(norm("Jaws 3-D"), "jaws 3d");
-    // A "3D" TMDB does not echo is still the packaging's.
-    let heat = lookup_using("HEAT_3D", |q| match q {
-        "Heat 3d" => Ok(results_for("Heat Wave 3D", "2011-01-01", "movie")),
-        "Heat" => Ok(results_for("Heat", "1995-12-15", "movie")),
-        _ => Err(Failure::Stop),
-    });
-    assert_eq!(heat.unwrap().unwrap().title, "Heat");
+    ]);
 }
 
 #[test]
 fn a_hyphened_3_d_is_peeled_like_3d() {
     for label in ["AVATAR_3-D", "Avatar 3-D"] {
-        assert_eq!(query_variants(label), ["Avatar 3 D", "Avatar"], "{label}");
-        assert!(is_confident_match(label, "Avatar", 2009), "{label}");
+        queries(label, &["Avatar 3 D", "Avatar"]);
+        confident(&[(label, "Avatar", 2009)]);
     }
-    assert_eq!(query_variants("ALIEN_3_3-D"), ["Alien 3 3 D", "Alien 3"]);
-    // Without the hyphen it may be part 3, and "3-D" alone is a title.
-    assert_eq!(query_variants("IRON_MAN_3_D"), ["Iron Man 3 D"]);
-    assert_eq!(query_variants("3-D"), ["3 D"]);
-    // A title that goes on after it is still the guess, for review.
-    let found = lookup_using("SPY_KIDS_3-D", |q| match q {
-        "Spy Kids 3 D" => Ok(results_for(
-            "Spy Kids 3-D: Game Over",
-            "2003-07-25",
-            "movie",
-        )),
-        "Spy Kids" => Ok(results_for("Spy Kids", "2001-03-30", "movie")),
-        _ => Err(Failure::Stop),
-    });
-    assert_eq!(found.unwrap().unwrap().title, "Spy Kids 3-D: Game Over");
-}
-
-#[test]
-fn a_hyphened_3_d_in_brackets_is_peeled_too() {
+    queries("ALIEN_3_3-D", &["Alien 3 3 D", "Alien 3"]);
     for label in ["Avatar (3-D)", "AVATAR_(3-D)", "Avatar [3-D]"] {
-        assert!(
-            query_variants(label).contains(&"Avatar".to_string()),
-            "{label}"
-        );
-        assert!(is_confident_match(label, "Avatar", 2009), "{label}");
+        assert!(is_asked(label, "Avatar"), "{label}");
+        confident(&[(label, "Avatar", 2009)]);
     }
-    assert_eq!(query_variants("ALIEN_3_(3-D)"), ["Alien 3 (3 D", "Alien 3"]);
-    // Without the hyphen it may be part 3.
-    for label in ["IRON_MAN_3_D", "IRON_MAN_(3_D)"] {
-        assert!(
-            !query_variants(label).contains(&"Iron Man".to_string()),
-            "{label}"
-        );
-        assert!(!is_confident_match(label, "Iron Man", 2008), "{label}");
-    }
+    queries("ALIEN_3_(3-D)", &["Alien 3 (3 D", "Alien 3"]);
+    // "3-D" alone is a title, and without the hyphen it may be part 3.
+    queries("3-D", &["3 D"]);
+    queries("IRON_MAN_3_D", &["Iron Man 3 D"]);
+    assert!(!is_asked("IRON_MAN_(3_D)", "Iron Man"));
+    not_confident(&[
+        ("IRON_MAN_3_D", "Iron Man", 2008),
+        ("IRON_MAN_(3_D)", "Iron Man", 2008),
+    ]);
 }
 
 #[test]
 fn an_apostrophe_is_missing_or_a_space_in_a_label() {
-    for (label, title, year) in [
+    confident(&[
         ("SCHINDLERS_LIST", "Schindler's List", 1993),
         ("PANS_LABYRINTH", "Pan's Labyrinth", 2006),
         ("OCEANS_ELEVEN", "Ocean\u{2019}s Eleven", 2001),
-    ] {
-        assert!(is_confident_match(label, title, year), "{label}");
-    }
-    let items = serde_json::json!([
-        {"media_type": "movie", "title": "Ocean's Eleven", "release_date": "2001-12-07",
-         "popularity": 1.0},
-        {"media_type": "movie", "title": "Oceans Eleven Thousand", "release_date": "2010-01-01",
-         "popularity": 99.0}
-    ]);
-    let best = pick_best("Oceans Eleven", items.as_array().unwrap(), false, &[]);
-    assert_eq!(best.unwrap().title, "Ocean's Eleven");
-    // The candidate list agrees with the automatic pick.
-    assert_eq!(
-        ranked(items, "Oceans Eleven"),
-        ["Ocean's Eleven", "Oceans Eleven Thousand"]
-    );
-    let one = [result("Ocean's Eleven", 2001, MediaKind::Movie, 1)];
-    let hit = exact_match(&one, "Oceans Eleven", MediaKind::Movie, 0);
-    assert_eq!(hit.map(|r| r.tmdb_id), Some(1));
-    for (label, title, year) in [
         ("SCHINDLER_S_LIST", "Schindler's List", 1993),
         ("DON_T_BREATHE", "Don't Breathe", 2016),
-    ] {
-        assert!(is_confident_match(label, title, year), "{label}");
-    }
-    assert!(!is_confident_match("OCEANS_ELEVEN", "Ocean's Twelve", 2004));
+    ]);
+    not_confident(&[("OCEANS_ELEVEN", "Ocean's Twelve", 2004)]);
+    let items = [
+        film("Ocean's Eleven", "2001-12-07", 1.0),
+        film("Oceans Eleven Thousand", "2010-01-01", 99.0),
+    ];
+    // The candidate list agrees with the automatic pick.
+    assert_eq!(pick("Oceans Eleven", &items, false).title, "Ocean's Eleven");
+    assert_eq!(
+        ranked("Oceans Eleven", &items),
+        ["Ocean's Eleven", "Oceans Eleven Thousand"]
+    );
     // The name as typed wins over one that differs by an apostrophe.
     let both = [
         result("Ocean's Eleven", 2001, MediaKind::Movie, 1),
         result("Oceans Eleven", 2010, MediaKind::Movie, 2),
     ];
-    let hit = exact_match(&both, "Ocean's Eleven", MediaKind::Movie, 0);
-    assert_eq!(hit.map(|r| r.tmdb_id), Some(1));
-}
-
-#[test]
-fn a_capacity_code_is_no_disc_number() {
-    for label in [
-        "SHOW_S1_BD50",
-        "SHOW_S1_BD25",
-        "SHOW_S1_BD66",
-        "FARGO_S2BD50",
-    ] {
-        assert_eq!(disc_from_label(label), None, "{label}");
-    }
-    assert_eq!(disc_from_label("SHOW_S1_BD50_D2"), Some(2));
-    assert_eq!(disc_from_label("BD1"), Some(1));
-    assert_eq!(disc_from_label("SHOW_S1_BD24"), Some(24));
-    assert_eq!(disc_from_label("FARGO_S2BD3"), Some(3));
-    assert_eq!(season_from_label("SHOW_S1_BD50"), Some(1));
-    assert_eq!(season_from_label("FARGO_S2BD50"), Some(2));
+    let of = |results, name| exact_id(results, name, MediaKind::Movie, 0);
+    assert_eq!(of(&both[..1], "Oceans Eleven"), Some(1));
+    assert_eq!(of(&both[..], "Ocean's Eleven"), Some(1));
 }
 
 #[test]
@@ -1642,15 +1016,12 @@ fn a_bracketed_edition_or_format_word_is_peeled() {
         "Avatar Collectors' Edition",
         "AVATAR_DIRECTOR_S_CUT",
     ] {
-        assert!(
-            query_variants(label).contains(&"Avatar".to_string()),
-            "{label}"
-        );
-        assert!(is_confident_match(label, "Avatar", 2009), "{label}");
+        assert!(is_asked(label, "Avatar"), "{label}");
+        confident(&[(label, "Avatar", 2009)]);
     }
-    assert_eq!(
-        query_variants("Avatar (Extended Edition)"),
-        ["Avatar (extended Edition", "Avatar (extended", "Avatar"]
+    queries(
+        "Avatar (Extended Edition)",
+        &["Avatar (extended Edition", "Avatar (extended", "Avatar"],
     );
 }
 
@@ -1667,27 +1038,204 @@ fn a_bracketed_region_is_asked_not_confident() {
             2013,
         ),
     ] {
-        assert!(
-            query_variants(label).iter().any(|v| same_title(v, title)),
-            "{label}"
-        );
-        assert!(!is_confident_match(label, title, year), "{label}");
+        let asked = query_variants(label);
+        assert!(asked.iter().any(|v| same_title(v, title)), "{label}");
+        not_confident(&[(label, title, year)]);
     }
-    assert!(!is_confident_match("Why Us?", "Why", 2000));
+    not_confident(&[("Why Us?", "Why", 2000)]);
 }
 
 #[test]
 fn a_title_that_holds_a_bracket_keeps_its_words() {
-    assert_eq!(
-        query_variants("(500) Days of Summer"),
-        ["(500) Days Of Summer"]
-    );
-    assert!(is_confident_match("[REC]", "[REC]", 2007));
+    queries("(500) Days of Summer", &["(500) Days Of Summer"]);
+    confident(&[("[REC]", "[REC]", 2007)]);
     for (label, title, year) in [("Rocky (II)", "Rocky", 1976), ("Alien (3)", "Alien", 1979)] {
-        assert!(!is_confident_match(label, title, year), "{label}");
-        assert!(
-            !query_variants(label).contains(&title.to_string()),
-            "{label}"
-        );
+        not_confident(&[(label, title, year)]);
+        assert!(!is_asked(label, title), "{label}");
     }
+}
+
+// ── The lookup over those titles ──
+
+#[test]
+fn lookup_returns_the_first_confident_variant_else_the_first_fallback() {
+    let heat = film("Heat", "1995-12-15", 1.0);
+    let wave = |date| ("Heat Ue", film("Heat Wave", date, 1.0));
+    for (case, answers, want) in [
+        (
+            "the exact dated film beats the first guess",
+            [wave(""), ("Heat", heat.clone())],
+            "Heat",
+        ),
+        (
+            "none confident: the first guess",
+            [
+                wave("2001-01-01"),
+                ("Heat", film("Heated", "2002-02-02", 1.0)),
+            ],
+            "Heat Wave",
+        ),
+    ] {
+        assert_eq!(title_found("HEAT_UE", &answers, stops), want, "{case}");
+    }
+    // Nothing for the whole label: the peeled one is asked, and nothing after it.
+    assert_eq!(title_found("HEAT_UE", &[("Heat", heat)], nothing), "Heat");
+    // An exact title with no year is not confident, but still the guess.
+    let undated = look_up("HEAT", &[("Heat", film("Heat", "", 1.0))], stops);
+    assert_eq!(undated.unwrap().unwrap().year, 0);
+}
+
+#[test]
+fn lookup_prefers_the_series_for_a_season_marked_label() {
+    let both = [
+        film("Longacre", "2003-01-01", 500.0),
+        series("Longacre", "2012-01-08", 30.0),
+    ];
+    for (label, kind) in [
+        ("Longacre Season 5", MediaKind::Tv),
+        ("Longacre", MediaKind::Movie),
+    ] {
+        let found = lookup_using(label, |_| hits(&both)).unwrap().unwrap();
+        assert_eq!(found.media_type, kind, "{label}");
+    }
+}
+
+// A failed query is reported, with the guess found so far: the worker sees the failure, the rip
+// takes the guess. Only a confident match makes the failure beside the point.
+#[test]
+fn a_failed_query_is_reported_unless_another_is_confident() {
+    assert!(matches!(
+        look_up("HEAT_UE", &[], stops),
+        Err(LookupFailed(None))
+    ));
+    assert!(best_effort(look_up("HEAT_UE", &[], stops)).is_none());
+    assert!(matches!(look_up("HEAT_UE", &[], nothing), Ok(None)));
+    let guess = [("Heat Ue", series("Heat Wave", "2001-01-01", 1.0))];
+    let answer = look_up("HEAT_UE", &guess, stops);
+    assert!(answer.is_err());
+    let guess = best_effort(answer).unwrap();
+    assert_eq!(guess.title, "Heat Wave");
+    assert_eq!(guess.media_type, MediaKind::Tv);
+    let exact = [("Heat Ue", film("Heat", "1995-12-15", 1.0))];
+    assert_eq!(title_found("HEAT_UE", &exact, stops), "Heat");
+    // A reply without results is no failure.
+    let found = lookup_using("HEAT_UE", |q| match q {
+        "Heat" => hits(&[film("Heat", "1995-12-15", 1.0)]),
+        _ => Ok(json!({})),
+    });
+    assert_eq!(found.unwrap().unwrap().year, 1995);
+}
+
+#[test]
+fn a_failed_fetch_stops_the_variant_loop() {
+    let calls = std::cell::Cell::new(0);
+    let answer = lookup_using("HEAT_UE_BD3", |_| {
+        calls.set(calls.get() + 1);
+        stops()
+    });
+    assert_eq!(calls.get(), 1, "one failure must not trigger more requests");
+    assert!(matches!(answer, Err(LookupFailed(None))));
+}
+
+#[test]
+fn a_film_named_like_a_season_is_found_under_its_whole_title() {
+    let answers = [
+        ("Open Season 2", film("Open Season 2", "2008-01-01", 1.0)),
+        ("Open", film("Open", "2011-01-01", 1.0)),
+    ];
+    let found = title_found("OPEN_SEASON_2", &answers, stops);
+    assert_eq!(found, "Open Season 2");
+    confident(&[("OPEN_SEASON_2", "Open Season 2", 2008)]);
+    queries(
+        "LONGACRE_SEASON_5_DISC_2",
+        &["Longacre Season 5", "Longacre"],
+    );
+}
+
+// The title asked with its season marker is an extra query: its loose hit or its failure must
+// not displace what the show's own title answers.
+#[test]
+fn a_season_label_takes_the_shortened_titles_guess() {
+    for full in [
+        hits(&[series("Law And Order Marathon", "2001-01-01", 1.0)]),
+        Err(Failure::Next),
+    ] {
+        let full = std::cell::Cell::new(Some(full));
+        let found = lookup_using("LAW_AND_ORDER_SEASON_5", |q| match q {
+            "Law And Order Season 5" => full.take().unwrap(),
+            "Law And Order" => hits(&[series("Law And Order UK", "2009-01-01", 1.0)]),
+            _ => stops(),
+        });
+        assert_eq!(found.unwrap().unwrap().title, "Law And Order UK");
+    }
+}
+
+// An all-caps label cannot tell a code from a title's last word: the shortened title is asked and
+// offered as a guess, and ends the search, but is never certain.
+#[test]
+fn an_all_caps_label_is_not_confidently_shortened() {
+    not_confident(&[
+        ("STAR_TREK_TMP", "Star Trek", 2009),
+        ("X_MEN_DOFP", "X-Men", 2000),
+        ("SPIDERMAN_FAR_FROM_HOME", "Spiderman", 2002),
+    ]);
+    confident(&[
+        ("HEAT_UE", "Heat", 1995),
+        ("THE_THING_WS", "The Thing", 1982),
+        ("THE_THING_FS", "The Thing", 1982),
+        ("THE_THING_PAL", "The Thing", 1982),
+        ("Some Film XYZ", "Some Film", 2001),
+    ]);
+    let short = ("Star Trek", film("Star Trek", "2009-01-01", 1.0));
+    let memories = film("Star Trek Memories", "2001-01-01", 1.0);
+    for (case, whole) in [("no hit", hits(&[])), ("a loose hit", hits(&[memories]))] {
+        let whole = std::cell::Cell::new(Some(whole));
+        let found = lookup_using("STAR_TREK_TMP", |q| match q {
+            "Star Trek Tmp" => whole.take().unwrap(),
+            q if q == short.0 => hits(std::slice::from_ref(&short.1)),
+            _ => stops(),
+        });
+        assert_eq!(found.unwrap().unwrap().title, "Star Trek", "{case}");
+    }
+}
+
+#[test]
+fn a_sequel_is_looked_up_under_its_own_number() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let found = lookup_using("DUNE_PART2", |q| {
+        seen.borrow_mut().push(q.to_string());
+        match q {
+            "Dune" => hits(&[film("Dune", "2021-09-15", 1.0)]),
+            _ => nothing(),
+        }
+    });
+    assert_eq!(seen.into_inner(), ["Dune Part2", "Dune Part 2"]);
+    assert!(found.unwrap().is_none());
+}
+
+// A "3D" that TMDB's title holds is the title's: that film is the guess, for review. One it does
+// not echo is the packaging's.
+#[test]
+fn a_3d_title_is_not_filed_as_the_first_film() {
+    let game_over = "Spy Kids 3-D: Game Over";
+    for (label, whole) in [
+        ("SPY_KIDS_3D", "Spy Kids 3d"),
+        ("SPY_KIDS_3-D", "Spy Kids 3 D"),
+    ] {
+        let answers = [
+            (whole, film(game_over, "2003-07-25", 1.0)),
+            ("Spy Kids", film("Spy Kids", "2001-03-30", 1.0)),
+        ];
+        assert_eq!(title_found(label, &answers, stops), game_over, "{label}");
+    }
+    not_confident(&[("SPY_KIDS_3D", game_over, 2003)]);
+    confident(&[
+        ("JAWS_3D", "Jaws 3-D", 1983),
+        ("SPY_KIDS_3D_GAME_OVER", game_over, 2003),
+    ]);
+    let heat = [
+        ("Heat 3d", film("Heat Wave 3D", "2011-01-01", 1.0)),
+        ("Heat", film("Heat", "1995-12-15", 1.0)),
+    ];
+    assert_eq!(title_found("HEAT_3D", &heat, stops), "Heat");
 }

@@ -122,15 +122,18 @@ impl std::error::Error for RemuxUnpublished {}
 // How many numbered names an unpublished output tries, of each form.
 pub(super) const KEPT_NAMES: usize = 16;
 
+// The file beside `path` whose name is that one and `suffix`.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
 // Where an unpublished verified output may be kept, in order: beside the target, never the
 // `.partial` a retry sweeps, and not an `.mkv` a library lists.
 pub(super) fn kept_names(target: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     let verified = verified_path(target);
-    let numbered = (1..KEPT_NAMES).map(move |n| {
-        let mut name = verified.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".{n}"));
-        verified.with_file_name(name)
-    });
+    let numbered = (1..KEPT_NAMES).map(move |n| beside(&verified, &format!(".{n}")));
     let short =
         (1..=KEPT_NAMES).map(|n| target.with_file_name(format!("freemkv-remux-{n}.verified")));
     std::iter::once(verified_path(target))
@@ -139,9 +142,7 @@ pub(super) fn kept_names(target: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 }
 
 pub(super) fn verified_path(target: &Path) -> PathBuf {
-    let mut name = target.file_name().unwrap_or_default().to_os_string();
-    name.push(".verified");
-    target.with_file_name(name)
+    beside(target, ".verified")
 }
 
 // Move the verified `landing` to the first kept name this remux can reserve (see `keep_at`).
@@ -202,9 +203,7 @@ pub(super) fn target_exists(target: &Path) -> io::Error {
 }
 
 pub(super) fn partial_path(target: &Path) -> PathBuf {
-    let mut name = target.file_name().unwrap_or_default().to_os_string();
-    name.push(".partial");
-    target.with_file_name(name)
+    beside(target, ".partial")
 }
 
 pub(super) fn remove_stale_partial(path: &Path) -> io::Result<()> {

@@ -348,35 +348,9 @@ impl libfreemkv::ScsiTransport for Refusing {
     }
 }
 
-#[derive(Clone, Default)]
-struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogBuf {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 // What `f` logs at WARN on this thread.
 fn warnings(f: impl FnOnce()) -> String {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    // A second live dispatcher, so a parallel test cannot cache the callsite as unwanted.
-    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-    let buf = LogBuf::default();
-    let sink = buf.clone();
-    let subscriber = tracing_subscriber::registry()
-        .with(tracing_subscriber::filter::LevelFilter::WARN)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(move || sink.clone())
-                .with_ansi(false),
-        );
-    tracing::subscriber::with_default(subscriber, f);
-    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    crate::test_fixtures::logged_at(tracing_subscriber::filter::LevelFilter::WARN, f)
 }
 
 // What `raw` logs at WARN for one command `drive` does not answer with GOOD.

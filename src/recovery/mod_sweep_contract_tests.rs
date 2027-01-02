@@ -2,7 +2,7 @@ use super::*;
 use crate::test_api::{EngineOutcome, copy, copy_with, sweep, sweep_scoped, sweep_with};
 use crate::test_fixtures::{
     Before, PassTicks, Rip, Runs, all_reads, assert_err, attention_then_lost, audio_title,
-    dead_bus, dead_from, filled, fn_reader, image_of_a, labelled, medium_error, plant, pvd,
+    dead_bus, dead_from, filled, fn_reader, image_of_a, labelled, logged, medium_error, plant, pvd,
     sense_error,
 };
 use libfreemkv::{Disc, Halt};
@@ -73,32 +73,6 @@ impl<R: SectorSource> SectorSource for Speeds<R> {
     }
 }
 
-#[derive(Clone, Default)]
-struct LogBuf(Arc<Mutex<Vec<u8>>>);
-impl Write for LogBuf {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-// The text `f` logs on this thread.
-pub(super) fn logged(f: impl FnOnce()) -> String {
-    // A second live dispatcher keeps callsite interest from being cached as `never`.
-    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-    let buf = LogBuf::default();
-    let sink = buf.clone();
-    let layer = tracing_subscriber::fmt::layer()
-        .with_writer(move || sink.clone())
-        .with_ansi(false);
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), f);
-    let bytes = buf.0.lock().unwrap().clone();
-    String::from_utf8(bytes).unwrap()
-}
-
 type When = Box<dyn Fn(&tracing::Event<'_>) -> bool + Send + Sync>;
 
 /// Runs a closure once, inside the first log event that `When` picks.
@@ -123,7 +97,7 @@ where
 
 /// `f`, with `then` run inside the first log event of this thread that `when` picks.
 fn on_log<T>(when: When, then: impl FnOnce() + Send + 'static, f: impl FnOnce() -> T) -> T {
-    // As in `logged`.
+    // As in `logged_at`.
     let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let ran = Arc::new(AtomicBool::new(false));
     let seen = ran.clone();
@@ -547,9 +521,8 @@ fn a_sweep_that_ends_in_damage_restores_the_drive_speed() {
 
 // ── A Stop ──
 
-// A Stop that lands mid-read comes back from the drive as `Error::Halted`. That
-// is a stop, not damage: no zero-fill, no NonTrimmed, no drop to minimum speed, and
-// the pass ends halted (not `Err(Halted)`) whether or not it skips errors.
+// A Stop that lands mid-read comes back from the drive as `Error::Halted`: no damage to fill,
+// mark or slow down for, and the pass ends halted whether or not it skips errors.
 #[test]
 fn a_read_the_stop_interrupts_is_a_stop_not_damage() {
     for skip_on_error in [true, false] {

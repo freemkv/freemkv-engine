@@ -40,14 +40,13 @@ pub(crate) use read_error::medium_absent;
 #[path = "mod_pass_abort_tests.rs"]
 mod pass_abort_tests;
 
-// Copy `disc` to the image at `path`, one pass a call, as its mapfile says: with none (or a
-// damaged one, or one of another size) the disc is read from the start and an image already
-// there is replaced; otherwise the unread sectors are read. With `opts.multipass` and nothing
-// left unread, the pass is a patch of the damaged sectors. An image with nothing left to do is
-// kept; bytes past the disc's end are cut once the image was shown to be of the disc in the
-// drive. One of the other raw/decrypt mode is overwritten; one known to be another disc's is
-// refused (E6011). Reports `main_title` (an index into
-// `disc.titles`; `None`: title 0) as the main title in its sweep's or patch's progress.
+/// Copy `disc` to the image at `path`, one pass a call, as its mapfile says: with none (or a
+/// damaged one, or one of another size) the disc is read from the start and an image already
+/// there is replaced; otherwise the unread sectors are read. With `opts.multipass` and nothing
+/// left unread, the pass is a patch of the damaged sectors. An image with nothing left to do is
+/// kept; bytes past the disc's end are cut once it was shown to be of the disc in the drive.
+/// One of the other raw/decrypt mode is overwritten; one known to be another disc's is refused
+/// (E6011). Progress names `main_title` (an index into `disc.titles`; `None`: 0) as the main one.
 pub(crate) fn copy_titled(
     disc: &libfreemkv::Disc,
     reader: &mut dyn SectorSource,

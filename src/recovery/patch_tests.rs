@@ -1213,7 +1213,7 @@ fn an_image_whose_descriptors_cannot_be_read_says_so() {
     let (map, mut reader) = (rip.map(), labelled(b'B', 200, |_, _| None));
     std::fs::create_dir(&rip.iso).unwrap();
     let halt = EngineHalt::legacy(None);
-    let text = crate::recovery::sweep_contract_tests::logged(|| {
+    let text = crate::test_fixtures::logged(|| {
         refuse_another_disc(&rip.iso, &map, &mut reader, &halt, false).expect("the pass goes on");
     });
     let said = text.contains("volume descriptors could not be read");
