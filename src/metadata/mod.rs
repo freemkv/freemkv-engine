@@ -253,13 +253,9 @@ pub fn transport_error_kind(e: &ureq::Error) -> String {
     match e {
         ureq::Error::StatusCode(code) => format!("HTTP {code}"),
         ureq::Error::Io(io) => match io.raw_os_error() {
-            // An OS-generated error (has an errno): its Display is the
-            // syscall's own message, derived purely from the errno and never
-            // the URL — surface it instead of the useless generic label.
+            // An OS error (it has an errno): its message comes from the errno, never the URL.
             Some(_) => format!("io: {io}"),
-            // No errno — a ureq/std-synthesized io error whose payload we do
-            // NOT trust to be URL-free. Fall back to the ErrorKind's fixed
-            // description, which is a constant string and never the URL.
+            // No errno: its payload may hold the URL, so only the kind's fixed text is used.
             None => format!("io: {}", io.kind()),
         },
         ureq::Error::Timeout(_) => "timeout".to_string(),

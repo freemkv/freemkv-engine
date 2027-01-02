@@ -458,9 +458,8 @@ pub(super) fn sweep_linked(
     let mut read_ctx = read_error::ReadCtx::for_sweep(batch);
     let mut snapshot: Option<ProgressSnapshot> = None;
     let main_title = progress_title(disc, main_title);
-    // Derived from `snapshot.bad_ranges` + the main title only, changing
-    // exactly when a new snapshot lands — not once per batch. The old per-iteration
-    // recompute ran `bytes_bad_in_title` (O(ranges x extents)) up to 1.6M times/rip.
+    // Derived from `snapshot.bad_ranges` + the main title only, so recomputed (O(ranges x
+    // extents)) when a new snapshot lands, not once per batch.
     let mut damage = patch::title_damage(main_title, &prior_damage, pass_scope.as_deref());
     let mut last_tick: Option<std::time::Instant> = None;
     // A tick the throttle skipped: reported once the pass completes, so its bar ends at 100%.
@@ -617,9 +616,8 @@ pub(super) fn sweep_linked(
                                 }
 
                                 pos += block_bytes;
-                                // Saturating throughout: read_error computes sector count
-                                // with saturating_mul as "defence in depth"; honor the same
-                                // guarantee here so a pathological jump distance can't wrap.
+                                // Saturating, as in read_error: a pathological jump distance
+                                // must not wrap.
                                 let jump_pos = pos
                                     .saturating_add(sectors.saturating_mul(2048))
                                     .min(region_end);
@@ -660,14 +658,12 @@ pub(super) fn sweep_linked(
                     snapshot = Some(snap);
                 }
 
-                // Heartbeat: this gate, its counters and the LBA below are DIAGNOSTIC-ONLY, and
-                // carry eight mutants no test here can kill.
+                // Heartbeat: this gate, its counters and the LBA below are DIAGNOSTIC-ONLY.
                 let time_due = last_log_time.elapsed() >= std::time::Duration::from_secs(5);
                 if iter_count - last_log_iter >= 100 || time_due {
                     last_log_iter = iter_count;
                     last_log_time = std::time::Instant::now();
-                    // Promoted trace -> debug ("no silent hangs"): the heartbeat must be
-                    // visible at the standard debug level, not only the trace firehose.
+                    // At debug, not trace: "no silent hangs" holds at the standard debug level.
                     let stats = snapshot.as_ref().map(|s| &s.stats);
                     tracing::debug!(
                         target: "freemkv::disc",
@@ -788,9 +784,7 @@ pub(super) fn sweep_linked(
         "sweep returning"
     );
 
-    // End-of-pass diagnostic: one INFO line per sweep letting a post-mortem
-    // analyst see disc/drive damage at a glance without grepping the per-error
-    // WARN log. Counters come from `ReadCtx`'s accumulated state.
+    // One INFO line per sweep: the disc's and drive's damage without the per-error WARN log.
     tracing::info!(
         target: "freemkv::disc",
         phase = "pass1_summary",

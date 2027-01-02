@@ -10,8 +10,8 @@ use crate::streams::SubtitleFilter;
 /// Which recovery strategy the rip uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RipMode {
-    /// One pass, no retries. [`crate::recover_to_iso`] stops at the first read error. (Maps
-    /// to autorip/CLI `rip_mode = "single"`.)
+    /// One pass, no retries (`rip_mode = "single"`). [`crate::recover_to_iso`] stops at the
+    /// first read error.
     #[default]
     Single,
     /// Sweep, then patch passes, over an ISO intermediate (`rip_mode = "multi"`).
@@ -57,8 +57,7 @@ pub struct Job {
     /// Skip decryption and write ciphertext through (forensic / raw backup).
     pub raw: bool,
     /// Which audio + subtitle streams to keep in each ripped title (video is
-    /// always kept). One bundle so the two travel together. Default keeps
-    /// everything (archival).
+    /// always kept). Default keeps everything (archival).
     pub streams: StreamChoice,
     /// The rip's up-front key set ([`crate::keys::resolve_for_rip`], KU §2.1), in memory
     /// only. `None` holds no key: a decrypting rip of an AACS disc refuses (E7022) whatever
@@ -66,9 +65,7 @@ pub struct Job {
     pub keys: Option<libfreemkv::keys::KeyRing>,
 }
 
-/// The audio + subtitle stream choice for a rip — the two selections that
-/// travel together (from the CLI's `-a`/`-s`, autorip's config, the desktop
-/// UI's checkboxes). [`resolve`](StreamChoice::resolve) turns it into the
+/// The audio + subtitle stream choice for a rip. [`resolve`](StreamChoice::resolve) turns it into the
 /// library's PID primitive for one scanned title.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamChoice {
@@ -99,7 +96,7 @@ impl StreamChoice {
 /// data — language tags are raw here and normalized at resolve time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum StreamFilter {
-    /// Keep every stream of the class (today's behavior; the archival default).
+    /// Keep every stream of the class (the archival default).
     #[default]
     All,
     /// Keep no streams of the class (video-only when both classes are `None`).
@@ -115,9 +112,7 @@ pub enum StreamFilter {
 }
 
 impl Job {
-    /// A minimal single-pass job: main movie, decrypt on. The loss-tolerance
-    /// knob lives on `MultipassOpts` (passed to `multipass_rip`), not on
-    /// `Job` — a single-pass job has none to set.
+    /// A minimal single-pass job: main movie, decrypt on.
     pub fn new(source: impl Into<String>, dest: impl Into<String>) -> Self {
         Job {
             source: source.into(),
@@ -157,7 +152,7 @@ impl Job {
     /// Builder: set the subtitle stream selection.
     ///
     /// Accepts either a plain [`StreamFilter`] — applied to full AND forced
-    /// subtitles alike, i.e. forcedness ignored, the pre-forced meaning — or a
+    /// subtitles alike, i.e. forcedness ignored — or a
     /// [`SubtitleFilter`] with the two sides set independently.
     ///
     /// This REPLACES both sides, so call it before [`Job::with_forced_subtitles`]

@@ -731,7 +731,7 @@ fn scoped_pass(
     use crate::recovery::mapfile::{intersect, merge_byte_ranges};
     let bridge = crate::run::ProgressBridge::new(sink);
     let main_title = crate::multipass::progress_main_title(disc, job);
-    let decrypt = crate::multipass::pass_should_decrypt(job.raw);
+    let decrypt = !job.raw;
     let mut ranges = crate::recovery::sector_scope_to_bytes(scope);
     let scope = merge_byte_ranges(&mut ranges);
     let map_path = disc.mapfile_for(path);

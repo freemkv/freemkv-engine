@@ -1,10 +1,8 @@
 //! Validate a [`Job`] against a scanned [`libfreemkv::Disc`] WITHOUT executing it.
 //!
-//! This is the "grey out Start and say why" logic the desktop UI needs on
-//! every selection change (UI-doc §4.3.2), and the same check the CLI does up
-//! front before touching a drive. It has no side effects: no drive open, no
-//! file creation, no sector read. It answers, as data, "can this job run, and
-//! if not, why."
+//! The desktop UI asks it on every selection change, to grey out Start and say why; the CLI
+//! before it touches a drive. It has no side effects: no drive open, no file creation, no
+//! sector read.
 
 use crate::job::{Job, Selection};
 
@@ -20,7 +18,6 @@ pub enum Preflight {
 }
 
 impl Preflight {
-    /// True when the job may proceed.
     pub fn is_ready(&self) -> bool {
         matches!(self, Preflight::Ready)
     }
@@ -95,7 +92,6 @@ pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
     // episode review stop only a title rip.
     let titles_out = crate::plan::output_of(&job.source, &job.dest) == crate::plan::Output::Titles;
 
-    // Resolve the selection to concrete indices and check ranges.
     match &job.selection {
         Selection::Titles(indices) => {
             if titles_out && indices.is_empty() {
@@ -107,15 +103,12 @@ pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
                 }
             }
         }
-        // MainMovie / All / Longest / Episodes carry no per-index reason to report; the
-        // resolves-to-nothing gate below covers them. It is NOT true that they
-        // always resolve — see that gate.
+        // No index to report. They may still resolve to nothing: see the gate below.
         Selection::MainMovie | Selection::All | Selection::Longest | Selection::Episodes => {}
     }
 
-    // Does the selection resolve to a title? Ask the ONE function that decides
-    // it (pure) rather than restate the policy here: `Longest` can resolve to
-    // NOTHING (all-NaN durations), which a prior duplicated assumption missed.
+    // Does the selection resolve to a title? `Longest` can resolve to NOTHING (all-NaN
+    // durations).
     let resolved = match crate::resolve_selection(disc, &job.selection, &job.streams.audio, None) {
         Ok(indices) => indices,
         Err(review) => {
@@ -158,8 +151,7 @@ pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
         }
     }
 
-    // A language request no selected title can honour. Previously `-a jpn` on a
-    // disc with no Japanese audio silently muxed a video-only MKV, exit 0.
+    // A language request no selected title can honour: muxed, it would be a video-only MKV.
     // Judged across the whole selection so multi-title rips aren't over-refused.
     if titles_out && reasons.is_empty() {
         for class in job

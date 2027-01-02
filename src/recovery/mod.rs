@@ -1,5 +1,4 @@
-//! freemkv's recovery strategy — relocated here from libfreemkv per the
-//! engine-split design (see this crate's top-level docs).
+//! freemkv's recovery strategy: reading a whole disc into an image, damage and all.
 //!
 //! `mapfile.rs` (the ddrescue-format damage record), `read_error.rs` (the read-error
 //! policy), `section_recover.rs` and `patch.rs` (the patch passes), `whole_disc.rs` (the
@@ -441,9 +440,8 @@ pub struct CopyResult {
 }
 
 impl CopyResult {
-    // THE definition of a finished copy: no bytes left to retry, none
-    // permanently lost, pass not interrupted. Previously each of five call
-    // sites re-derived this and disagreed, reporting a lossy/cancelled rip complete.
+    // THE definition of a finished copy: no bytes left to retry, none permanently lost, pass
+    // not interrupted.
     pub(crate) fn new(
         bytes_total: u64,
         bytes_good: u64,
@@ -484,10 +482,6 @@ impl CopyResult {
 }
 
 /// Options for [`sweep()`] (Pass 1 / forward sequential pass).
-///
-/// Named `Disc::sweep` before 1.6.0, when recovery moved out of libfreemkv
-/// and the receiver became a `&Disc` argument.
-// KU-E0 (keys-upfront-design §8.2): "`Default` for `SweepOptions`, `PatchOptions`".
 #[derive(Default)]
 pub struct SweepOptions<'a> {
     pub decrypt: bool,
@@ -503,7 +497,6 @@ pub struct SweepOptions<'a> {
 }
 
 /// Options for [`patch()`] (Pass N retry pass over bad ranges).
-// KU-E0 (keys-upfront-design §8.2): "`Default` for `SweepOptions`, `PatchOptions`".
 #[derive(Default)]
 pub struct PatchOptions<'a> {
     pub decrypt: bool,
@@ -533,12 +526,8 @@ pub struct PatchOptions<'a> {
 impl<'a> PatchOptions<'a> {
     /// THE tuning preset for a Pass-N patch pass, shared by every caller (`patch_internal`,
     /// `multipass_rip`'s patch loop and the staged pass in `plan.rs`) so they can't drift
-    /// apart on a future tuning change.
-    ///
-    /// `block_sectors: Some(32)` no longer sizes any read — the handler chain
-    /// (`section_recover.rs`) owns read sizing/bisection now. It only survives as the pass
-    /// LABEL (>1 = Trim, 1 = Scrape). `full_recovery` is diagnostics-only; `wedged_threshold`
-    /// is reported, not enforced.
+    /// apart on a future tuning change. None of its values sizes a read or ends a pass: see
+    /// each field.
     pub fn for_patch_pass(
         decrypt: bool,
         progress: Option<&'a dyn libfreemkv::Events>,
@@ -616,28 +605,20 @@ pub(crate) use mapfile::abandoned_writer_alive;
 pub(crate) use names::finish_image_names;
 pub(crate) use whole_disc::whole_disc_decrypting_reader;
 
-// The mapfile-backed main-title bad-byte reader, used by the multipass
-// abort-on-loss gate. `pub` so the engine can re-export it: a front-end reads
-// it here rather than the (now-removed) libfreemkv method.
 pub use patch::bytes_bad_in_title_from_mapfile;
 
 /// One-shot progress snapshot built from a mapfile on disk plus the title.
-/// Reads + parses the mapfile HERE so a front-end (autorip) gets a fully
-/// rendered [`libfreemkv::progress::PassProgress`] without ever touching
-/// mapfile internals — used for the pass-boundary paint (before the live
-/// callback stream begins) and the terminal done-card verdict. Returns `None`
-/// if the mapfile can't be read. `work_done`/`work_total` are `0`: this is a
-/// point-in-time snapshot, not a per-pass progress tick. Relocated from
-/// libfreemkv in the engine split (the mapfile it reads now lives here).
+/// A front-end paints it at a pass boundary (before the live callbacks begin) and on the
+/// finished rip's card. `None` if the mapfile can't be read. `work_done`/`work_total` are `0`:
+/// this is a point-in-time snapshot, not a progress tick.
 pub fn progress_snapshot_from_mapfile(
     mapfile_path: &std::path::Path,
     title: Option<&libfreemkv::DiscTitle>,
     kind: libfreemkv::progress::PassKind,
     bytes_total_disc: u64,
 ) -> Option<libfreemkv::progress::PassProgress> {
-    // `None` here means "no card to paint" and makes no cleanliness claim, so
-    // absent and corrupt may both yield None — but corruption must not pass
-    // unremarked, which is what `.ok()?` did.
+    // `None` means "no card to paint" and makes no cleanliness claim, so absent and corrupt may
+    // both yield it; `load_if_present` logs the corrupt one.
     let map = mapfile::load_if_present(mapfile_path).ok().flatten()?;
     // MAYBE set = not-yet-good (NonTrimmed/NonScraped/Unreadable), excluding
     // NonTried (the unread remainder) — same set the live patch emitter uses.
@@ -662,9 +643,7 @@ mod snap_tests;
 #[path = "mod_stall_fixtures_tests.rs"]
 mod stall_fixtures;
 
-// The producer-side handoff guard: what happens to a `send` when the
-// consumer is ALIVE but not draining. Pins the fix for a plain
-// `Pipeline::send` parking forever on a stalled (not dead) consumer.
+// The producer-side handoff guard: a `send` to a consumer that is ALIVE but not draining.
 #[cfg(test)]
 #[path = "mod_send_bounded_tests.rs"]
 mod send_bounded_tests;
@@ -687,7 +666,6 @@ mod resume_decision_tests;
 #[path = "mod_snapshot_tests.rs"]
 mod snapshot_tests;
 
-// The shipped Pass-N patch preset, pinned, so it's load-bearing rather than dead literals.
 #[cfg(test)]
 #[path = "mod_patch_preset_tests.rs"]
 mod patch_preset_tests;

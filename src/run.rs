@@ -1,4 +1,4 @@
-//! Driving the relocated recovery strategy from the engine.
+//! Driving the recovery strategy for a front end.
 //!
 //! [`recover_to_iso`] is the disc→ISO half of a rip: it runs the multipass
 //! sweep/patch dispatch ([`crate::recovery::copy`]) against a caller-provided
@@ -280,7 +280,7 @@ pub fn recover_to_iso(
 
     with_cancel_watcher(sink, |halt| {
         let opts = CopyOptions {
-            decrypt: crate::multipass::pass_should_decrypt(job.raw),
+            decrypt: !job.raw,
             multipass: matches!(job.mode, RipMode::Multi),
             progress: Some(&bridge),
             halt: Some(halt.clone()),

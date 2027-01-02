@@ -98,10 +98,7 @@ pub fn classify_title_error(e: &std::io::Error) -> TitleResult {
     }
 }
 
-/// What the loop should DO about one title's [`TitleResult`]. The single
-/// source of the multi-title loop policy — [`run_titles`] uses it, and a
-/// front-end with its own loop + error rendering (the CLI) calls it directly so
-/// the policy is never duplicated.
+/// What the loop should DO about one title's [`TitleResult`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TitleAction {
     /// The title muxed (or should be treated as done); move on.
@@ -333,9 +330,8 @@ where
         }
     }
 
-    // A rip that wrote NOTHING must not return silently: an empty `indices` or
-    // an all-skippable-stub selection used to surface as exit-0 success with no
-    // explanation. `Ok` stays the variant (matched exhaustively elsewhere).
+    // A rip that wrote NOTHING must not return silently: an empty `indices` or an
+    // all-skippable-stub selection is still `Ok`.
     if titles_written == 0 {
         if let Some(failure) = last_failure {
             return failure;
@@ -434,8 +430,7 @@ fn size_hint(bytes: u64) -> String {
     }
 }
 
-// The Sink↔libfreemkv bridge every mux runs inside, lifted out of the mux paths so it's
-// testable against a closure without real media.
+// The Sink↔libfreemkv bridge every mux runs inside.
 fn with_mux_watcher<T>(sink: &dyn Sink, dest: &str, f: impl FnOnce(&libfreemkv::Ctx) -> T) -> T {
     with_mux_watcher_for(sink, dest, None, false, None, f)
 }
@@ -534,8 +529,6 @@ pub(crate) fn with_mux_watcher_for<T>(
         let watcher_done = done.clone();
         let latest_written = written.clone();
         let watcher = s.spawn(move || {
-            // The engine's ONE speed/ETA derivation for the mux stage. Owned by
-            // this single watcher thread, so a plain `mut` — no lock needed.
             let mut speed = file_speed();
             let mut flush_speed = file_speed();
             let mut last_tick = None;
@@ -592,8 +585,6 @@ pub(crate) fn with_mux_watcher_for<T>(
     })
 }
 
-// Lifted out of `open_scan_with` to be unit-testable: with `credentials` dropped, its callers
-// silently authenticate as no-one.
 fn build_keyspec(credentials: Option<libfreemkv::DriveCredentials>) -> libfreemkv::KeySpec {
     libfreemkv::KeySpec {
         credentials,

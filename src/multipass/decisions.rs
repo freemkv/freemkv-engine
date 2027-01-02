@@ -5,9 +5,6 @@ use super::loss::abort_lost_bytes;
 use super::multipass_rip;
 use crate::recovery::mapfile::SectorStatus;
 
-// MULTIPASS STRATEGY DECISIONS: pure pass-ordering, convergence, exhaustion and
-// promotion rules the loop below composes.
-
 /// The pass plan for a rip, derived purely from `max_retries`.
 ///
 /// Pins the loop's pass ordering: multipass (`max_retries > 0`) runs exactly one Pass-1 sweep
@@ -53,8 +50,7 @@ pub fn plan_passes(max_retries: u8) -> PassPlan {
 /// counts (menus / trailers / anything outside a title still has to be clean).
 /// For MKV/M2TS only bytes inside the muxed title's extents count — bad ranges
 /// in deleted scenes / menus / trailers are not going into the output and do not
-/// earn retry passes. Same scoping the abort gate uses ([`abort_lost_bytes`]) —
-/// this delegates to it rather than duplicating the sum.
+/// earn retry passes. The abort gate's own scoping ([`abort_lost_bytes`]).
 pub fn scope_bad_bytes(
     is_iso: bool,
     bad_ranges: &[(u64, u64)],
@@ -78,8 +74,7 @@ pub fn patch_made_progress(recovered: u64) -> bool {
 
 /// The unified per-pass convergence decision, composed from the two gates the
 /// loop applies ([`scope_converged`] at the top of each iteration and
-/// [`patch_made_progress`] at the bottom). This is the single canonical
-/// multipass strategy fn every front-end shares.
+/// [`patch_made_progress`] at the bottom).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchDecision {
     /// Muxable scope fully recovered — stop retrying, proceed to mux.
@@ -96,13 +91,9 @@ pub fn patch_pass_decision(mux_scope_bad: u64, recovered: Option<u64>) -> PatchD
 
 /// [`patch_pass_decision`] when the muxable scope may not have been measurable.
 ///
-/// `None` means the mapfile — the only place the scope can be read from —
-/// could not be loaded. The distinction is load-bearing because ZERO and
-/// UNKNOWN take opposite branches: zero is `Converged` ("nothing bad left, go
-/// mux"), and an unknown scope substituted with any zero-valued fallback
-/// therefore ENDS the recovery on the strength of a read that failed. Unknown
-/// converges never; the no-progress rule still applies, since "the last pass
-/// recovered nothing" is measured from the pass itself, not from the mapfile.
+/// `None` means the mapfile, the only place the scope can be read from, could not be loaded.
+/// Unknown never converges: taken for zero, it would END the recovery on a read that failed.
+/// The no-progress rule still applies, as it is measured from the pass itself.
 pub(crate) fn patch_pass_decision_measured(
     mux_scope_bad: Option<u64>,
     recovered: Option<u64>,
@@ -116,14 +107,9 @@ pub(crate) fn patch_pass_decision_measured(
     }
 }
 
-/// Loop-top convergence gate for the patch retry loop, guarding the fail-open
-/// the bare [`patch_pass_decision_measured`] can't see: `Converged` fires on
-/// `scope_bad == 0`, but an EMPTY mapfile (Pass 1 read ZERO bytes) ALSO has
-/// zero bad bytes. "Nothing bad recorded" is not "everything good", so require
-/// the recovery actually read something (`bytes_good > 0`) first: a complete
-/// Pass 1 still converges and skips redundant passes; an empty mapfile (or a
-/// `None`/unreadable one, which measured never converges) falls through to run
-/// the pass. The server's patch loop calls this same gate.
+/// Loop-top convergence gate for the patch retry loop. An EMPTY mapfile (Pass 1 read ZERO
+/// bytes) also has zero bad bytes, and "nothing bad recorded" is not "everything good": the
+/// recovery must have read something (`bytes_good > 0`) to converge.
 pub fn pre_pass_converged(mux_scope_bad: Option<u64>, bytes_good: u64) -> bool {
     bytes_good > 0 && patch_pass_decision_measured(mux_scope_bad, None) == PatchDecision::Converged
 }
@@ -139,10 +125,4 @@ pub fn end_of_recovery_promotion() -> (&'static [SectorStatus], SectorStatus) {
         &[SectorStatus::NonTrimmed, SectorStatus::NonScraped],
         SectorStatus::Unreadable,
     )
-}
-
-// Whether a recovery pass decrypts in place, given the job's `raw` flag. Named so the
-// `!job.raw` policy reads as a decision, not a stray `!`.
-pub(crate) fn pass_should_decrypt(raw: bool) -> bool {
-    !raw
 }

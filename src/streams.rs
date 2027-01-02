@@ -7,9 +7,6 @@ use crate::job::{StreamChoice, StreamFilter};
 use isolang::Language;
 use libfreemkv::{PidFilter, StreamSelection};
 
-// "German subtitles, and forced only if in English" is a single coherent
-// request a single language list can't express — forced subs answer to what
-// the viewer is *watching* in, not what full subs answer to.
 /// A subtitle policy whose FORCED-subtitle language set is independent of its
 /// normal-subtitle language set.
 ///
@@ -83,9 +80,7 @@ impl StreamChoice {
     }
 
     /// Report the language-filtered classes that matched NO stream on `title`
-    /// while the title HAS streams of that class — i.e. the user asked for a
-    /// language that isn't present, so an unguarded rip would ship a file
-    /// missing that whole track class with no hint why. See [`UnmatchedClass`].
+    /// while the title HAS streams of that class. See [`UnmatchedClass`].
     ///
     /// Empty result = nothing to warn about: every class was `all`/`none`, or
     /// its language filter matched at least one stream, or the title simply has
@@ -149,8 +144,6 @@ impl StreamChoice {
                 }
             }
         }
-        // Before this existed, `-a jpn` on a disc lacking Japanese audio
-        // resolved to zero PIDs per-title, muxing a video-only file at exit 0.
         classes
             .iter()
             .enumerate()
@@ -182,10 +175,8 @@ pub struct UnmatchedClass {
     /// Stable class key the front-end localizes: `"audio"`, `"subtitle"` or
     /// `"subtitle_forced"`.
     ///
-    /// These are the full set — they are [`StreamClass::key`]'s output, and a
-    /// front-end's lookup table must cover all three. `"subtitle_forced"` is
-    /// the newest: a forced-subtitle request is filtered independently of the
-    /// ordinary subtitle request, so it can go unmatched on its own.
+    /// A front-end's lookup table must cover all three. A forced-subtitle request is filtered
+    /// independently of the ordinary one, so it can go unmatched on its own.
     pub class: &'static str,
     /// The language tags the user requested, verbatim.
     pub requested: Vec<String>,
@@ -195,8 +186,8 @@ pub struct UnmatchedClass {
 }
 
 // The classes a subtitle policy filters. A split policy covers BOTH sides, each against only its
-// own streams (a forced-language miss used to go unreported); one list (both sides equal)
-// ignores forcedness, so it is one class over every subtitle.
+// own streams; one list (both sides equal) ignores forcedness, so it is one class over every
+// subtitle.
 fn subtitle_classes(subs: &SubtitleFilter) -> Vec<(StreamClass, &StreamFilter)> {
     if subs.normal == subs.forced {
         return vec![(StreamClass::SubtitleAny, &subs.normal)];
@@ -260,9 +251,6 @@ pub fn resolve_stream_selection(
 /// independent forced-subtitle language set ([`SubtitleFilter`]). The subtitle
 /// PIDs are the UNION of (non-forced streams matching `subtitles.normal`) and
 /// (forced streams matching `subtitles.forced`), in stream order.
-///
-/// `resolve_stream_selection` is this function with the same filter on both
-/// sides, so there is one matcher, not two.
 pub fn resolve_stream_selection_forced(
     title: &libfreemkv::DiscTitle,
     audio: &StreamFilter,
@@ -328,11 +316,9 @@ impl StreamClass {
             return ClassVerdict::Unfiltered;
         };
         // EVERY stream, including untagged ones: "no audio" is not a miss, but "audio with no
-        // language tag" is (a filter can't match it). Filtering empties out made the two
-        // identical, shipping video-only at exit 0.
+        // language tag" is (a filter can't match it).
         let present = self.tracks(title);
         if present.is_empty() {
-            // Not a "wrong file": there was never a track to keep.
             return ClassVerdict::Absent;
         }
         let wanted: Vec<Language> = tags.iter().filter_map(|t| normalize_lang(t)).collect();
@@ -341,9 +327,7 @@ impl StreamClass {
         }) {
             return ClassVerdict::Matched;
         }
-        // Report an untagged track as "und" (ISO 639-2 undetermined), not a
-        // blank, so the message reads "available audio: und" instead of
-        // trailing off, showing the tracks exist but carry no language.
+        // An untagged track is "und" (ISO 639-2 undetermined), not a blank in the message.
         let mut available: Vec<String> = (present.iter())
             .map(|t| match t.language {
                 "" => "und".to_string(),
@@ -369,9 +353,8 @@ impl StreamClass {
     }
 }
 
-// A StreamFilter with its language tags already resolved to identities: every
-// tag is validated ONCE, before any stream is looked at, so a typo is reported
-// as UnknownLanguage whether or not the disc has a stream that would match.
+// A StreamFilter with its language tags resolved to identities before any stream is looked at,
+// so a typo is an UnknownLanguage whether or not the disc has a stream that would match.
 enum Wanted {
     All,
     None,

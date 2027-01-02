@@ -117,8 +117,8 @@ impl SendStall {
     }
 }
 
-// Halt-aware, deadline-bounded replacement for `pipe.send(item)`. Fixes a plain
-// `Pipeline::send` blocking forever on a stalled-but-alive consumer.
+// Halt-aware, deadline-bounded `pipe.send(item)`, which alone would block forever on a
+// stalled-but-alive consumer.
 pub(crate) fn send_bounded<I: Send + 'static, R: Send + 'static>(
     pipe: &libfreemkv::io::pipeline::Pipeline<I, R>,
     item: I,
@@ -127,9 +127,7 @@ pub(crate) fn send_bounded<I: Send + 'static, R: Send + 'static>(
     send_bounded_within(pipe, item, halt, SEND_DEADLINE)
 }
 
-/// [`send_bounded`] with the deadline as a parameter. Exists so the
-/// deadline-elapsed branch is testable in milliseconds instead of the ten real
-/// minutes [`SEND_DEADLINE`] is (deliberately) set to.
+/// [`send_bounded`] with the deadline as a parameter, for tests.
 pub(super) fn send_bounded_within<I: Send + 'static, R: Send + 'static>(
     pipe: &libfreemkv::io::pipeline::Pipeline<I, R>,
     item: I,

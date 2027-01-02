@@ -219,9 +219,7 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
             }
             WorkItem::StatsRequest => {
                 let stats = self.out.map.stats();
-                // DAMAGE only — NOT NonTried (unread remainder ahead of the
-                // sweep head): including it made the live drilldown treat the
-                // whole unread disc as damage at sweep start, melting to 0.
+                // DAMAGE only, NOT NonTried: that is the unread remainder ahead of the sweep head.
                 let epoch = self.out.map.damage_epoch();
                 let bad_ranges = (self.sent_epoch != Some(epoch)).then(|| {
                     self.out
@@ -229,8 +227,7 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
                         .ranges_with(&crate::recovery::mapfile::damage_sector_statuses())
                 });
                 let carries = bad_ranges.is_some();
-                // Best-effort: drop on backpressure; producer's cache
-                // stays current enough.
+                // Best-effort: dropped on backpressure.
                 let sent = self
                     .prog_tx
                     .try_send(ProgressSnapshot { stats, bad_ranges });

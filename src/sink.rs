@@ -178,8 +178,7 @@ pub enum RecoveryEvent<'a> {
 /// engine calls these from the rip thread and from its own watcher threads, sometimes at
 /// once: keep no per-thread state, and marshal to a UI thread yourself.
 pub trait Sink: Send + Sync {
-    /// A diagnostic line. Replaces every `eprintln!`/log call the orchestration
-    /// used to make directly.
+    /// A diagnostic line.
     fn log(&self, _level: Level, _msg: &str) {}
 
     /// The title a remux is about to mux. No scan calls this: fill a title tree from
