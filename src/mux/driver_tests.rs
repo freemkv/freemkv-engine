@@ -705,8 +705,6 @@ fn zero_output_gate_refuses_empty_drain() {
 // same outcome as one in the pump: `completed = false, halted = true`, never an error.
 #[test]
 fn a_stop_during_the_open_is_a_halted_outcome_not_an_error() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let ctx = Ctx::default();
     ctx.halt.cancel();
     let title = DiscTitle {
@@ -933,8 +931,6 @@ fn aac_audio_title(pid: u16) -> DiscTitle {
 // progress AND `OutputOpened` reach the run's events.
 #[test]
 fn mux_iso_reports_reader_progress_to_the_ctx() {
-    // Spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let es = [0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22];
     let pkt = bdts_data_packet(0x1100, true, &audio_pes(&es));
     let mut data = vec![0u8; 3 * 2048]; // 3 sectors = one AACS unit = 6144 bytes
@@ -1065,8 +1061,6 @@ fn aacs_session_disc(title: DiscTitle) -> crate::disc::Disc {
 // `ok_or_else(|| Error::DeviceNotReady …)` against `.unwrap()` regression.
 #[test]
 fn mux_session_missing_reader_is_clean_error_not_panic() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     use crate::session::DiscSession;
 
     let mut title = aac_audio_title(0x1100);
@@ -1130,8 +1124,6 @@ fn finalize_failed_forces_incomplete_outcome() {
 // same as an image's, and never a panic.
 #[test]
 fn mux_session_out_of_range_title_is_clean_error_not_panic() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     use crate::session::DiscSession;
 
     let unit_key = [0x5Au8; 16];
@@ -2158,8 +2150,6 @@ fn holds_plain_es(path: &std::path::Path) -> bool {
 /// resolution in the driver.
 #[test]
 fn mux_with_keys_live_decrypts_through_the_set() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let (reader, title, set) = keyed_live([0x5A; 16]);
     let dir = tempfile::tempdir().unwrap();
     let out_path = dir.path().join("live.mkv");
@@ -2184,8 +2174,6 @@ fn mux_with_keys_live_decrypts_through_the_set() {
 /// `MuxSource::Session` decrypts with the set: the disc holds no key.
 #[test]
 fn mux_with_keys_session_uses_the_set() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let key = [0x5A; 16];
     let (reader, title, _) = keyed_live(key);
     let mut disc = aacs_session_disc(title);
@@ -2207,8 +2195,6 @@ fn mux_with_keys_session_uses_the_set() {
 /// session muxes instead of failing DeviceNotReady.
 #[test]
 fn mux_with_keys_session_keeps_its_reader_when_the_selection_is_refused() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let key = [0x5A; 16];
     let (reader, title, _) = keyed_live(key);
     let mut disc = aacs_session_disc(title);
@@ -2238,8 +2224,6 @@ fn mux_with_keys_session_keeps_its_reader_when_the_selection_is_refused() {
 /// A key set for another disc is a typed E7013 on a session, never a debug-build panic.
 #[test]
 fn mux_with_keys_session_wrong_disc_set_is_e7013() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let key = [0x5A; 16];
     let (reader, title, _) = keyed_live(key);
     let mut other = aacs_session_disc(title.clone());
@@ -2265,7 +2249,6 @@ fn mux_with_keys_session_wrong_disc_set_is_e7013() {
 /// no filesystem at all; opening the same image by URL (which scans) fails.
 #[test]
 fn mux_with_keys_iso_muxes_a_scanned_title_without_rescanning() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let key = [0x5A; 16];
     let (_, title, set) = keyed_live(key);
     let dir = tempfile::tempdir().unwrap();
@@ -2312,7 +2295,6 @@ fn mux_with_keys_iso_muxes_a_scanned_title_without_rescanning() {
 /// unit rather than muxing ciphertext; raw passes it through, and clear content muxes.
 #[test]
 fn mux_with_keys_without_an_aacs_set_refuses_aacs_content() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let key = [0x5A; 16];
     let none = crate::keys::KeyRing::none();
     let live = |keys: Option<&crate::keys::KeyRing>, raw: bool, unit: Vec<u8>| {
@@ -2459,7 +2441,6 @@ fn iso_mux_through_a_zero_filled_run_mid_title() {
             .text
             .contains("00₂ if the data is not encrypted")
     );
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let key = [0x5A; 16];
     let (dir, path, title, set) = damaged_uhd_image(key, 9, |im| im[3 * 6144..6 * 6144].fill(0));
     let out_path = dir.path().join("hole.mkv");
@@ -2479,7 +2460,6 @@ fn iso_mux_through_a_damaged_unit_seed_is_a_hole_not_e7013() {
             .text
             .contains("used as the seed")
     );
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let key = [0x5A; 16];
     let (dir, path, title, set) = damaged_uhd_image(key, 9, |im| {
         im[3 * 6144..5 * 6144].fill(0);
@@ -2503,7 +2483,6 @@ fn iso_mux_through_a_zero_run_cutting_units_at_both_edges() {
             .text
             .contains("new CBC cipher chain")
     );
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let key = [0x5A; 16];
     let (dir, path, title, set) = damaged_uhd_image(key, 9, |im| im[7 * 2048..16 * 2048].fill(0));
     let out_path = dir.path().join("hole.mkv");
@@ -2545,7 +2524,6 @@ fn mux_both(
     batch: u16,
     damage: impl Fn(&mut [u8]),
 ) -> [std::io::Result<MuxOutcome>; 2] {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let key = [0x5A; 16];
     let (_dir, path, mut title, set) = damaged_uhd_image(key, units, damage);
     title.extents = extents
@@ -2778,8 +2756,6 @@ fn a_wedged_sink_at_stop_forces_an_incomplete_outcome() {
 // skip_errors reaches the live Read stage on every arm that builds one.
 #[test]
 fn skip_errors_reaches_every_live_arm() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let session = |bad| {
         let mut disc = aacs_session_disc(clear_title(2));
         disc.aacs = None;
@@ -2821,7 +2797,6 @@ fn skip_errors_reaches_every_live_arm() {
 // The selection prunes the opened title on every MuxSource arm.
 #[test]
 fn the_selection_prunes_every_arm() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("clip.iso");
     std::fs::write(&iso, clear_audio_image(2)).unwrap();
@@ -2888,8 +2863,6 @@ fn a_halted_read_ends_the_output_incomplete() {
 // `MuxOptions::default()` muxes a pre-scanned image and a bare live reader.
 #[test]
 fn default_options_read_an_image_and_a_live_reader() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("clip.iso");
     std::fs::write(&iso, clear_audio_image(2)).unwrap();
@@ -3047,8 +3020,6 @@ fn keyless_hddvd_mux(pack: impl Fn(u8) -> Vec<u8>) -> std::io::Result<MuxOutcome
 fn an_encrypted_hd_dvd_title_without_keys_is_refused() {
     use crate::aacs::hddvd::encrypt_pack;
     use crate::aacs::test_util::{audio_pack, cpi};
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let refused = keyless_hddvd_mux(|seed| {
         let mut p = audio_pack(seed);
         encrypt_pack(&mut p, &[0x42; 16], &cpi(1, 0));
@@ -3201,8 +3172,6 @@ fn keyless_mux_of(
 // KS-1/KS-2 [BD]: a keyless mux keeps the file's unit grid across the title's extents.
 #[test]
 fn keyless_mux_keeps_the_files_unit_grid_across_extents() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     for arm in ["live", "iso", "session"] {
         let run = |cut| {
             let (image, title) = clear_bd_file(cut);
@@ -3238,8 +3207,6 @@ impl SectorSource for StopAtAnchor {
 // A Stop while the file list is read ends the mux; damage there leaves it as it was.
 #[test]
 fn keyless_mux_file_list_read_obeys_a_stop_and_survives_damage() {
-    // A live mux spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     for arm in ["live", "session"] {
         let (image, title) = clear_bd_file(false);
         let damaged = Box::new(BadSectorImage {
@@ -3648,7 +3615,6 @@ fn the_write_queue_is_bounded_in_bytes() {
 // goes on to the (here missing) reader.
 #[test]
 fn a_live_dvd_with_an_aacs_folder_opens_without_a_key_set() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     use crate::session::DiscSession;
 
     let mut title = aac_audio_title(0x1100);
@@ -3679,7 +3645,6 @@ fn a_live_dvd_with_an_aacs_folder_opens_without_a_key_set() {
 // A session over an AACS disc whose title-key file was not read: encrypted, no AACS state.
 #[test]
 fn a_session_with_an_unreadable_key_file_refuses_ciphertext() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let key = [0x5A; 16];
     let (_, title, _) = keyed_live(key);
     let mut disc = aacs_session_disc(title);

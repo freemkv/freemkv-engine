@@ -35,8 +35,6 @@ fn temp_path(tag: &str) -> std::path::PathBuf {
 }
 
 fn read_all(path: &std::path::Path) -> std::io::Result<(DiscTitle, Vec<Frame>)> {
-    // The sector pipeline spawns a prefetcher (a Drive holder).
-    let _g = crate::sector::prefetched::holder_test_lock();
     let url = format!("mpg://{}", path.display());
     let mut input =
         crate::mux::resolve::input(&url, &Default::default(), &crate::ctx::Ctx::default())?;
@@ -239,7 +237,6 @@ fn the_crack_honours_halt_and_runs_under_raw() {
     let lead_path = temp_path("lead");
     std::fs::write(&lead_path, vob).unwrap();
     let url = format!("mpg://{}", path.display());
-    let _g = crate::sector::prefetched::holder_test_lock();
     let halt = crate::halt::Halt::new();
     halt.cancel();
     let e = crate::mux::resolve::input(
@@ -602,7 +599,6 @@ fn an_mpg_source_remuxes_to_mkv() {
         ..Default::default()
     };
     let out = {
-        let _g = crate::sector::prefetched::holder_test_lock();
         crate::mux::mux_url(
             &url,
             None,
@@ -671,8 +667,6 @@ fn a_malformed_pes_packet_is_an_error_of_the_source() {
     let errors = |bytes: &[u8]| {
         let path = temp_path("malformed");
         std::fs::write(&path, bytes).unwrap();
-        // The sector pipeline spawns a prefetcher (a Drive holder).
-        let _g = crate::sector::prefetched::holder_test_lock();
         let url = format!("mpg://{}", path.display());
         let mut input =
             crate::mux::resolve::input(&url, &Default::default(), &crate::ctx::Ctx::default())

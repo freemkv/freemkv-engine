@@ -249,12 +249,10 @@ fn docs_pin_the_current_release_line() {
     let version = changelog.split_once("\n## [").unwrap().1;
     let (line, _) = version.split_once(']').unwrap().0.rsplit_once('.').unwrap();
     let guide = include_str!("../USING_THE_ENGINE.md");
-    for dep in ["freemkv-engine"] {
-        assert!(
-            guide.contains(&format!("{dep} = \"{line}\"")),
-            "{dep} {line}"
-        );
-    }
+    assert!(
+        guide.contains(&format!("freemkv-engine = \"{line}\"")),
+        "{line}"
+    );
     let tags: Vec<&str> = guide
         .match_indices("tag = \"v")
         .map(|(at, _)| guide[at + 8..].split('"').next().unwrap())

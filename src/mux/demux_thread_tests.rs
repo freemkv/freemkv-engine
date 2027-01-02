@@ -598,7 +598,6 @@ fn payloads(batches: &[DemuxBatch]) -> Vec<Vec<u8>> {
 /// Every batch crosses both threads once and in order, more of them than there are buffers.
 #[test]
 fn the_two_threads_lose_and_reorder_nothing() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let (shell, rx) = spawn_units(Units::new(20, None));
     let batches = collect_batches(&rx, Duration::from_secs(10));
     assert!(matches!(batches.last(), Some(DemuxBatch::Eof)));
@@ -611,7 +610,6 @@ fn the_two_threads_lose_and_reorder_nothing() {
 /// A panic on the read thread is an error after the batches before it, never the title's end.
 #[test]
 fn a_panic_on_the_read_thread_is_not_the_end_of_the_title() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let (shell, rx) = spawn_units(Units::new(20, Some(7)));
     let batches = collect_batches(&rx, Duration::from_secs(10));
     assert!(matches!(batches.last(), Some(DemuxBatch::Err(_))));
@@ -624,7 +622,6 @@ fn a_panic_on_the_read_thread_is_not_the_end_of_the_title() {
 /// A consumer that leaves releases both threads, each of which may wait for the other.
 #[test]
 fn a_gone_consumer_releases_both_threads() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     for taken in [0, 1, 5] {
         let (shell, rx) = spawn_units(Units::new(200, None));
         for _ in 0..taken {

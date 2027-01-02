@@ -148,7 +148,6 @@ const ALL_SINKS: &[&str] = &[
 
 #[test]
 fn parity_sinks_clear_m2ts_default() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let mut g = golden("parity_sinks_clear_m2ts_default");
     sinks(
         &mut g,
@@ -164,7 +163,6 @@ fn parity_sinks_clear_m2ts_default() {
 // `raw` is ciphertext passthrough: on a clear clip it changes no output byte.
 #[test]
 fn parity_sinks_clear_m2ts_raw() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let mut g = golden("parity_sinks_clear_m2ts_raw");
     let opts = MuxOptions {
         raw: true,
@@ -188,7 +186,6 @@ fn parity_sinks_clear_m2ts_raw() {
 // Selection through a URL source goes in `InputOptions` (the second audio only, no subs).
 #[test]
 fn parity_sinks_clear_m2ts_selection() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let mut g = golden("parity_sinks_clear_m2ts_selection");
     let iopts = InputOptions {
         selection: StreamSelection {
@@ -212,7 +209,6 @@ fn parity_sinks_clear_m2ts_selection() {
 #[test]
 fn parity_sinks_from_mkv_mpg_and_fmkv_sources() {
     let mut g = golden("parity_sinks_from_mkv_mpg_and_fmkv_sources");
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let clip = synthetic_bd_clip(UNITS);
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("clip.m2ts");
@@ -345,7 +341,6 @@ fn keyed(keys: &[[u8; 16]]) -> InputOptions {
 
 #[test]
 fn parity_sources_loose_m2ts_aacs() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let mut g = golden("parity_sources_loose_m2ts_aacs");
     let clip = synthetic_bd_clip(UNITS);
     let enc = flagged(&clip, Some(&KEY));
@@ -414,7 +409,6 @@ fn m2ts_frames(tag: &str, bytes: &[u8]) -> Vec<(usize, i64, Vec<u8>)> {
 // The damaged unit holds a GOP header: what was read before and after it keeps its own time.
 #[test]
 fn frames_around_a_damaged_unit_keep_their_times() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     for (units, bad) in [(UNITS, &[4usize][..]), (6, &[1, 2, 4][..])] {
         let clip = synthetic_bd_clip(units);
         let whole = m2ts_frames("whole", &clip);
@@ -482,7 +476,6 @@ fn css_vob() -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn parity_sources_loose_mpg_css() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let mut g = golden("parity_sources_loose_mpg_css");
     let (clear, vob) = css_vob();
     record_source(&mut g, "clear", "mpg", &clear, &Default::default());
@@ -508,7 +501,6 @@ fn parity_sources_loose_mpg_css() {
 // The head `mpg://` probes is read again by the mux: what it blanks is counted once.
 #[test]
 fn a_pack_blanked_in_the_head_is_counted_once() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let (_, mut vob) = css_vob();
     // One sealed pack under another key, with no crib to break it by.
     let sealed = crate::css::checkable_sectors(&[0x07, 0x5A, 0xC3, 0x10, 0x88], 1, 1).0;

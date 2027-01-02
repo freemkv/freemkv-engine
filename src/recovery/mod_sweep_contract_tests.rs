@@ -2,7 +2,7 @@ use super::*;
 use crate::test_api::{EngineOutcome, copy, copy_with, sweep, sweep_scoped, sweep_with};
 use crate::test_fixtures::{
     Before, PassTicks, Rip, Runs, all_reads, assert_err, attention_then_lost, audio_title,
-    dead_bus, dead_from, filled, fn_reader, image_of_a, labelled, logged, medium_error, plant, pvd,
+    dead_bus, dead_from, filled, fn_reader, image_of_a, labelled, logged, medium_error, pvd,
     sense_error,
 };
 use crate::{Disc, Halt};
@@ -282,7 +282,7 @@ fn another_disc_s_map_without_an_image_warns_once_and_starts_fresh() {
 fn a_fresh_sweep_that_cannot_open_its_image_keeps_the_map() {
     let rip = Rip::of(disc(64));
     std::fs::create_dir(&rip.iso).unwrap();
-    plant(&rip.disc, &rip.iso, (0, 0), None, &[(0..64, Finished)]);
+    crate::test_fixtures::plant(&rip.disc, &rip.iso, (0, 0), None, &[(0..64, Finished)]);
     let map = rip.map_path();
     let undo = names::names_undo_path(&rip.iso);
     std::fs::write(&undo, b"x").unwrap();

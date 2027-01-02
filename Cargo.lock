@@ -355,6 +355,7 @@ dependencies = [
 name = "freemkv-engine"
 version = "1.8.15"
 dependencies = [
+ "aes",
  "anyhow",
  "base64",
  "crossbeam-channel",

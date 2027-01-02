@@ -122,7 +122,6 @@ fn extract(g: &mut Golden, tag: &str, fx: &Fx, keys: Option<&KeyRing>, src: Faul
 }
 
 fn mux_cells(g: &mut Golden, fx: &Fx, set: Option<&KeyRing>, dead: Option<(u32, u32)>) {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let iso = write_iso(fx, dir.path());
     let title = fx.disc.titles[0].clone();

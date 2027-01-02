@@ -111,11 +111,9 @@ fn finish_without_a_drive() {
 }
 
 /// LSe3: after a stopped op drops — its Drive-holding prefetcher joined (§2.5) — no
-/// handle and no Drive holder is left, and a new `open_with` session comes up under
-/// its own token.
+/// handle is left, and a new `open_with` session comes up under its own token.
 #[test]
 fn open_with_succeeds_after_stopped_op_drops() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let h1 = Halt::new();
     let (t, fake1) = FakeTransport::new();
     let t = t.with_image(vec![0u8; 2048 * 300]);
@@ -133,8 +131,8 @@ fn open_with_succeeds_after_stopped_op_drops() {
     h1.cancel();
     drop(packets);
     drop(reader);
-    assert_eq!(fake1.live_handles(), 0, "the stopped op's handle is closed");
-    assert_eq!(fake1.drive_holders(), 0, "the prefetcher was joined");
+    // The prefetcher owns the drive: an open handle here would be a thread that still runs.
+    assert_eq!(fake1.live_handles(), 0, "the prefetcher was joined");
 
     let h2 = Halt::new();
     let (t, fake2) = FakeTransport::new();

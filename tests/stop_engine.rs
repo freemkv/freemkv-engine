@@ -227,13 +227,15 @@ const NOT_A_HALT: [(&str, &str); 32] = [
     ("mux/stdio.rs", "s"),
 ];
 
-// Files of the modules declared `#[cfg(test)] mod name;` anywhere under `src/`.
 fn module(line: &str) -> Option<&str> {
+    let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
     line.strip_prefix("mod ").and_then(|m| m.strip_suffix(';'))
 }
 
+// Files of the modules declared `#[cfg(test)] mod name;` anywhere under `src/`, and of those that
+// such a file declares, which comes after its parent in `files`.
 fn test_only_modules(files: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
     for path in files {
         let stem = path.file_stem().unwrap().to_string_lossy();
         let dir = path.parent().unwrap();
@@ -243,7 +245,11 @@ fn test_only_modules(files: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
         };
         let text = std::fs::read_to_string(path).unwrap();
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let test_only = out.contains(path);
         for (i, line) in lines.iter().enumerate() {
+            if let Some(name) = module(line).filter(|_| test_only) {
+                out.push(base.join(format!("{name}.rs")));
+            }
             if *line != "#[cfg(test)]" {
                 continue;
             }

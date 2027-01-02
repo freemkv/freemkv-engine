@@ -210,8 +210,6 @@ fn an_aacs_folder_with_scrambled_content_scans_encrypted() {
 /// not a bare is_ok(), so it cannot go vacuous.
 #[test]
 fn both_doors_agree_on_a_clear_folder_that_kept_its_aacs_directory() {
-    // Spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     // `s` MUST outlive `stream`: the pipeline's producer thread is still
     // reading the folder until the stream is dropped, and `Scratch::drop`
     // removes the directory out from under it.
@@ -266,7 +264,6 @@ fn an_encrypted_verdict_without_aacs_state_is_rejudged_from_content() {
 // HP3: the `Url` arm reports read progress like every other arm (it used to pass no events).
 #[test]
 fn a_dir_url_mux_reports_read_progress_to_the_ctx() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let s = playable_bdmv("direvents", false);
     let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let seen = read.clone();

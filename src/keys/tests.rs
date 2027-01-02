@@ -1109,7 +1109,6 @@ fn drain_keyed_image<S: SectorSource + Send + 'static>(
     set: &KeyRing,
 ) -> std::io::Result<()> {
     use packetizer::FrameSource;
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let policy = crate::sector::read_stage::ReadPolicy::Image { batch: 30 };
     let ctx = crate::ctx::Ctx::default();
     let mut stream =
@@ -2462,7 +2461,6 @@ fn extract_tree_blanks_a_file_no_key_opens() {
 /// mux.
 #[test]
 fn resolve_retains_no_source_and_nothing_asks_after() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let fx = fixture(
         &[stream(1, 10, Some(K1)), stream(2, 10, Some(K2))],
         2,
@@ -2549,7 +2547,6 @@ fn scannable_image() -> (EncryptedBdImage, Disc) {
 /// gated by `check_decryptable`; with no set it refuses E7022.
 #[test]
 fn iso_input_reads_through_the_key_set() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let (img, disc) = scannable_image();
     let calls = Calls::default();
     let f = factory(&[Spec::keydb(&[K1], &calls)]);
@@ -2671,7 +2668,6 @@ fn live_stream_stops_on_an_unkeyed_piece_without_recovery() {
         let (fx, set, src) = lazy_b(&[K1]);
         let recovery = Arc::new(Mutex::new(0u32));
         let reader = RecoveryCount(src, recovery.clone());
-        let _serial = crate::sector::prefetched::holder_test_lock();
         let policy = crate::sector::read_stage::ReadPolicy::Live {
             batch: 30,
             skip_errors: skip,
@@ -2789,7 +2785,6 @@ fn keyless_set_over_overlapping_extents_stops_e7022() {
     let set = KeyRing::keyless_for(&title, ContentFormat::BdTs);
     for skip in [false, true] {
         let recovery = Arc::new(Mutex::new(0u32));
-        let _serial = crate::sector::prefetched::holder_test_lock();
         let policy = crate::sector::read_stage::ReadPolicy::Live {
             batch: 3,
             skip_errors: skip,

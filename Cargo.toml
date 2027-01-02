@@ -32,16 +32,17 @@ test-util = [
 ]
 
 [dependencies]
-# The crates of freemkv/libfreemkv, by their library names.
-aacs = { package = "freemkv-aacs", version = "0.1" }
-css = { package = "freemkv-css", version = "0.1" }
-drive = { package = "freemkv-drive", version = "0.1", features = ["crossbeam-channel"] }
-mkv = { package = "freemkv-mkv", version = "0.1" }
-mp4 = { package = "freemkv-mp4", version = "0.1" }
-mpeg = { package = "freemkv-mpeg", version = "0.1" }
-packetizer = { package = "freemkv-packetizer", version = "0.1" }
-titles = { package = "freemkv-titles", version = "0.1" }
-udf = { package = "freemkv-udf", version = "0.1" }
+# The crates of freemkv/libfreemkv, by their library names. They get the version of the release
+# when libfreemkv is only a workspace; until then it is 0.1.
+aacs = { package = "freemkv-aacs", version = ">=0.1, <2" }
+css = { package = "freemkv-css", version = ">=0.1, <2" }
+drive = { package = "freemkv-drive", version = ">=0.1, <2", features = ["crossbeam-channel"] }
+mkv = { package = "freemkv-mkv", version = ">=0.1, <2" }
+mp4 = { package = "freemkv-mp4", version = ">=0.1, <2" }
+mpeg = { package = "freemkv-mpeg", version = ">=0.1, <2" }
+packetizer = { package = "freemkv-packetizer", version = ">=0.1, <2" }
+titles = { package = "freemkv-titles", version = ">=0.1, <2" }
+udf = { package = "freemkv-udf", version = ">=0.1, <2" }
 freemkv-keysources = "1.8"
 freemkv-unlock = "1.8"
 anyhow = "1"
@@ -69,6 +70,8 @@ ureq = "3"
 libc = "0.2"
 
 [dev-dependencies]
+# The known-answer tests check the ciphers against plain AES.
+aes = "0.9"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 tempfile = "3"
 # The app's allocator, so that the benches measure what it does. Never a dependency of the library.
@@ -91,6 +94,11 @@ harness = false
 
 [[bench]]
 name = "scan"
+harness = false
+
+# Needs a drive: what one read of it costs.
+[[bench]]
+name = "sgio_read"
 harness = false
 
 [profile.release]

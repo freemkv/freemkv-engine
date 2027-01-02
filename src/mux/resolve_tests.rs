@@ -577,8 +577,6 @@ fn audio_pes(es: &[u8]) -> Vec<u8> {
 // Empty extents -> clean immediate EOF, no panic/hang.
 #[test]
 fn build_iso_pipeline_empty_extents_clean_eof() {
-    // Spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let title = aac_audio_title(0x1100); // extents empty by default
     let mut stream = build_iso_pipeline(
         MemSource { data: Vec::new() },
@@ -603,8 +601,6 @@ fn build_iso_pipeline_empty_extents_clean_eof() {
 // then clean EOF.
 #[test]
 fn build_iso_pipeline_delivers_one_frame_then_eof() {
-    // Spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let es = [0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22];
     let pes = audio_pes(&es);
     let pkt = bdts_data_packet(0x1100, true, &pes);
@@ -664,8 +660,6 @@ fn build_iso_pipeline_delivers_one_frame_then_eof() {
 // a frame from the excluded PID.
 #[test]
 fn build_iso_pipeline_pruned_title_drops_unselected_pid_frames() {
-    // Spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     use crate::disc::{AudioStream, Codec, Stream};
     use crate::mux::select::{PidFilter, StreamSelection};
 
@@ -735,8 +729,6 @@ fn build_iso_pipeline_pruned_title_drops_unselected_pid_frames() {
 /// would spin the producer forever). Surfaced as an io error, not a hang.
 #[test]
 fn build_iso_pipeline_zero_batch_rejected() {
-    // Spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let title = aac_audio_title(0x1100);
     let res = build_iso_pipeline(
         MemSource { data: Vec::new() },
@@ -754,8 +746,6 @@ fn build_iso_pipeline_zero_batch_rejected() {
 // scrambled-uncrackable must HARD-FAIL, never mux garbage.
 #[test]
 fn build_iso_pipeline_dvd_none_keys_scrambled_hard_fails() {
-    // Spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     // CSS-scrambled, crib-less (uncrackable) MPEG-PS sectors, enough to be no stray bits.
     let key = [0x11u8, 0x22, 0x33, 0x44, 0x55];
     let mut sec = vec![0u8; 2048];
@@ -835,8 +825,6 @@ fn an_empty_mp4_input_path_is_refused() {
 #[test]
 fn an_m2ts_header_over_one_mib_opens() {
     use crate::mux::meta::{M2tsMeta, write_header};
-    // Spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let mut title = aac_audio_title(0x1100);
     title.chapters = (0..4096u32)
         .map(|i| crate::disc::Chapter {
@@ -863,8 +851,6 @@ fn an_m2ts_header_over_one_mib_opens() {
 #[test]
 fn a_cut_off_m2ts_header_is_no_metadata() {
     use crate::mux::meta::{M2tsMeta, write_header};
-    // Spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let mut header = Vec::new();
     write_header(&mut header, &M2tsMeta::from_title(&aac_audio_title(0x1100))).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -911,8 +897,6 @@ impl SectorSource for SealedPack {
 // The diagnostics-only probe reads the sectors the mux then reads and counts.
 #[test]
 fn the_ac3_probe_does_not_count_what_the_mux_counts() {
-    // Spawns the prefetch producer, a Drive holder.
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let lost = || {
         let ctx = crate::ctx::Ctx::default();
         let policy = crate::sector::read_stage::ReadPolicy::Image { batch: 64 };

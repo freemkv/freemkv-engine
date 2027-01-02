@@ -1,7 +1,5 @@
 //! A frame header's length is the sender's claim, not a size to allocate.
 
-#![cfg(feature = "rip")]
-
 #[allow(dead_code)]
 #[path = "../benches/common/alloc.rs"]
 mod alloc;

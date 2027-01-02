@@ -447,6 +447,11 @@ fn no_raw_halt_loads_in_production() {
             "from_arc bridge: the front end's flag as a token",
         ),
         (
+            "src/keys/rip.rs",
+            "drive_credentials_with",
+            "keysources takes the bare flag",
+        ),
+        (
             "src/plan.rs",
             "with_run_halt",
             "from_arc bridge: the watcher's flag as the run's token",
@@ -522,6 +527,17 @@ fn no_is_finished_spins_outside_halt() {
         ),
     ];
     check("is_finished (use halt::join_within)", hits, ALLOW);
+}
+
+/// `StallTimer::idle_only` is for the launch probe of the app alone; every other timer is plain.
+#[test]
+fn idle_only_is_not_constructed_here() {
+    let srcs = production();
+    let hits = srcs
+        .iter()
+        .flat_map(|s| s.hits("idle_only").into_iter().map(move |i| (s, i)))
+        .collect();
+    check("idle_only (the app's launch probe alone)", hits, &[]);
 }
 
 // The `#[allow]` / `#[expect]` sites present when ST-X2 landed, per (file, attribute):

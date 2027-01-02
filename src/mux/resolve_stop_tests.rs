@@ -76,7 +76,6 @@ impl SectorSource for StallsInPrefetch {
 // within a wait slice instead of waiting on the stalled source.
 #[test]
 fn stop_reaches_a_dir_pipeline_blocked_in_a_read() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let s = crate::dirimage::tests::playable_bdmv("stopblocked", false);
     let (src, entered_rx, release_tx) = StallsInPrefetch::new(s.path());
     let ctx = crate::ctx::Ctx::default();

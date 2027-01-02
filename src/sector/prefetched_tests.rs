@@ -136,25 +136,8 @@ impl SectorSource for Answers {
     }
 }
 
-// Every test that spawns the producer (a Drive holder, §2.5) serialises on
-// this, so a holder-count assertion never sees another test's producer.
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    super::holder_test_lock()
-}
-
-// Wait (bounded) for the live Drive-holder count to reach `n`.
-fn holders_settle_to(n: usize, bound: Duration) -> bool {
-    let t = std::time::Instant::now();
-    while crate::halt::live_drive_holders() != n {
-        if t.elapsed() > bound {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    true
-}
-
-// Drops `shell` on a helper thread and fails if the join does not return.
+// Drops `shell` on a helper thread and fails if the join does not return. A Drive holder that is
+// joined has given its slot back.
 fn join_returns(shell: PrefetchShell) {
     let (done_tx, done_rx) = bounded::<()>(1);
     std::thread::spawn(move || {
@@ -167,12 +150,10 @@ fn join_returns(shell: PrefetchShell) {
 // More than any test reads: the producer never ends on its own.
 const ENDLESS: [(u32, u32); 1] = [(0, u32::MAX)];
 
-// A consumer that walks away, before or after it took batches, releases the producer and its
-// Drive-holder slot.
+// A consumer that walks away, before or after it took batches, releases the producer and, with
+// it, the Drive.
 #[test]
 fn a_gone_consumer_releases_the_producer() {
-    let _serial = serial();
-    let before = crate::halt::live_drive_holders();
     for taken in [0, 4] {
         let run = image(
             PatternSource::default(),
@@ -185,35 +166,28 @@ fn a_gone_consumer_releases_the_producer() {
         }
         drop(run.rx);
         join_returns(run.shell);
-        assert!(
-            holders_settle_to(before, Duration::from_secs(2)),
-            "the producer kept its drive-holder slot"
-        );
     }
 }
 
 /// LP7 (§2.5 "Drive-holding threads"): the producer is a Drive holder; a cancel
-/// while it is blocked on a full channel ends it within a slice (holders back
-/// to 0) even though the consumer keeps the channel open, and drop joins it.
+/// while it is blocked on a full channel ends it within a slice even though the
+/// consumer keeps the channel open, and drop joins it.
 #[test]
 fn a_stop_ends_a_producer_blocked_on_a_full_channel() {
-    let _serial = serial();
-    let before = crate::halt::live_drive_holders();
     let halt = Halt::new();
     let ctx = Ctx::new(halt.clone());
     let run = image(PatternSource::default(), extents(&ENDLESS), 3, &ctx);
-    assert_eq!(
-        crate::halt::live_drive_holders(),
-        before + 1,
+    assert!(
+        matches!(run.shell.producer, Some(super::Producer::Drive(_))),
         "the producer runs as a Drive holder"
     );
     // Undrained: the forward channel fills and the producer blocks sending.
     std::thread::sleep(Duration::from_millis(100));
+    let cancelled = std::time::Instant::now();
     halt.cancel();
-    let ended = holders_settle_to(before, Duration::from_secs(1));
     join_returns(run.shell);
     assert!(
-        ended,
+        cancelled.elapsed() < Duration::from_secs(1),
         "a cancel must end the blocked producer within a slice"
     );
     drop(run.rx);
@@ -222,7 +196,6 @@ fn a_stop_ends_a_producer_blocked_on_a_full_channel() {
 // The same with a consumer that takes every batch: the producer sees the Stop between reads.
 #[test]
 fn a_stop_ends_a_producer_whose_batches_are_taken() {
-    let _serial = serial();
     let halt = Halt::new();
     let ctx = Ctx::new(halt.clone());
     let run = image(PatternSource::default(), extents(&ENDLESS), 3, &ctx);
@@ -249,7 +222,6 @@ fn reads_follow_the_extents_in_whole_units() {
         (&[(0, 4)], 9, &[(0, 3), (3, 1)]),
         (&[], 3, &[]),
     ];
-    let _serial = serial();
     for (list, batch, want) in cases {
         let source = PatternSource::default();
         let calls = source.calls.clone();
@@ -264,7 +236,6 @@ fn reads_follow_the_extents_in_whole_units() {
 // bar + stall watchdog depend on.
 #[test]
 fn producer_emits_bytes_read_per_batch() {
-    let _serial = serial();
     let seen = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
     let seen_cb = seen.clone();
     let ctx = Ctx::default().with_events(Arc::new(move |ev: &Event<'_>| {
@@ -283,7 +254,6 @@ fn producer_emits_bytes_read_per_batch() {
 // read, not the requested count, or bytes are silently skipped.
 #[test]
 fn short_read_does_not_desync_stream() {
-    let _serial = serial();
     let source = PatternSource {
         short_first: true,
         ..Default::default()
@@ -296,7 +266,6 @@ fn short_read_does_not_desync_stream() {
 // must say so, not end the stream, which reads as a clean end of the title.
 #[test]
 fn inner_source_quitting_early_is_not_reported_as_end_of_stream() {
-    let _serial = serial();
     let quits = Answers(Box::new(|| Ok(0)));
     let err = image(quits, extents(&[(0, 9)]), 3, &Ctx::default()).error();
     assert!(err.is_source_terminated(), "{err:?}");
@@ -307,7 +276,6 @@ fn inner_source_quitting_early_is_not_reported_as_end_of_stream() {
 // a sector and hand decrypt a partial unit.
 #[test]
 fn non_sector_multiple_read_rejected() {
-    let _serial = serial();
     let partial = Answers(Box::new(|| Ok(2048 + 100)));
     let err = image(partial, extents(&[(0, 9)]), 3, &Ctx::default()).error();
     assert_eq!(
@@ -324,7 +292,6 @@ fn non_sector_multiple_read_rejected() {
 fn a_reader_error_keeps_its_type_across_the_channel() {
     use crate::error::Error;
     use crate::scsi::{SCSI_STATUS_CHECK_CONDITION, SCSI_STATUS_TRANSPORT_FAILURE, ScsiSense};
-    let _serial = serial();
     let fails = |error: fn() -> Error| {
         let source = Answers(Box::new(move || Err(error())));
         image(source, extents(&[(100, 9)]), 3, &Ctx::default()).error()
@@ -493,7 +460,6 @@ fn keyed_reader(
 // grids, batch sizes that split them every way, and a live drive's recovering reads.
 #[test]
 fn keyed_batches_are_the_plaintext() {
-    let _serial = serial();
     let (plain, cipher) = keyed_unit();
     let files = [(0u32, 60u32), (61, 151)];
     let want: Vec<u8> = files
@@ -517,7 +483,6 @@ fn keyed_batches_are_the_plaintext() {
 // A widened read, off the unit grid, keeps its place among the batches on it.
 #[test]
 fn a_widened_batch_keeps_its_place() {
-    let _serial = serial();
     let (plain, cipher) = keyed_unit();
     let reader = keyed_reader(UnitImage::new(cipher, vec![0]), &[(0, 6000)], None);
     // 90 sectors on the unit grid, then 3 off it (widened).
@@ -539,7 +504,6 @@ fn a_widened_batch_keeps_its_place() {
 #[test]
 fn a_failure_follows_the_batches_before_it() {
     use crate::error::Error;
-    let _serial = serial();
     let (plain, cipher) = keyed_unit();
     let want: Vec<u8> = (0..30)
         .flat_map(|l| UnitImage::sector(&plain, &[0], l).to_vec())

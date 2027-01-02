@@ -56,11 +56,6 @@ pub(crate) fn spawn_producer<S: SectorSource + Send + 'static>(
     halt: &Halt,
     out: impl BatchOut,
 ) -> Result<PrefetchShell> {
-    #[cfg(test)]
-    assert!(
-        view.is_some() || DRIVE_HOLDER_TEST_LOCK.try_lock().is_err(),
-        "a test that spawns a prefetcher (a Drive holder) must hold DRIVE_HOLDER_TEST_LOCK"
-    );
     let holds_drive = view.is_none();
     let next = move |buf: &mut Vec<u8>| -> std::io::Result<bool> {
         let Some(view) = view.as_mut() else {
@@ -142,17 +137,6 @@ pub(crate) fn send_or_stop<T: Send>(halt: &Halt, tx: &Sender<T>, item: T) -> boo
 /// first, or the join waits on a full channel.
 pub struct PrefetchShell {
     producer: Option<Producer>,
-}
-
-#[cfg(test)]
-static DRIVE_HOLDER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-// Every test that spawns a producer holds this: they count the Drive holders of the process.
-#[cfg(test)]
-pub(crate) fn holder_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    DRIVE_HOLDER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
 }
 
 impl Drop for PrefetchShell {

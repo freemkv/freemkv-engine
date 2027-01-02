@@ -1,7 +1,5 @@
 //! An MP4's tables are the file's claim, not a size to allocate.
 
-#![cfg(feature = "rip")]
-
 #[allow(dead_code)]
 #[path = "../benches/common/alloc.rs"]
 mod alloc;

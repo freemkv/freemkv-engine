@@ -112,7 +112,6 @@ fn keys(s: &mut DiscSession, kdb: &[[u8; 16]]) -> crate::error::Result<KeyRing> 
 
 #[test]
 fn parity_live_bd_session() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let (img, clip) = disc_image();
     let mut g = golden("parity_live_bd_session");
     let halt = Halt::new();
@@ -152,7 +151,6 @@ fn parity_live_bd_session() {
 // proven on arrival while the live mux reads it.
 #[test]
 fn parity_live_bd_lazy_piece() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let (img, clip) = disc_image();
     let mut g = golden("parity_live_bd_lazy_piece");
     let halt = Halt::new();
@@ -185,7 +183,6 @@ fn parity_live_bd_lazy_piece() {
 // Media errors inside the clip: strict ends the mux, skip zero-fills and counts.
 #[test]
 fn parity_live_bd_bad_sectors() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let (img, clip) = disc_image();
     let mut g = golden("parity_live_bd_bad_sectors");
     let (start, _) = img.files[3];
@@ -206,7 +203,6 @@ fn parity_live_bd_bad_sectors() {
 // A Stop raised by the first read of the clip: the mux ends not-completed, never an error.
 #[test]
 fn parity_live_bd_stop_mid_read() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
     let (img, clip) = disc_image();
     let mut g = golden("parity_live_bd_stop_mid_read");
     let (start, _) = img.files[3];
