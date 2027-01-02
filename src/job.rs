@@ -1,25 +1,11 @@
 //! What to rip, and how — the front-end's request to the engine.
 //!
 //! A [`Job`] is pure data: a front-end builds one from CLI args, a web POST, or
-//! GUI selections, hands it to [`crate::preflight()`] to check it, then to
-//! [`crate::multipass_rip`] or [`crate::recover_to_iso`] to execute it. It carries no I/O
+//! GUI selections, and hands it to [`crate::preflight()`] to ask whether it can
+//! run. The run itself takes a [`crate::Plan`]. A job carries no I/O
 //! handles and no callbacks — those arrive separately as the [`crate::Sink`].
 
 use crate::streams::SubtitleFilter;
-
-/// Which recovery strategy the rip uses.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RipMode {
-    /// One pass, no retries (`rip_mode = "single"`). [`crate::recover_to_iso`] stops at the
-    /// first read error.
-    #[default]
-    Single,
-    /// Sweep, then patch passes, over an ISO intermediate (`rip_mode = "multi"`).
-    /// [`crate::recover_to_iso`] runs one step a call (the sweep, or a patch pass on a re-run)
-    /// with no loss check. [`crate::multipass_rip`] runs them all and the abort-on-loss check,
-    /// by `MultipassOpts::max_passes`, whatever this mode says.
-    Multi,
-}
 
 /// Which titles to rip. Mirrors the desktop-UI "Select: [Main movie ▾]"
 /// control and the CLI's title-filter flags.
@@ -52,8 +38,6 @@ pub struct Job {
     pub dest: String,
     /// Which titles to include.
     pub selection: Selection,
-    /// Recovery strategy.
-    pub mode: RipMode,
     /// Skip decryption and write ciphertext through (forensic / raw backup).
     pub raw: bool,
     /// Which audio + subtitle streams to keep in each ripped title (video is
@@ -112,13 +96,12 @@ pub enum StreamFilter {
 }
 
 impl Job {
-    /// A minimal single-pass job: main movie, decrypt on.
+    /// A minimal job: main movie, decrypt on.
     pub fn new(source: impl Into<String>, dest: impl Into<String>) -> Self {
         Job {
             source: source.into(),
             dest: dest.into(),
             selection: Selection::default(),
-            mode: RipMode::default(),
             raw: false,
             streams: StreamChoice::default(),
             keys: None,
@@ -128,12 +111,6 @@ impl Job {
     /// Builder: the rip's up-front key set, read by every decrypting pass and gate.
     pub fn with_keys(mut self, keys: libfreemkv::keys::KeyRing) -> Self {
         self.keys = Some(keys);
-        self
-    }
-
-    /// Builder: set the recovery mode.
-    pub fn with_mode(mut self, mode: RipMode) -> Self {
-        self.mode = mode;
         self
     }
 

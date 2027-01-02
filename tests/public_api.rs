@@ -2,24 +2,10 @@
 //!
 //! A `pub` type inside a private module that is not re-exported can be bound by
 //! inference but can never be written in a signature, a struct field, or a
-//! turbofish. `RipMode` was the sharp case: `RipMode::Multi` was unreachable
-//! through the public API before its re-export.
+//! turbofish.
 //!
 //! These are compile-time assertions — if an export is dropped this file stops
 //! compiling, which a doc test or a runtime check could not catch.
-
-/// The multipass mode selector, and the builder that takes it.
-#[test]
-fn rip_mode_is_nameable_and_settable() {
-    let mode: freemkv_engine::RipMode = freemkv_engine::RipMode::Multi;
-    let job = freemkv_engine::Job::new("iso://in.iso", "mkv://out.mkv").with_mode(mode);
-    assert!(matches!(job.mode, freemkv_engine::RipMode::Multi));
-
-    // The field is settable directly too — the other half of the API.
-    let mut j2 = freemkv_engine::Job::new("iso://in.iso", "mkv://out.mkv");
-    j2.mode = freemkv_engine::RipMode::Single;
-    assert!(matches!(j2.mode, freemkv_engine::RipMode::Single));
-}
 
 /// Types returned by exported functions must be nameable, or a front-end
 /// cannot store the value it was just handed.
@@ -137,19 +123,19 @@ fn forced_subtitle_selection_is_nameable_and_constructible() {
 #[test]
 fn sweep_and_patch_options_are_default() {
     fn _is_default<T: Default>() {}
-    _is_default::<freemkv_engine::SweepOptions<'static>>();
-    _is_default::<freemkv_engine::PatchOptions<'static>>();
+    _is_default::<freemkv_engine::test_api::SweepOptions<'static>>();
+    _is_default::<freemkv_engine::test_api::PatchOptions<'static>>();
 
     // The §12.1 raw-sweep shape, minus `keys` (a KU-E1 field): a default names
     // nothing to decrypt, resume, or persist. Keys are memory only (§2.1). The
     // Default itself is asserted: no field is set by hand before checking it.
-    let s = freemkv_engine::SweepOptions::default();
+    let s = freemkv_engine::test_api::SweepOptions::default();
     assert!(!s.decrypt && !s.resume && !s.skip_on_error);
     assert!(s.batch_sectors.is_none());
     assert!(s.progress.is_none() && s.halt.is_none());
     assert!(s.keys.is_none());
 
-    let p = freemkv_engine::PatchOptions::default();
+    let p = freemkv_engine::test_api::PatchOptions::default();
     assert!(!p.decrypt && !p.full_recovery && !p.reverse);
     assert!(p.block_sectors.is_none() && p.wedged_threshold == 0);
     assert!(p.progress.is_none() && p.halt.is_none() && p.keys.is_none());
@@ -258,8 +244,10 @@ fn selection_resolvers_return_the_review() {
 /// end copying the dependency block builds the APIs the guide documents.
 #[test]
 fn docs_pin_the_current_release_line() {
-    let version = env!("CARGO_PKG_VERSION");
-    let line = version.rsplit_once('.').unwrap().0;
+    // The top entry: the release being prepared, whose version the release bump sets later.
+    let changelog = include_str!("../CHANGELOG.md");
+    let version = changelog.split_once("\n## [").unwrap().1;
+    let (line, _) = version.split_once(']').unwrap().0.rsplit_once('.').unwrap();
     let guide = include_str!("../USING_THE_ENGINE.md");
     for dep in ["freemkv-engine", "libfreemkv"] {
         assert!(
@@ -280,7 +268,7 @@ fn docs_pin_the_current_release_line() {
             "a tag on the release line"
         );
     }
-    for stale in ["= \"1.7\"", "v1.7.7"] {
+    for stale in ["= \"1.8\"", "v1.8."] {
         assert!(!guide.contains(stale), "{stale}");
     }
     let policy = include_str!("../SECURITY.md");

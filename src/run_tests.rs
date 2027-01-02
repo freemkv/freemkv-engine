@@ -1,4 +1,6 @@
 use super::*;
+use crate::Job;
+use crate::test_fixtures::run_image;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // A synthetic all-zero SectorSource (hard rule #2: no live drive). Reports a
@@ -41,16 +43,12 @@ fn the_zero_reader_returns_a_byte_count_like_the_trait_says() {
     );
 }
 
-// Counts progress ticks and log lines so a test can assert the bridge fired.
+// Counts progress ticks so a test can assert the bridge fired.
 #[derive(Default)]
 struct CountingSink {
     ticks: AtomicUsize,
-    logs: AtomicUsize,
 }
 impl Sink for CountingSink {
-    fn log(&self, _l: Level, _m: &str) {
-        self.logs.fetch_add(1, Ordering::Relaxed);
-    }
     fn progress(&self, _p: &Progress) {
         self.ticks.fetch_add(1, Ordering::Relaxed);
     }
@@ -76,7 +74,7 @@ fn single_pass_recovers_a_clean_synthetic_disc_to_iso() {
     let sink = CountingSink::default();
     let job = Job::new("disc:///dev/null", iso.to_string_lossy());
 
-    let result = recover_to_iso(&disc, &mut reader, &iso, &job, &sink)
+    let result = run_image(&disc, &mut reader, &iso, (&job, false), &sink)
         .expect("clean single-pass recovery should succeed");
 
     // The whole disc was readable → complete, all bytes good, nothing bad.
@@ -85,8 +83,10 @@ fn single_pass_recovers_a_clean_synthetic_disc_to_iso() {
     assert_eq!(result.bytes_unreadable, 0);
     assert!(result.complete);
     assert!(!result.halted);
-    // The engine logged the recovery start (the bridge/sink is wired).
-    assert!(sink.logs.load(Ordering::Relaxed) >= 1);
+    assert!(
+        sink.ticks.load(Ordering::Relaxed) >= 1,
+        "the bridge is wired"
+    );
 }
 
 // Exercises the WATCHER, not the check-before-starting: a sink that stays uncancelled for
@@ -144,7 +144,7 @@ fn cancel_via_sink_halts_recovery() {
     let disc = clean_disc(sectors);
     let mut reader = ZeroReader { capacity: sectors };
     let job = Job::new("disc:///dev/null", iso.to_string_lossy());
-    let r = recover_to_iso(&disc, &mut reader, &iso, &job, &CancelSink)
+    let r = run_image(&disc, &mut reader, &iso, (&job, false), &CancelSink)
         .expect("a cancelled rip halts, it does not error");
     // Assert the actual property: `is_ok()` alone passed even if
     // should_cancel was never consulted. NOT asserting byte counts —
@@ -369,7 +369,7 @@ fn a_cancel_raised_at_a_progress_tick_halts_before_the_next_tick() {
     let mut job = Job::new("disc:///dev/null", iso.to_string_lossy());
     job.raw = true;
     let sink = StopAtFirstTick::default();
-    let r = recover_to_iso(&disc, &mut reader, &iso, &job, &sink).unwrap();
+    let r = run_image(&disc, &mut reader, &iso, (&job, false), &sink).unwrap();
     assert!(r.halted, "the tick's Stop halts the rip");
     assert_eq!(
         sink.ticks.load(Ordering::SeqCst),
@@ -467,14 +467,13 @@ fn cancel_is_honoured_during_a_damage_cooldown() {
     let mut job = Job::new("disc:///dev/null", iso.to_string_lossy());
     // Multipass, so the sweep skips on error and reaches the cooldown
     // instead of aborting at the first failed read. Multipass implies raw.
-    job.mode = RipMode::Multi;
     job.raw = true;
 
     // ONE origin for the sink's cancel-delay and the measurement below.
     let sink = DelayedCancelSink {
         first_read: first_read.clone(),
     };
-    let r = recover_to_iso(&disc, &mut reader, &iso, &job, &sink)
+    let r = run_image(&disc, &mut reader, &iso, (&job, true), &sink)
         .expect("a cancelled rip halts, it does not error");
     let elapsed = first_read
         .get()
@@ -504,10 +503,15 @@ fn a_decrypting_multipass_job_runs() {
     let iso = dir.path().join("decrypted.iso");
     let disc = clean_disc(64);
     let mut reader = ZeroReader { capacity: 64 };
-    let mut job = Job::new("disc:///dev/null", iso.to_string_lossy());
-    job.mode = RipMode::Multi;
-    let r = recover_to_iso(&disc, &mut reader, &iso, &job, &CountingSink::default())
-        .expect("a decrypting multipass recovery is allowed");
+    let job = Job::new("disc:///dev/null", iso.to_string_lossy());
+    let r = run_image(
+        &disc,
+        &mut reader,
+        &iso,
+        (&job, true),
+        &CountingSink::default(),
+    )
+    .expect("a decrypting multipass recovery is allowed");
     assert!(r.complete, "{r:?}");
     assert_eq!(std::fs::metadata(&iso).unwrap().len(), 64 * 2048);
 }
@@ -526,51 +530,6 @@ fn a_small_helper_thread_is_named_and_joins_with_its_value() {
     });
     assert_eq!(got.0.as_deref(), Some("freemkv-test-helper"));
     assert_eq!(got.1, 7 * (64 << 10));
-}
-
-// `recover_to_iso` says a patch pass a transport fault ended: its damage is the drive's.
-#[test]
-fn a_recovery_ended_by_a_dead_drive_says_so() {
-    use crate::test_fixtures::{Answer, Calls, Damage, Drive, K1, bd_image, resolve};
-
-    #[derive(Default)]
-    struct Wedges {
-        events: AtomicUsize,
-        warnings: AtomicUsize,
-    }
-    impl Sink for Wedges {
-        fn log(&self, level: Level, msg: &str) {
-            if level == Level::Warn && msg.contains("stopped answering") {
-                self.warnings.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        fn event(&self, e: &crate::Event<'_>) {
-            use crate::{Event, RecoveryEvent};
-            if let Event::Recovery(RecoveryEvent::PassDone { wedged: true, .. }) = e {
-                self.events.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    let fx = bd_image(&[Some(K1)], 1);
-    let scope = libfreemkv::keys::KeyScope::WholeDisc;
-    let keys = resolve(&fx, scope, &[(Answer::Keydb, &[K1])], &Calls::default()).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let iso = dir.path().join("o.iso");
-    let (at, _) = fx.clip(0);
-    let mut drive = Drive::new(&fx.img.image);
-    let mut job = Job::new("disc://", iso.to_string_lossy()).with_keys(keys);
-    job.mode = RipMode::Multi;
-    for (damage, said) in [
-        (Damage::Range(at, at + 1), 0),
-        (Damage::Transport(at, at + 1), 1),
-    ] {
-        drive.set(damage);
-        let sink = Wedges::default();
-        recover_to_iso(&fx.disc, &mut drive, &iso, &job, &sink).expect("a pass");
-        assert_eq!(sink.events.load(Ordering::SeqCst), said);
-        assert_eq!(sink.warnings.load(Ordering::SeqCst), said);
-    }
 }
 
 // A pass between files runs far past an optical drive's rate, so its speed is shown; a

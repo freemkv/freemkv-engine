@@ -3,17 +3,13 @@ use super::*;
 #[test]
 fn defaults_are_the_common_case() {
     let j = Job::new("disc:///dev/sr0", "/out");
-    assert_eq!(j.mode, RipMode::Single);
     assert_eq!(j.selection, Selection::MainMovie);
     assert!(!j.raw);
 }
 
 #[test]
 fn builders_compose() {
-    let j = Job::new("iso://x.iso", "null://")
-        .with_mode(RipMode::Multi)
-        .with_selection(Selection::All);
-    assert_eq!(j.mode, RipMode::Multi);
+    let j = Job::new("iso://x.iso", "null://").with_selection(Selection::All);
     assert_eq!(j.selection, Selection::All);
     assert_eq!(j.source, "iso://x.iso");
     assert_eq!(j.dest, "null://");

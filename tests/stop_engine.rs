@@ -8,10 +8,8 @@ mod common;
 mod disc;
 
 use disc::blank_disc;
-use freemkv_engine::{
-    CopyOptions, Halt, Job, Mapfile, MultipassOpts, NoopSink, PatchOptions, RipMode, SectorStatus,
-    SweepOptions, mapfile_path_for,
-};
+use freemkv_engine::test_api::{CopyOptions, PatchOptions, SweepOptions};
+use freemkv_engine::{Halt, Job, Mapfile, MultipassOpts, NoopSink, SectorStatus, mapfile_path_for};
 use libfreemkv::error::{Error, Result};
 use libfreemkv::{Disc, DiscFormat, SectorSource};
 use std::sync::Arc;
@@ -132,7 +130,7 @@ fn default_copy_options_sleep_is_cancellable() {
     );
     let delay = Duration::from_millis(300);
     let stopper = cancel_later(&op, delay);
-    let out = freemkv_engine::copy_with(&op, &disc(64), &mut reader, &iso, &opts);
+    let out = freemkv_engine::test_api::copy_with(&op, &disc(64), &mut reader, &iso, &opts);
     let took = after_cancel(stopper, Instant::now());
     assert!(
         took < STOP_LATENCY,
@@ -380,7 +378,8 @@ fn sweep_stop_before_the_first_read() {
     let reads = reader.reads.clone();
     let op = Halt::new();
     op.cancel();
-    let out = freemkv_engine::sweep_with(&op, &disc(256), &mut reader, &iso, &skip_on_error());
+    let out =
+        freemkv_engine::test_api::sweep_with(&op, &disc(256), &mut reader, &iso, &skip_on_error());
     assert!(out.is_stopped(), "{out:?}");
     assert_eq!(reads.load(Ordering::SeqCst), 0, "no READ after a Stop");
     mapfile_is_sane(&iso, 256, 0..=0);
@@ -400,7 +399,8 @@ fn sweep_stop_mid_read() {
             after.store(true, Ordering::SeqCst);
         }
     });
-    let out = freemkv_engine::sweep_with(&op, &disc(4096), &mut reader, &iso, &skip_on_error());
+    let out =
+        freemkv_engine::test_api::sweep_with(&op, &disc(4096), &mut reader, &iso, &skip_on_error());
     assert!(out.is_stopped(), "{out:?}");
     assert_eq!(late.load(Ordering::SeqCst), 0, "a READ after the Stop");
     let r = out.value().expect("a sweep returns its partial result");
@@ -417,7 +417,8 @@ fn sweep_stop_during_the_error_pause() {
     let op = Halt::new();
     let delay = Duration::from_millis(300);
     let stopper = cancel_later(&op, delay);
-    let out = freemkv_engine::sweep_with(&op, &disc(256), &mut reader, &iso, &skip_on_error());
+    let out =
+        freemkv_engine::test_api::sweep_with(&op, &disc(256), &mut reader, &iso, &skip_on_error());
     let took = after_cancel(stopper, Instant::now());
     assert!(took < STOP_LATENCY, "{took:?}");
     assert!(out.is_stopped(), "{out:?}");
@@ -449,7 +450,8 @@ fn patch_stop_before_the_first_read() {
     let reads = reader.reads.clone();
     let op = Halt::new();
     op.cancel();
-    let out = freemkv_engine::patch_with(&op, &disc(256), &mut reader, &iso, &patch_opts());
+    let out =
+        freemkv_engine::test_api::patch_with(&op, &disc(256), &mut reader, &iso, &patch_opts());
     assert!(out.is_stopped(), "{out:?}");
     assert_eq!(reads.load(Ordering::SeqCst), 0, "no READ after a Stop");
     mapfile_is_sane(&iso, 256, 192..=192);
@@ -473,7 +475,8 @@ fn patch_stop_mid_read() {
     // Held across the pass, so the clock never counts the start of an OS helper.
     let _awake = freemkv_engine::KeepAwake::acquire();
     let t0 = Instant::now();
-    let out = freemkv_engine::patch_with(&op, &disc(256), &mut reader, &iso, &patch_opts());
+    let out =
+        freemkv_engine::test_api::patch_with(&op, &disc(256), &mut reader, &iso, &patch_opts());
     assert!(t0.elapsed() < STOP_LATENCY, "{:?}", t0.elapsed());
     assert!(out.is_stopped(), "{out:?}");
     assert_eq!(late.load(Ordering::SeqCst), 0, "a READ after the Stop");
@@ -500,7 +503,7 @@ fn copy_stop_mid_read_on_the_patch_dispatch() {
         multipass: true,
         ..Default::default()
     };
-    let out = freemkv_engine::copy_with(&op, &disc(256), &mut reader, &iso, &opts);
+    let out = freemkv_engine::test_api::copy_with(&op, &disc(256), &mut reader, &iso, &opts);
     assert!(out.is_stopped(), "{out:?}");
     assert_eq!(late.load(Ordering::SeqCst), 0, "a READ after the Stop");
     assert!(out.value().unwrap().halted);
@@ -526,7 +529,6 @@ fn multipass_stop_between_passes() {
         }
     });
     let job = Job {
-        mode: RipMode::Multi,
         raw: true,
         ..Job::new("iso://d.iso", "d.iso")
     };
@@ -536,7 +538,7 @@ fn multipass_stop_between_passes() {
         is_iso_output: true,
         ..Default::default()
     };
-    let out = freemkv_engine::multipass_rip_with(
+    let out = freemkv_engine::test_api::multipass_rip_with(
         &op,
         &disc(CAP),
         &mut reader,
@@ -567,7 +569,7 @@ fn remux_iso_signature_is_stable() {
     let legacy: fn(&RemuxJob, &KeyParams, &dyn Sink) -> std::io::Result<RemuxReport> =
         freemkv_engine::remux_iso;
     let with: fn(&RemuxJob, &KeyParams, &dyn Sink, &Halt) -> std::io::Result<RemuxReport> =
-        freemkv_engine::remux_iso_with;
+        freemkv_engine::test_api::remux_iso_with;
     let _ = (legacy, with);
 }
 
@@ -585,7 +587,8 @@ fn patch_stop_during_the_error_pause() {
     let op = Halt::new();
     let delay = Duration::from_millis(300);
     let stopper = cancel_later(&op, delay);
-    let out = freemkv_engine::patch_with(&op, &disc(256), &mut reader, &iso, &patch_opts());
+    let out =
+        freemkv_engine::test_api::patch_with(&op, &disc(256), &mut reader, &iso, &patch_opts());
     let took = after_cancel(stopper, Instant::now());
     assert!(took < STOP_LATENCY, "{took:?}");
     assert!(out.is_stopped(), "{out:?}");
@@ -613,7 +616,7 @@ fn patch_latch_is_exempt() {
     // Held across the pass, so the clock never counts the start of an OS helper.
     let _awake = freemkv_engine::KeepAwake::acquire();
     let t0 = Instant::now();
-    let out = freemkv_engine::patch_with(&op, &disc(256), &mut reader, &iso, &opts);
+    let out = freemkv_engine::test_api::patch_with(&op, &disc(256), &mut reader, &iso, &opts);
     assert!(t0.elapsed() < STOP_LATENCY, "{:?}", t0.elapsed());
     assert!(!op.is_cancelled());
     let r = out.value().expect("an artifact result, not an error");

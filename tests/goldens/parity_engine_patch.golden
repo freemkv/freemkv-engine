@@ -1,8 +1,8 @@
 decrypt sweep = CopyResult { bytes_total: 8546304, bytes_good: 8546304, bytes_unreadable: 0, bytes_pending: 0, recovered_this_pass: 0, complete: true, halted: false }
 decrypt damaged map = MapStats { bytes_total: 8546304, bytes_good: 8534016, bytes_unreadable: 0, bytes_pending: 12288, bytes_nontried: 0, bytes_retryable: 12288, num_bad_ranges: 0 }
-decrypt patch = PatchOutcome { bytes_total: 8546304, bytes_good: 8546304, bytes_unreadable: 0, bytes_pending: 0, bytes_recovered_this_pass: 12288, halted: false, wedged_exit: false, wedged_threshold: 50 }
+decrypt patch = PatchOutcome { bytes_total: 8546304, bytes_good: 8546304, bytes_unreadable: 0, bytes_pending: 0, bytes_recovered_this_pass: 12288, halted: false, wedged_exit: false }
 decrypt iso = 8546304 bytes sha256:4d92215dd51608acbb1bdf3400231f0c
 raw sweep = CopyResult { bytes_total: 8546304, bytes_good: 8546304, bytes_unreadable: 0, bytes_pending: 0, recovered_this_pass: 0, complete: true, halted: false }
 raw damaged map = MapStats { bytes_total: 8546304, bytes_good: 8534016, bytes_unreadable: 0, bytes_pending: 12288, bytes_nontried: 0, bytes_retryable: 12288, num_bad_ranges: 0 }
-raw patch = PatchOutcome { bytes_total: 8546304, bytes_good: 8546304, bytes_unreadable: 0, bytes_pending: 0, bytes_recovered_this_pass: 12288, halted: false, wedged_exit: false, wedged_threshold: 50 }
+raw patch = PatchOutcome { bytes_total: 8546304, bytes_good: 8546304, bytes_unreadable: 0, bytes_pending: 0, bytes_recovered_this_pass: 12288, halted: false, wedged_exit: false }
 raw iso = 8546304 bytes sha256:5c41d6f11fc18e6c3548f0d1f97ad56b

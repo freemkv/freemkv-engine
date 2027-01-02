@@ -720,7 +720,7 @@ impl Mapfile {
     /// The mode recorded for the image: `Some(true)` raw, as on the disc (encrypted only if the
     /// disc is), `Some(false)` written by a decrypting run, `None` not recorded; take that for
     /// neither. Not proof for every sector: a sweep that resumes an image with no recorded mode
-    /// records its own, whatever is already there, and [`crate::patch`] never changes it (it
+    /// records its own, whatever is already there, and a patch pass never changes it (it
     /// refuses the other mode on an encrypted disc). Nor does it say which disc this is, or that
     /// the image exists or is complete: see [`Self::disc_hash`], [`Self::stats`] and [`Self::scope`].
     pub fn is_raw(&self) -> Option<bool> {

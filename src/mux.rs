@@ -212,7 +212,7 @@ where
 /// A title's failure as [`run_titles_with`] decides on it: the policy class and the error.
 #[derive(Debug)]
 pub struct TitleError {
-    /// How the loop's policy ([`decide_title`]) classifies the failure.
+    /// How the loop's policy (`decide_title`) classifies the failure.
     pub result: TitleResult,
     /// The error the title failed with, as a front end renders it.
     pub error: std::io::Error,
@@ -620,7 +620,7 @@ pub fn open_scan(
 /// [`open_scan`] under an open's token (stop design v5 §4.3, "The open token"): `halt`
 /// ends the bring-up and the scan `Halted`, and the drive bumps `progress` per CDB and
 /// holds it `busy()` while one is in flight (T29). A Stop leaves the tray unlocked.
-pub fn open_scan_with(
+pub(crate) fn open_scan_with(
     target: libfreemkv::DeviceTarget,
     credentials: Option<libfreemkv::DriveCredentials>,
     raw_copy: bool,
@@ -630,7 +630,7 @@ pub fn open_scan_with(
     open_scan_spec(target, build_keyspec(credentials), raw_copy, halt, progress)
 }
 
-/// [`open_scan_with`] taking the configured key sources ([`crate::key_sources`]) instead of
+/// [`open_scan`] taking the configured key sources ([`crate::key_sources`]) instead of
 /// certificates already read: the scan of an AACS disc asks them for host certificates, in
 /// order and under `halt`, when no other unlocker opened the drive. The session keeps them for
 /// a later scan. No key is looked up here.

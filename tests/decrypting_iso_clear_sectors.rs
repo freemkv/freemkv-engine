@@ -10,7 +10,8 @@
 mod disc;
 
 use disc::blank_disc;
-use freemkv_engine::{CopyOptions, Job, Level, Mapfile, MultipassOpts, SectorStatus, SweepOptions};
+use freemkv_engine::test_api::{CopyOptions, SweepOptions};
+use freemkv_engine::{Job, Level, Mapfile, MultipassOpts, SectorStatus};
 use libfreemkv::aacs::types::UnitKey;
 use libfreemkv::error::Error;
 use libfreemkv::keys::{KeyRing, KeyScope};
@@ -352,8 +353,8 @@ fn sweep_to(
     libfreemkv::error::Result<freemkv_engine::CopyResult>,
 ) {
     let iso = dir.path().join("out.iso");
-    let r =
-        keyed(disc, reader).and_then(|k| freemkv_engine::sweep(disc, reader, &iso, &sweep_opts(k)));
+    let r = keyed(disc, reader)
+        .and_then(|k| freemkv_engine::test_api::sweep(disc, reader, &iso, &sweep_opts(k)));
     (iso, r)
 }
 
@@ -499,17 +500,17 @@ fn run_passes(
             skip_on_error,
             ..sweep_opts(keys.clone())
         };
-        let r = freemkv_engine::sweep(d, &mut MemDisc::new(source), &iso, &opts);
+        let r = freemkv_engine::test_api::sweep(d, &mut MemDisc::new(source), &iso, &opts);
         out.push((iso, r));
     }
     let iso = tmp.path().join("copy.iso");
-    let opts = freemkv_engine::CopyOptions {
+    let opts = freemkv_engine::test_api::CopyOptions {
         decrypt: true,
         multipass: true,
         keys,
         ..Default::default()
     };
-    let r = freemkv_engine::copy(d, &mut MemDisc::new(source), &iso, &opts);
+    let r = freemkv_engine::test_api::copy(d, &mut MemDisc::new(source), &iso, &opts);
     out.push((iso, r));
     out
 }
@@ -532,7 +533,7 @@ fn a_non_aacs_set_on_an_aacs_disc_refuses_up_front() {
         std::fs::read(&iso).unwrap(),
         std::fs::read(&map_path).unwrap(),
     );
-    let r = freemkv_engine::patch(
+    let r = freemkv_engine::test_api::patch(
         &d,
         &mut MemDisc::new(&fx.source),
         &iso,
@@ -563,13 +564,13 @@ fn a_refused_copy_leaves_a_scoped_mapfile_untouched() {
     std::fs::write(&iso, &fx.expected[..total as usize / 2]).unwrap();
     let map_before = std::fs::read(&map_path).unwrap();
     let iso_before = std::fs::read(&iso).unwrap();
-    let opts = freemkv_engine::CopyOptions {
+    let opts = freemkv_engine::test_api::CopyOptions {
         decrypt: true,
         multipass: true,
         keys: None,
         ..Default::default()
     };
-    let r = freemkv_engine::copy(&d, &mut MemDisc::new(&fx.source), &iso, &opts);
+    let r = freemkv_engine::test_api::copy(&d, &mut MemDisc::new(&fx.source), &iso, &opts);
     assert_eq!(
         r.map(|_| ()).unwrap_err().code(),
         libfreemkv::error::E_NO_DISC_KEY
@@ -663,8 +664,9 @@ fn a_multi_cps_sweep_blanks_a_first_unit_no_key_opens() {
     let set = keyed(&d, &mut MemDisc::new(&fx.source)).expect("the set resolves");
     let tmp = tempfile::tempdir().unwrap();
     let iso = tmp.path().join("out.iso");
-    let r = freemkv_engine::sweep(&d, &mut MemDisc::new(&fx.source), &iso, &sweep_opts(set))
-        .expect("an unopenable unit is blanked, never a stop");
+    let r =
+        freemkv_engine::test_api::sweep(&d, &mut MemDisc::new(&fx.source), &iso, &sweep_opts(set))
+            .expect("an unopenable unit is blanked, never a stop");
     let at = fx.files[ORPHAN].0 as usize * SECTOR;
     let out = std::fs::read(&iso).unwrap();
     assert!(
@@ -718,7 +720,7 @@ fn a_skipping_sweep_fails_only_the_batch_holding_the_bad_unit() {
         batch_sectors: Some(32),
         ..sweep_opts(keyed(&disc(&fx), &mut reader).unwrap())
     };
-    let r = freemkv_engine::sweep(&disc(&fx), &mut reader, &iso, &opts)
+    let r = freemkv_engine::test_api::sweep(&disc(&fx), &mut reader, &iso, &opts)
         .unwrap_or_else(|e| panic!("a skipping sweep must finish, got {e}"));
     let map = Mapfile::load(&freemkv_engine::mapfile_path_for(&iso)).unwrap();
     let bad_ranges = map.ranges_with(&[
@@ -878,10 +880,10 @@ fn prep_patch(iso: &std::path::Path, image: &[u8], bad: &[(u32, u32)]) {
     std::fs::write(iso, &seeded).unwrap();
 }
 
-fn patch_opts<'a>(keys: KeyRing) -> freemkv_engine::PatchOptions<'a> {
-    freemkv_engine::PatchOptions {
+fn patch_opts<'a>(keys: KeyRing) -> freemkv_engine::test_api::PatchOptions<'a> {
+    freemkv_engine::test_api::PatchOptions {
         keys: Some(keys),
-        ..freemkv_engine::PatchOptions::for_patch_pass(true, None, None)
+        ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None, None)
     }
 }
 
@@ -892,7 +894,7 @@ fn assert_patches_to_expected(fx: &Fixture, d: &Disc, bad: &[(u32, u32)]) {
     prep_patch(&iso, &fx.expected, bad);
     let mut reader = MemDisc::new(&fx.source);
     let out = keyed(d, &mut reader)
-        .and_then(|k| freemkv_engine::patch(d, &mut reader, &iso, &patch_opts(k)))
+        .and_then(|k| freemkv_engine::test_api::patch(d, &mut reader, &iso, &patch_opts(k)))
         .unwrap_or_else(|e| panic!("the disc must patch, got {e}"));
     assert_eq!(out.bytes_pending, 0, "every bad range must be recovered");
     assert!(
@@ -947,11 +949,11 @@ fn an_unprovable_patch_refuses_up_front() {
         let iso_before = std::fs::read(&iso).unwrap();
         let map_path = freemkv_engine::mapfile_path_for(&iso);
         let map_before = std::fs::read(&map_path).unwrap();
-        let opts = freemkv_engine::PatchOptions {
+        let opts = freemkv_engine::test_api::PatchOptions {
             keys,
-            ..freemkv_engine::PatchOptions::for_patch_pass(true, None, None)
+            ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None, None)
         };
-        let r = freemkv_engine::patch(&d, &mut MemDisc::new(&fx.source), &iso, &opts);
+        let r = freemkv_engine::test_api::patch(&d, &mut MemDisc::new(&fx.source), &iso, &opts);
         let Err(err) = r else {
             panic!("an unprovable non-title file must refuse");
         };
@@ -982,11 +984,11 @@ fn a_patch_blanks_a_unit_no_key_opens() {
     let tmp = tempfile::tempdir().unwrap();
     let iso = tmp.path().join("patch-multi.iso");
     prep_patch(&iso, &fx.expected, &[(o, UNIT_SECTORS)]);
-    let opts = freemkv_engine::PatchOptions {
+    let opts = freemkv_engine::test_api::PatchOptions {
         keys: Some(lazy),
-        ..freemkv_engine::PatchOptions::for_patch_pass(true, None, None)
+        ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None, None)
     };
-    let r = freemkv_engine::patch(&d, &mut MemDisc::new(&fx.source), &iso, &opts)
+    let r = freemkv_engine::test_api::patch(&d, &mut MemDisc::new(&fx.source), &iso, &opts)
         .expect("an unopenable unit is blanked, never a stop");
     let at = o as usize * SECTOR;
     let out = std::fs::read(&iso).unwrap();
@@ -1011,7 +1013,7 @@ fn copy_again(
         keys: Some(keyed(d, &mut MemDisc::new(&fx.source)).expect("the set resolves")),
         ..Default::default()
     };
-    freemkv_engine::copy(d, &mut MemDisc::new(&fx.source), iso, &opts)
+    freemkv_engine::test_api::copy(d, &mut MemDisc::new(&fx.source), iso, &opts)
 }
 
 /// A unit left as zeros because no key opens it is not a complete copy, also when asked again.
@@ -1042,11 +1044,11 @@ fn a_patch_that_blanks_a_unit_is_not_complete_afterwards() {
     let tmp = tempfile::tempdir().unwrap();
     let iso = tmp.path().join("patch-multi.iso");
     prep_patch(&iso, &fx.expected, &[(o, UNIT_SECTORS)]);
-    let opts = freemkv_engine::PatchOptions {
+    let opts = freemkv_engine::test_api::PatchOptions {
         keys: Some(lazy),
-        ..freemkv_engine::PatchOptions::for_patch_pass(true, None, None)
+        ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None, None)
     };
-    freemkv_engine::patch(&d, &mut MemDisc::new(&fx.source), &iso, &opts)
+    freemkv_engine::test_api::patch(&d, &mut MemDisc::new(&fx.source), &iso, &opts)
         .expect("an unopenable unit is blanked, never a stop");
     let r = copy_again(&fx, &d, &iso, true).expect("a finished image");
     assert!(!r.complete, "{r:?}");
@@ -1077,8 +1079,8 @@ fn a_recovery_reports_its_blanked_units_once() {
     };
     let sink = Lines::default();
     let mut reader = MemDisc::new(&fx.source);
-    let r =
-        freemkv_engine::multipass_rip(&d, &mut reader, &iso, &job, &opts, &sink).expect("a rip");
+    let r = freemkv_engine::test_api::multipass_rip(&d, &mut reader, &iso, &job, &opts, &sink)
+        .expect("a rip");
     let lines = sink.0.lock().unwrap();
     let said = lines
         .iter()
@@ -1139,8 +1141,8 @@ fn a_recovery_with_a_retry_pass_reports_its_blanked_units_once() {
     };
     let sink = Lines::default();
     let mut reader = MemDisc::new(&fx.source);
-    let r =
-        freemkv_engine::multipass_rip(&d, &mut reader, &iso, &job, &opts, &sink).expect("a rip");
+    let r = freemkv_engine::test_api::multipass_rip(&d, &mut reader, &iso, &job, &opts, &sink)
+        .expect("a rip");
     assert_eq!(r.passes, 2, "{r:?}");
     let lines = sink.0.lock().unwrap();
     let said = lines
@@ -1166,8 +1168,8 @@ fn a_single_pass_scores_its_blanked_units() {
     };
     let sink = Lines::default();
     let mut reader = MemDisc::new(&fx.source);
-    let r =
-        freemkv_engine::multipass_rip(&d, &mut reader, &iso, &job, &opts, &sink).expect("a rip");
+    let r = freemkv_engine::test_api::multipass_rip(&d, &mut reader, &iso, &job, &opts, &sink)
+        .expect("a rip");
     assert_eq!(
         r.severity,
         freemkv_engine::DamageSeverity::Cosmetic,

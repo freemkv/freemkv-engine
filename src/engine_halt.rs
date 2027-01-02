@@ -21,7 +21,7 @@ const BLANKED_UNIT_BYTES: u64 = 6144;
 ///
 /// §4.2: "`EngineHalt { op, extra }`, with `is_cancelled() = op || extra`". The op token
 /// is always observed, so Stop never depends on `extra` being linked.
-pub struct EngineHalt<'a> {
+pub(crate) struct EngineHalt<'a> {
     op: Halt,
     // The caller supplied no op token (a legacy entry): `op` is private and never cancelled.
     op_private: bool,
@@ -66,7 +66,7 @@ impl std::fmt::Debug for EngineHalt<'_> {
 
 impl EngineHalt<'static> {
     /// The view a `_with` entry builds from its `&Halt` and the options' `halt` field.
-    pub fn new(op: &Halt, extra: Option<Arc<AtomicBool>>) -> Self {
+    pub(crate) fn new(op: &Halt, extra: Option<Arc<AtomicBool>>) -> Self {
         Self {
             op: op.clone(),
             op_private: false,
@@ -83,6 +83,7 @@ impl EngineHalt<'static> {
     }
 
     // A legacy entry (no op token): only `extra` can cancel, exactly as before ST-E1.
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn legacy(extra: Option<Arc<AtomicBool>>) -> Self {
         Self {
             op_private: true,
@@ -118,7 +119,7 @@ impl<'a> EngineHalt<'a> {
     }
 
     /// `op || extra || sink.should_cancel()`, sticky once true.
-    pub fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         if self.seen.load(Ordering::Acquire) {
             return true;
         }
@@ -215,11 +216,6 @@ impl<'a> EngineHalt<'a> {
         }
     }
 
-    /// The caller's op token (a private, never-cancelled one for a legacy entry).
-    pub fn op(&self) -> &Halt {
-        &self.op
-    }
-
     // Anything but a legacy entry's private token can cancel.
     pub(crate) fn is_wired(&self) -> bool {
         !self.op_private || self.extra.is_some() || self.sink.is_some()
@@ -262,6 +258,7 @@ impl<'a> EngineHalt<'a> {
 }
 
 /// How a `_with` entry ended (§2.6): Stop is **Stopped**, never a failure.
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug)]
 #[must_use]
 pub enum EngineOutcome<T> {
@@ -273,6 +270,7 @@ pub enum EngineOutcome<T> {
     Failed(libfreemkv::Error),
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl<T> EngineOutcome<T> {
     /// Map a `_with` entry's result. `halted` reads an artifact result's own Stop flag.
     ///

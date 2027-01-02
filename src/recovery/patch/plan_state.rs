@@ -150,7 +150,6 @@ pub(in crate::recovery) fn build_outcome(
     path: &std::path::Path,
     total_bytes: u64,
     num_ranges: usize,
-    wedged_threshold: u64,
 ) -> PatchOutcome {
     let stats = summary.stats.less(&state.outside);
     let bytes_recovered = stats.bytes_good.saturating_sub(state.bytes_good_before);
@@ -189,7 +188,6 @@ pub(in crate::recovery) fn build_outcome(
         bytes_recovered_this_pass: bytes_recovered,
         halted: state.halted,
         wedged_exit: state.wedged_exit,
-        wedged_threshold,
     }
 }
 

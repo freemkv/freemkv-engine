@@ -3,7 +3,9 @@
 //! keys), and the on-arrival proof's side reads never reach the damage classifier.
 
 use super::read_error::CLASSIFIED;
-use crate::test_fixtures::{Answer, Calls, Damage, Drive, Fx, K1, bd_image, factory, resolve};
+use crate::test_fixtures::{
+    Answer, Calls, Damage, Drive, Fx, K1, bd_image, factory, resolve, run_image,
+};
 use crate::{CopyOptions, Job, PatchOptions, SweepOptions};
 use libfreemkv::keys::{KeyRing, KeyScope};
 use libfreemkv::test_util::CountingSource;
@@ -71,7 +73,7 @@ fn side_read_failures_never_reach_the_damage_classifier() {
     let iso = dir.path().join("disc.iso");
     CLASSIFIED.with(|c| c.set(0));
     let opts = sweep_opts(Some(set.clone()));
-    let r = super::sweep(&fx.disc, &mut drive.clone(), &iso, &opts);
+    let r = crate::sweep(&fx.disc, &mut drive.clone(), &iso, &opts);
     let r = r.expect("a readable unit is never a read error");
     assert!(r.complete, "nothing withheld");
     assert_eq!(
@@ -85,7 +87,7 @@ fn side_read_failures_never_reach_the_damage_classifier() {
     // Control: the same sweep failing its own reads does reach the classifier on this thread.
     drive.set(Damage::Range(s, s + n));
     CLASSIFIED.with(|c| c.set(0));
-    let _ = super::sweep(
+    let _ = crate::sweep(
         &fx.disc,
         &mut drive.clone(),
         &dir.path().join("dead.iso"),
@@ -110,7 +112,7 @@ fn decrypting_copy_patch_pass_proves_lazy_piece() {
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("disc.iso");
     let opts = sweep_opts(Some(set.clone()));
-    super::sweep(&fx.disc, &mut drive.clone(), &iso, &opts).unwrap();
+    crate::sweep(&fx.disc, &mut drive.clone(), &iso, &opts).unwrap();
     let map = super::mapfile::Mapfile::load(&crate::mapfile_path_for(&iso)).unwrap();
     let bad = map.ranges_with(&crate::bad_sector_statuses());
     let unit = (u as u64 * 2048, 3 * 2048);
@@ -128,7 +130,7 @@ fn decrypting_copy_patch_pass_proves_lazy_piece() {
         keys: Some(set.clone()),
         ..PatchOptions::for_patch_pass(true, None, None)
     };
-    let out = super::patch(&fx.disc, &mut drive.clone(), &iso, &popts).unwrap();
+    let out = crate::patch(&fx.disc, &mut drive.clone(), &iso, &popts).unwrap();
     assert_eq!(out.bytes_pending + out.bytes_unreadable, 0);
     assert_eq!(
         set.proof_cache().len(),
@@ -168,7 +170,7 @@ fn passes_share_one_set_and_never_ask() {
         ..Default::default()
     };
     let mut src = src;
-    let r = super::copy(&fx.disc, &mut src, &iso, &opts).unwrap();
+    let r = crate::copy(&fx.disc, &mut src, &iso, &opts).unwrap();
     assert!(r.complete);
     assert_eq!(calls.len(), asked, "no request after the resolve");
     assert_eq!(Arc::strong_count(&f), 1, "nothing kept the factory");
@@ -196,12 +198,12 @@ fn copy_refuses_decrypting_aacs_without_a_set() {
         keys: None,
         ..Default::default()
     };
-    let err = super::copy(&fx.disc, &mut fx.source(), &iso, &opts).unwrap_err();
+    let err = crate::copy(&fx.disc, &mut fx.source(), &iso, &opts).unwrap_err();
     assert_eq!(err.code(), libfreemkv::error::E_NO_DISC_KEY, "{err}");
     assert!(!iso.exists(), "refused before any output");
 }
 
-// Every engine decrypt gate over `disc`: copy, sweep, patch, preflight, recover_to_iso and
+// Every engine decrypt gate over `disc`: copy, sweep, patch, preflight, a run and
 // a single-pass multipass_rip, each decrypting, each with `keys` (via `Job.keys`).
 fn every_gate_passes(fx: &Fx, disc: &libfreemkv::Disc, keys: Option<KeyRing>) {
     let dir = tempfile::tempdir().unwrap();
@@ -211,26 +213,32 @@ fn every_gate_passes(fx: &Fx, disc: &libfreemkv::Disc, keys: Option<KeyRing>) {
         keys: keys.clone(),
         ..Default::default()
     };
-    super::copy(disc, &mut fx.source(), &iso("copy.iso"), &copy).expect("copy");
+    crate::copy(disc, &mut fx.source(), &iso("copy.iso"), &copy).expect("copy");
     let sweep = SweepOptions {
         decrypt: true,
         keys: keys.clone(),
         ..Default::default()
     };
-    super::sweep(disc, &mut fx.source(), &iso("sweep.iso"), &sweep).expect("sweep");
+    crate::sweep(disc, &mut fx.source(), &iso("sweep.iso"), &sweep).expect("sweep");
     let patch = PatchOptions {
         keys: keys.clone(),
         ..PatchOptions::for_patch_pass(true, None, None)
     };
-    super::patch(disc, &mut fx.source(), &iso("sweep.iso"), &patch).expect("patch");
+    crate::patch(disc, &mut fx.source(), &iso("sweep.iso"), &patch).expect("patch");
     let mut job = Job::new("iso://x.iso", "mkv://x.mkv");
     if let Some(set) = keys {
         job = job.with_keys(set);
     }
     assert!(crate::preflight(disc, &job).is_ready(), "preflight");
     let sink = crate::NoopSink;
-    crate::recover_to_iso(disc, &mut fx.source(), &iso("run.iso"), &job, &sink)
-        .expect("recover_to_iso");
+    run_image(
+        disc,
+        &mut fx.source(),
+        &iso("run.iso"),
+        (&job, false),
+        &sink,
+    )
+    .expect("a run");
     let single = crate::MultipassOpts {
         max_passes: 0,
         abort_on_lost_secs: 0,
@@ -277,7 +285,7 @@ fn legacy_banked_keys_pass_no_engine_gate() {
         ..Default::default()
     };
     no_key(
-        super::copy(disc, &mut fx.source(), &iso("c.iso"), &copy).map(drop),
+        crate::copy(disc, &mut fx.source(), &iso("c.iso"), &copy).map(drop),
         "copy",
     );
     let sweep = SweepOptions {
@@ -285,7 +293,7 @@ fn legacy_banked_keys_pass_no_engine_gate() {
         ..Default::default()
     };
     no_key(
-        super::sweep(disc, &mut fx.source(), &iso("s.iso"), &sweep).map(drop),
+        crate::sweep(disc, &mut fx.source(), &iso("s.iso"), &sweep).map(drop),
         "sweep",
     );
     let patch = PatchOptions {
@@ -293,7 +301,7 @@ fn legacy_banked_keys_pass_no_engine_gate() {
         ..Default::default()
     };
     no_key(
-        super::patch(disc, &mut fx.source(), &iso("s.iso"), &patch).map(drop),
+        crate::patch(disc, &mut fx.source(), &iso("s.iso"), &patch).map(drop),
         "patch",
     );
     let job = Job::new("iso://x.iso", "mkv://x.mkv");
@@ -303,8 +311,8 @@ fn legacy_banked_keys_pass_no_engine_gate() {
         "{pf:?}"
     );
     let sink = crate::NoopSink;
-    let run = crate::recover_to_iso(disc, &mut fx.source(), &iso("r.iso"), &job, &sink);
-    no_key(run.map(drop), "recover_to_iso");
+    let run = run_image(disc, &mut fx.source(), &iso("r.iso"), (&job, false), &sink);
+    no_key(run.map(drop), "a run");
     let single = crate::MultipassOpts {
         max_passes: 0,
         abort_on_lost_secs: 0,
@@ -329,12 +337,12 @@ fn a_corrupt_mapfile_restarts_the_copy_and_an_unreadable_one_fails_it() {
     let iso = dir.path().join("corrupt.iso");
     let map = fx.disc.mapfile_for(&iso);
     std::fs::write(&map, [0xff, 0xfe, 0xfd]).unwrap();
-    let r = super::copy(&fx.disc, &mut fx.source(), &iso, &opts).expect("restarts clean");
+    let r = crate::copy(&fx.disc, &mut fx.source(), &iso, &opts).expect("restarts clean");
     assert!(r.complete);
 
     let iso = dir.path().join("unreadable.iso");
     std::fs::create_dir(fx.disc.mapfile_for(&iso)).unwrap();
-    assert!(super::copy(&fx.disc, &mut fx.source(), &iso, &opts).is_err());
+    assert!(crate::copy(&fx.disc, &mut fx.source(), &iso, &opts).is_err());
 }
 
 #[test]

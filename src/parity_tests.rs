@@ -5,7 +5,7 @@
 
 use crate::image::{ImageSource, OpenImageOptions, open_image_with};
 use crate::remux::MuxPlan;
-use crate::test_fixtures::{Answer, Calls, Damage, Drive, Fx, K1, K2, bd_image, factory};
+use crate::test_fixtures::{Answer, Calls, Damage, Drive, Fx, K1, K2, bd_image, factory, run_tree};
 use crate::{
     CopyOptions, Job, MultipassOpts, NoopSink, PatchOptions, RemuxJob, Selection, StreamChoice,
     SweepOptions,
@@ -288,7 +288,7 @@ fn parity_engine_extract_tree() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("tree");
-        let r = crate::extract_tree_with(&fx.disc, &mut fx.source(), &dest, false, keys, &NoopSink);
+        let r = run_tree(&fx.disc, &mut fx.source(), &dest, (false, keys), &NoopSink);
         match r {
             Ok(r) => {
                 g.kv(

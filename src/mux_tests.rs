@@ -628,7 +628,7 @@ fn open_scan_with_threads_the_open_token_into_the_scan() {
         assert!(with.contains(wiring), "open_scan_spec lacks {wiring}");
     }
     assert!(
-        body("pub fn open_scan_with(").contains(
+        body("fn open_scan_with(").contains(
             "open_scan_spec(target, build_keyspec(credentials), raw_copy, halt, progress)"
         )
     );

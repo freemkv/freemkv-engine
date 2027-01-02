@@ -189,11 +189,11 @@ pub(crate) fn loss_is_unscopable(
     !is_iso && title.extents.is_empty() && !bad_ranges.is_empty()
 }
 
-/// Milliseconds of playback lost, scoped by [`abort_lost_bytes`] and converted
+/// Milliseconds of playback lost, scoped by `abort_lost_bytes` and converted
 /// via the title's own bytes/sec bitrate.
 ///
 /// NaN when the loss exists but cannot be measured — see [`loss_is_unscopable`]. A NaN
-/// aborts only the perfect (`0`) gate, through its byte count ([`loss_aborts`]).
+/// aborts only the perfect (`0`) gate, through its byte count (`loss_aborts`).
 pub fn abort_lost_ms(
     output_is_iso: bool,
     title: &libfreemkv::DiscTitle,
@@ -308,7 +308,7 @@ pub(super) fn recovery_is_complete(
 
 /// Playback milliseconds of `title` that `bad_ranges` hold; NaN when the title is
 /// [`loss_is_unscopable`]. Always the title's own, even for an ISO deliverable, whose ABORT GATE
-/// counts the whole disc ([`abort_lost_bytes`]).
+/// counts the whole disc (`abort_lost_bytes`).
 pub(super) fn end_of_recovery_lost_ms(
     title: &libfreemkv::DiscTitle,
     bad_ranges: &[(u64, u64)],

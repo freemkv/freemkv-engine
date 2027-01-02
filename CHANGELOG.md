@@ -24,6 +24,8 @@ project follows semantic versioning.
 - `map_episodes` and `align_disc_offset`. The app stopped using them: it numbers episodes in disc order from the first episode you give (`numbered_episode_names`), not from runtimes.
 - `remux_iso_staged`. The app stages and delivers library remuxes itself.
 - `won_source`, `KeyStatus`, `Outcome::is_perfect`, `mux_options_batched`, `DEFAULT_MUX_BATCH_SECTORS`, `pass_exit`, `PassExit`, `Mapfile::next_with` and `MapStats::main_lost_ms` (always 0). Nothing used them. `measured_scope_bad`, `lost_ms_in_title`, `OpenedImage::input_options`, `StreamChoice::unmatched_everywhere` and `Mapfile::clear_scope` are internal now.
+- The single recovery steps, which no front end calls: `copy`, `sweep`, `patch`, `multipass_rip`, their `_with`, `_scoped` and `_staged` forms and their option types, `remux_iso_with`, `decide_title`, `TitleAction`, `loss_aborts`, `should_abort_for_loss`, `abort_lost_bytes` and `EngineOutcome`. Use `run` or `run_with`; tests find them in `test_api`, behind the feature `test-util`.
+- `recover_to_iso`, `extract_tree`, `extract_tree_with`, `open_scan_with`, `mux_image_titles_with`, `verify_mkv`, `ReaderHost`, `EngineHalt`, and `RipMode` with `Job::mode` and `Job::with_mode`. `run_with` does the work of the first three, `open_scan_from` that of `open_scan_with`. `Plan::multipass` chooses a recovery over passes.
 
 ### Fixed
 

@@ -13,7 +13,8 @@ mod disc;
 use disc::blank_disc;
 use std::sync::{Arc, Mutex};
 
-use freemkv_engine::{CopyOptions, Mapfile, PatchOptions, SectorStatus, SweepOptions};
+use freemkv_engine::test_api::{CopyOptions, PatchOptions, SweepOptions};
+use freemkv_engine::{Mapfile, SectorStatus};
 use libfreemkv::Disc;
 use libfreemkv::error::{E_BUS_STREAM_UNMAPPED, E_IMAGE_SCOPED, Error, Result};
 use libfreemkv::sector::bus_removal::UnmappedStreamFile;
@@ -90,7 +91,7 @@ fn sweep_opts(resume: bool) -> SweepOptions<'static> {
 fn staged(tmp: &tempfile::TempDir) -> std::path::PathBuf {
     let iso = tmp.path().join("DISC.iso");
     let (mut r, _) = reader(true);
-    freemkv_engine::sweep_scoped(&disc(), &mut r, &iso, &sweep_opts(false), SCOPE)
+    freemkv_engine::test_api::sweep_scoped(&disc(), &mut r, &iso, &sweep_opts(false), SCOPE)
         .expect(SPEC_BD_3_7_NOT_STREAM);
     iso
 }
@@ -100,8 +101,9 @@ fn a_scoped_sweep_stages_despite_an_unmapped_stream_file_and_reads_only_its_scop
     let tmp = tempfile::tempdir().unwrap();
     let iso = tmp.path().join("DISC.iso");
     let (mut r, reads) = reader(true);
-    let res = freemkv_engine::sweep_scoped(&disc(), &mut r, &iso, &sweep_opts(false), SCOPE)
-        .expect(SPEC_BD_3_7_NOT_STREAM);
+    let res =
+        freemkv_engine::test_api::sweep_scoped(&disc(), &mut r, &iso, &sweep_opts(false), SCOPE)
+            .expect(SPEC_BD_3_7_NOT_STREAM);
     let reads = reads.lock().unwrap().clone();
     assert!(
         reads.iter().all(|&l| in_scope(l)),
@@ -127,7 +129,7 @@ fn a_scoped_sweep_stages_despite_an_unmapped_stream_file_and_reads_only_its_scop
 fn a_whole_disc_sweep_still_refuses_an_unmapped_stream_file() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut r, reads) = reader(true);
-    let err = freemkv_engine::sweep(
+    let err = freemkv_engine::test_api::sweep(
         &disc(),
         &mut r,
         &tmp.path().join("x.iso"),
@@ -152,7 +154,7 @@ fn a_patch_over_a_scoped_map_reruns_only_in_scope_damage_without_the_gate() {
     }
     let (mut r, reads) = reader(true);
     let popts = PatchOptions::for_patch_pass(false, None, None);
-    let Ok(_) = freemkv_engine::patch(&disc(), &mut r, &iso, &popts) else {
+    let Ok(_) = freemkv_engine::test_api::patch(&disc(), &mut r, &iso, &popts) else {
         panic!("{SPEC_BD_3_7_NOT_STREAM}: a scoped patch needs no bus-map gate");
     };
     let reads = reads.lock().unwrap().clone();
@@ -169,7 +171,7 @@ fn an_iso_resume_refuses_a_scoped_map_while_a_stream_file_is_unmapped() {
     let iso = staged(&tmp);
     let before = std::fs::read(&iso).unwrap();
     let (mut r, reads) = reader(true);
-    let err = freemkv_engine::copy(&disc(), &mut r, &iso, &CopyOptions::default())
+    let err = freemkv_engine::test_api::copy(&disc(), &mut r, &iso, &CopyOptions::default())
         .expect_err(SPEC_BD_3_7_NOTE);
     assert_eq!(err.code(), E_BUS_STREAM_UNMAPPED);
     assert!(reads.lock().unwrap().is_empty());
@@ -187,7 +189,7 @@ fn an_iso_resume_fills_the_rest_once_every_stream_file_is_located() {
         decrypt: false,
         ..Default::default()
     };
-    let res = freemkv_engine::copy(&disc(), &mut r, &iso, &opts).expect("fill");
+    let res = freemkv_engine::test_api::copy(&disc(), &mut r, &iso, &opts).expect("fill");
     assert!(res.complete, "{res:?}");
     let reads = reads.lock().unwrap().clone();
     assert!(
@@ -208,7 +210,8 @@ fn a_whole_disc_sweep_resume_over_a_scoped_map_fills_the_rest() {
     let tmp = tempfile::tempdir().unwrap();
     let iso = staged(&tmp);
     let (mut r, _) = reader(false);
-    let res = freemkv_engine::sweep(&disc(), &mut r, &iso, &sweep_opts(true)).expect("fill");
+    let res =
+        freemkv_engine::test_api::sweep(&disc(), &mut r, &iso, &sweep_opts(true)).expect("fill");
     assert!(res.complete, "{res:?}");
     assert_eq!(
         std::fs::read(&iso).unwrap(),
@@ -262,7 +265,7 @@ fn multipass_rip_staged_reads_only_the_scope_on_a_disc_with_an_unmapped_stream_f
     let iso = tmp.path().join("DISC.iso");
     let (mut r, reads) = reader(true);
     let sink = freemkv_engine::NoopSink;
-    let res = freemkv_engine::multipass_rip_staged(
+    let res = freemkv_engine::test_api::multipass_rip_staged(
         &disc(),
         &mut r,
         &iso,
@@ -283,7 +286,7 @@ fn multipass_rip_staged_reads_only_the_scope_on_a_disc_with_an_unmapped_stream_f
     };
     let iso1 = tmp.path().join("ONE.iso");
     let (mut r, reads) = reader(true);
-    let res = freemkv_engine::multipass_rip_staged(
+    let res = freemkv_engine::test_api::multipass_rip_staged(
         &disc(),
         &mut r,
         &iso1,
@@ -303,9 +306,15 @@ fn an_unscoped_multipass_rip_still_refuses_an_unmapped_stream_file() {
     let iso = tmp.path().join("DISC.iso");
     let (mut r, _) = reader(true);
     let sink = freemkv_engine::NoopSink;
-    let err =
-        freemkv_engine::multipass_rip(&disc(), &mut r, &iso, &raw_job(&iso), &mp_opts(), &sink)
-            .expect_err(SPEC_BD_3_7_NOTE);
+    let err = freemkv_engine::test_api::multipass_rip(
+        &disc(),
+        &mut r,
+        &iso,
+        &raw_job(&iso),
+        &mp_opts(),
+        &sink,
+    )
+    .expect_err(SPEC_BD_3_7_NOTE);
     assert_eq!(err.code(), E_BUS_STREAM_UNMAPPED);
 }
 
@@ -394,7 +403,7 @@ fn a_staging_over_a_partly_swept_whole_image_is_complete_once_its_scope_is_read(
             map.flush().unwrap();
         }
         let (mut r, reads) = reader(false);
-        let res = freemkv_engine::multipass_rip_staged(
+        let res = freemkv_engine::test_api::multipass_rip_staged(
             &d,
             &mut r,
             &iso,
@@ -433,7 +442,7 @@ fn a_staged_single_pass_with_no_mapfile_replaces_the_image() {
         resume_sweep: Some(true),
         ..mp_opts()
     };
-    freemkv_engine::multipass_rip_staged(
+    freemkv_engine::test_api::multipass_rip_staged(
         &disc(),
         &mut r,
         &iso,
@@ -504,7 +513,7 @@ fn stage_over(
         0 => title(&[]),
         _ => title(&[extent]),
     }];
-    freemkv_engine::multipass_rip_staged(
+    freemkv_engine::test_api::multipass_rip_staged(
         &d,
         reader,
         iso,

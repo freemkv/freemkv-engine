@@ -497,7 +497,7 @@ fn open_drive(
 
 // What the run reads for an image or tree: what the front end holds, or what `open` opened.
 enum Source<'a> {
-    Reader(&'a libfreemkv::Disc, crate::ReaderHost<'a>),
+    Reader(&'a libfreemkv::Disc, crate::multipass::ReaderHost<'a>),
     Host(&'a libfreemkv::Disc, &'a mut dyn PassHost),
     Opened(Box<Opened>),
 }
@@ -531,7 +531,9 @@ fn whole_source<'a>(
     sink: &dyn Sink,
 ) -> crate::Result<Source<'a>> {
     match held {
-        Some(Held::Disc { disc, reader }) => Ok(Source::Reader(disc, crate::ReaderHost(reader))),
+        Some(Held::Disc { disc, reader }) => {
+            Ok(Source::Reader(disc, crate::multipass::ReaderHost(reader)))
+        }
         Some(Held::Host { disc, host }) => Ok(Source::Host(disc, host)),
         Some(Held::Session(_) | Held::Title { .. }) => Err(invalid_url(&plan.dest)),
         None => open(plan, scope, ring, sources, halt, sink).map(|o| Source::Opened(Box::new(o))),
@@ -748,15 +750,15 @@ fn scoped_pass(
         tried(m) && image.is_ok_and(|i| !i.is_short())
     };
     let mut copy = if multipass && crate::Mapfile::load(&map_path).is_ok_and(|m| patchable(&m)) {
-        let opts = crate::PatchOptions {
+        let opts = crate::recovery::PatchOptions {
             keys: job.keys.clone(),
-            ..crate::PatchOptions::for_patch_pass(decrypt, Some(&bridge), None)
+            ..crate::recovery::PatchOptions::for_patch_pass(decrypt, Some(&bridge), None)
         };
         let p =
             crate::recovery::patch_titled(disc, reader, path, &opts, eh, main_title, Some(&scope))?;
         CopyResult::of_patch(&p, eh)
     } else {
-        let opts = crate::SweepOptions {
+        let opts = crate::recovery::SweepOptions {
             decrypt,
             resume: map_path.try_exists()?,
             batch_sectors: None,
@@ -1289,3 +1291,7 @@ impl Watch<'_> {
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "plan_tree_tests.rs"]
+mod tree_tests;

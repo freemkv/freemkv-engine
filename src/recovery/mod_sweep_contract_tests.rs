@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_api::{copy, copy_with, sweep, sweep_scoped};
 use libfreemkv::Disc;
 
 type FailAt = Box<dyn FnMut(u32) -> Option<Error> + Send>;

@@ -5,8 +5,7 @@ use super::MultipassOpts;
 
 /// What a front end does around the passes of a recovery: it owns the reader the passes
 /// read, and may bring a lost transport back or un-wedge the drive before a patch pass.
-/// The recovery's policy is data ([`MultipassOpts`]); [`ReaderHost`] is the host over a
-/// plain reader.
+/// The recovery's policy is data ([`MultipassOpts`]).
 pub trait PassHost {
     /// The sector source every pass reads. A host that recovers a lost transport may
     /// return a different (re-opened) drive afterwards.
@@ -25,8 +24,8 @@ pub trait PassHost {
     fn before_patch(&mut self, _pass: u32) {}
 }
 
-/// A [`PassHost`] over a plain reader: one sweep attempt, nothing between passes.
-pub struct ReaderHost<'a>(pub &'a mut dyn libfreemkv::SectorSource);
+// A [`PassHost`] over a plain reader: one sweep attempt, nothing between passes.
+pub(crate) struct ReaderHost<'a>(pub(crate) &'a mut dyn libfreemkv::SectorSource);
 
 impl PassHost for ReaderHost<'_> {
     fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {

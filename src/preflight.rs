@@ -163,11 +163,10 @@ pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
     }
 
     // Decrypt gate: the run's own (KU §3.5), over what the rip decrypts: its titles, or the
-    // whole disc for an image, a folder, a drive read test or a multipass rip.
-    let whole = job.mode == crate::RipMode::Multi || !titles_out;
-    let scope = match whole {
-        true => libfreemkv::keys::KeyScope::WholeDisc,
-        false => libfreemkv::keys::KeyScope::Titles(resolved),
+    // whole disc for an image, a folder or a drive read test.
+    let scope = match titles_out {
+        true => libfreemkv::keys::KeyScope::Titles(resolved),
+        false => libfreemkv::keys::KeyScope::WholeDisc,
     };
     // Coverage is asked first: the gate logs an uncovered scope as a caller bug.
     let covered = job
