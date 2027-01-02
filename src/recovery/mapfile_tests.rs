@@ -428,7 +428,8 @@ fn is_all_holds_only_for_a_range_wholly_in_one_status() {
 #[test]
 fn the_damage_epoch_moves_only_when_damage_or_scope_changes() {
     let mut mf = create(0x4000);
-    let steps: [(&str, bool, fn(&mut Mapfile)); 7] = [
+    type Step = fn(&mut Mapfile);
+    let steps: [(&str, bool, Step); 7] = [
         ("good data over unread bytes", false, |mf| {
             mf.record(0, 0x800, Finished).unwrap();
         }),
