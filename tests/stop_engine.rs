@@ -4,13 +4,16 @@
 
 mod common;
 
+#[path = "common/disc.rs"]
+mod disc;
+
+use disc::blank_disc;
 use freemkv_engine::{
     CopyOptions, Halt, Job, Mapfile, MultipassOpts, NoopSink, PatchOptions, RipMode, SectorStatus,
     SweepOptions, mapfile_path_for,
 };
-use libfreemkv::disc::DiscRegion;
 use libfreemkv::error::{Error, Result};
-use libfreemkv::{ContentFormat, Disc, DiscFormat, SectorSource};
+use libfreemkv::{Disc, DiscFormat, SectorSource};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -20,20 +23,8 @@ const SECTOR: usize = 2048;
 fn disc(sectors: u32) -> Disc {
     Disc {
         volume_id: String::new(),
-        meta_title: None,
         format: DiscFormat::BluRay,
-        capacity_sectors: sectors,
-        capacity_bytes: sectors as u64 * SECTOR as u64,
-        layers: 1,
-        titles: Vec::new(),
-        region: DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
+        ..blank_disc(sectors)
     }
 }
 

@@ -1,9 +1,12 @@
 //! A null read test (`disc://` to `null://`) reads the disc every time it is run.
 #![cfg(unix)]
 
+#[path = "common/disc.rs"]
+mod disc;
+
+use disc::blank_disc;
 use freemkv_engine::{Held, NoopSink, Plan, RunWith, run_with};
-use libfreemkv::disc::DiscRegion;
-use libfreemkv::{ContentFormat, Disc, DiscFormat};
+use libfreemkv::{Disc, DiscFormat};
 
 const SECTORS: u32 = 4096;
 
@@ -30,20 +33,8 @@ impl libfreemkv::SectorSource for Counted {
 fn disc() -> Disc {
     Disc {
         volume_id: "NULLTEST".into(),
-        meta_title: None,
         format: DiscFormat::BluRay,
-        capacity_sectors: SECTORS,
-        capacity_bytes: u64::from(SECTORS) * 2048,
-        layers: 1,
-        titles: Vec::new(),
-        region: DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
+        ..blank_disc(SECTORS)
     }
 }
 

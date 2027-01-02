@@ -145,20 +145,8 @@ fn synthetic_disc_with_one_file(contents: &[u8]) -> (libfreemkv::Disc, MemDisc) 
 
     let disc = libfreemkv::Disc {
         volume_id: "TESTDISC".into(),
-        meta_title: None,
         format: libfreemkv::DiscFormat::BluRay,
-        capacity_sectors: 4096,
-        capacity_bytes: 4096 * 2048,
-        layers: 1,
-        titles: Vec::new(),
-        region: libfreemkv::disc::DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: libfreemkv::ContentFormat::BdTs,
+        ..crate::test_fixtures::blank_disc(4096)
     };
     (disc, m)
 }

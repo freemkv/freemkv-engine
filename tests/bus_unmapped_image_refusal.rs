@@ -7,11 +7,14 @@
 //! bus-encrypted as if plaintext. Per spec; do not change without a spec citation
 //! proving otherwise.
 
+#[path = "common/disc.rs"]
+mod disc;
+
+use disc::blank_disc;
 use freemkv_engine::{CopyOptions, Mapfile, PatchOptions, SectorStatus, SweepOptions};
-use libfreemkv::disc::DiscRegion;
+use libfreemkv::Disc;
 use libfreemkv::error::{E_BUS_STREAM_UNMAPPED, Error, Result};
 use libfreemkv::sector::bus_removal::UnmappedStreamFile;
-use libfreemkv::{ContentFormat, Disc, DiscFormat};
 
 const SECTOR: usize = 2048;
 const CAPACITY: u32 = 64;
@@ -55,32 +58,14 @@ fn lost_clip() -> Reader {
 fn disc() -> Disc {
     Disc {
         volume_id: "BUS".into(),
-        meta_title: None,
-        format: DiscFormat::Uhd,
-        capacity_sectors: CAPACITY,
-        capacity_bytes: CAPACITY as u64 * SECTOR as u64,
-        layers: 1,
-        titles: Vec::new(),
-        region: DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
+        ..blank_disc(CAPACITY)
     }
 }
 
 fn sweep_opts() -> SweepOptions<'static> {
     SweepOptions {
-        decrypt: false,
-        resume: false,
         batch_sectors: Some(16),
-        skip_on_error: false,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     }
 }
 

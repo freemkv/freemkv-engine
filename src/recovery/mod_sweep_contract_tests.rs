@@ -1,6 +1,5 @@
 use super::*;
-use libfreemkv::disc::DiscRegion;
-use libfreemkv::{ContentFormat, Disc, DiscFormat};
+use libfreemkv::Disc;
 
 type FailAt = Box<dyn FnMut(u32) -> Option<Error> + Send>;
 
@@ -40,20 +39,7 @@ fn reader(sectors: u32, fail: impl FnMut(u32) -> Option<Error> + Send + 'static)
 pub(super) fn disc(sectors: u32) -> Disc {
     Disc {
         volume_id: "SWEEPCONTRACT".into(),
-        meta_title: None,
-        format: DiscFormat::Uhd,
-        capacity_sectors: sectors,
-        capacity_bytes: sectors as u64 * 2048,
-        layers: 1,
-        titles: Vec::new(),
-        region: DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
+        ..crate::test_fixtures::blank_disc(sectors)
     }
 }
 

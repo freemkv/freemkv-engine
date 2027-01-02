@@ -5,10 +5,13 @@
 //! damage. So sweep, patch and a multipass copy must end with that code: no retry, no
 //! skip, no hole in the mapfile and no zero-fill.
 
+#[path = "common/disc.rs"]
+mod disc;
+
+use disc::blank_disc;
 use freemkv_engine::{CopyOptions, Mapfile, PatchOptions, SectorStatus, SweepOptions};
-use libfreemkv::disc::DiscRegion;
 use libfreemkv::error::{Error, Result};
-use libfreemkv::{ContentFormat, Disc, DiscFormat};
+use libfreemkv::{Disc, DiscFormat};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -61,20 +64,8 @@ fn reader(stop: fn() -> Error) -> (KeyStopReader, Arc<AtomicUsize>) {
 fn disc() -> Disc {
     Disc {
         volume_id: "KEYSTOP".into(),
-        meta_title: None,
         format: DiscFormat::BluRay,
-        capacity_sectors: CAPACITY,
-        capacity_bytes: CAPACITY as u64 * SECTOR as u64,
-        layers: 1,
-        titles: Vec::new(),
-        region: DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
+        ..blank_disc(CAPACITY)
     }
 }
 

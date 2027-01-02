@@ -2,10 +2,13 @@
 //! is disc damage; anything else aborts with its own error. Also the
 //! zero-capacity guard on the public `copy` / `sweep` verbs.
 
+#[path = "common/disc.rs"]
+mod disc;
+
+use disc::blank_disc;
 use freemkv_engine::{CopyOptions, Mapfile, PatchOptions, SectorStatus, SweepOptions};
-use libfreemkv::disc::DiscRegion;
 use libfreemkv::error::{E_DISC_READ, Error, Result};
-use libfreemkv::{ContentFormat, Disc, DiscFormat, ScsiSense};
+use libfreemkv::{Disc, DiscFormat, ScsiSense};
 
 const SECTOR: usize = 2048;
 const CAPACITY: u32 = 64;
@@ -43,32 +46,16 @@ impl libfreemkv::sector::SectorSource for FaultyReader {
 fn disc(capacity_sectors: u32) -> Disc {
     Disc {
         volume_id: "ABORT".into(),
-        meta_title: None,
         format: DiscFormat::BluRay,
-        capacity_sectors,
-        capacity_bytes: capacity_sectors as u64 * SECTOR as u64,
-        layers: 1,
-        titles: Vec::new(),
-        region: DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
+        ..blank_disc(capacity_sectors)
     }
 }
 
 fn opts(skip_on_error: bool) -> SweepOptions<'static> {
     SweepOptions {
-        decrypt: false,
-        resume: false,
         batch_sectors: Some(BATCH),
         skip_on_error,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     }
 }
 

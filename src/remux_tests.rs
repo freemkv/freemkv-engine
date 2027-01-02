@@ -667,20 +667,9 @@ fn an_unopenable_image_leaves_nothing_behind() {
 fn the_main_title_is_the_default_and_a_missing_title_is_range_error() {
     let mut disc = libfreemkv::Disc {
         volume_id: String::new(),
-        meta_title: None,
         format: libfreemkv::DiscFormat::BluRay,
-        capacity_sectors: 1,
-        capacity_bytes: 2048,
-        layers: 1,
         titles: vec![title(10.0), title(7200.0)],
-        region: libfreemkv::disc::DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: libfreemkv::ContentFormat::BdTs,
+        ..crate::test_fixtures::blank_disc(1)
     };
     assert_eq!(pick_title(&disc, None, &StreamFilter::All).unwrap(), 0);
     assert_eq!(pick_title(&disc, Some(1), &StreamFilter::All).unwrap(), 1);
@@ -725,20 +714,9 @@ fn remux_main_title_honors_an_equivalent_audio_language_presentation() {
     }
     let disc = libfreemkv::Disc {
         volume_id: String::new(),
-        meta_title: None,
         format: libfreemkv::DiscFormat::BluRay,
-        capacity_sectors: 1,
-        capacity_bytes: 2048,
-        layers: 1,
         titles: vec![english, german],
-        region: libfreemkv::disc::DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: libfreemkv::ContentFormat::BdTs,
+        ..crate::test_fixtures::blank_disc(1)
     };
     assert_eq!(
         pick_title(&disc, None, &StreamFilter::Langs(vec!["deu".into()])).unwrap(),
@@ -1486,20 +1464,9 @@ fn the_runtime_slack_edge_is_inclusive() {
 fn a_title_index_one_past_the_end_is_out_of_range() {
     let disc = libfreemkv::Disc {
         volume_id: String::new(),
-        meta_title: None,
         format: libfreemkv::DiscFormat::BluRay,
-        capacity_sectors: 1,
-        capacity_bytes: 2048,
-        layers: 1,
         titles: vec![title(10.0), title(7200.0)],
-        region: libfreemkv::disc::DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: libfreemkv::ContentFormat::BdTs,
+        ..crate::test_fixtures::blank_disc(1)
     };
     assert!(pick_title(&disc, Some(2), &StreamFilter::All).is_err());
     assert_eq!(pick_title(&disc, Some(1), &StreamFilter::All).unwrap(), 1);

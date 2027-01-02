@@ -106,24 +106,15 @@ fn disc_with(n: usize, encrypted: bool, has_aacs_key: bool) -> libfreemkv::Disc 
     let titles = (0..n).map(|_| libfreemkv::DiscTitle::empty()).collect();
     libfreemkv::Disc {
         volume_id: "TEST".into(),
-        meta_title: None,
         format: libfreemkv::DiscFormat::BluRay,
-        capacity_sectors: 1000,
-        capacity_bytes: 1000 * 2048,
-        layers: 1,
         titles,
-        region: libfreemkv::disc::DiscRegion::Free,
         aacs: if has_aacs_key {
             Some(resolved_aacs())
         } else {
             None
         },
-        css: None,
         encrypted,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: libfreemkv::ContentFormat::BdTs,
+        ..crate::test_fixtures::blank_disc(1000)
     }
 }
 

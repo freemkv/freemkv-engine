@@ -6,9 +6,12 @@
 //! key set (KU §2.1), resolved over the same drive before any output (KU-X1: the passes
 //! take no disc-banked keys).
 
+#[path = "common/disc.rs"]
+mod disc;
+
+use disc::blank_disc;
 use freemkv_engine::{CopyOptions, Job, Level, Mapfile, MultipassOpts, SectorStatus, SweepOptions};
 use libfreemkv::aacs::types::UnitKey;
-use libfreemkv::disc::DiscRegion;
 use libfreemkv::error::Error;
 use libfreemkv::keys::{KeyRing, KeyScope};
 use libfreemkv::keysource::ResolveCtx;
@@ -264,9 +267,6 @@ fn disc(fx: &Fixture) -> Disc {
         volume_id: "ISSUE55".into(),
         meta_title: Some("ISSUE55".into()),
         format: DiscFormat::BluRay,
-        capacity_sectors: cap,
-        capacity_bytes: cap as u64 * SECTOR as u64,
-        layers: 1,
         titles: vec![DiscTitle {
             selection_evidence: Default::default(),
             playlist: "00000.mpls".into(),
@@ -283,18 +283,13 @@ fn disc(fx: &Fixture) -> Disc {
             content_format: ContentFormat::BdTs,
             codec_privates: Vec::new(),
         }],
-        region: DiscRegion::Free,
         aacs: Some(
             libfreemkv::test_util::aacs_state()
                 .uk_ro(unit_key_ro(1))
                 .build(),
         ),
-        css: None,
         encrypted: true,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
+        ..blank_disc(cap)
     }
 }
 
@@ -341,13 +336,10 @@ fn keyed_over(d: &Disc, reader: &mut MemDisc, scope: KeyScope) -> libfreemkv::Re
 fn sweep_opts<'a>(keys: impl Into<Option<KeyRing>>) -> SweepOptions<'a> {
     SweepOptions {
         decrypt: true,
-        resume: false,
         // 60 sectors: the shipping optical batch, and what the #55 log shows.
         batch_sectors: Some(60),
-        skip_on_error: false,
-        progress: None,
-        halt: None,
         keys: keys.into(),
+        ..Default::default()
     }
 }
 

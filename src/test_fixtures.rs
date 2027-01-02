@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "../tests/common/disc.rs"]
+mod disc;
+pub(crate) use disc::blank_disc;
+
 pub(crate) const K1: [u8; 16] = *b"\xA1KU-E1 key one!!";
 pub(crate) const K2: [u8; 16] = *b"\xB2KU-E1 key two!!";
 pub(crate) const VID: [u8; 16] = *b"\x5AKU-E1 volumeID!";
@@ -672,13 +676,8 @@ fn manual_disc(img: &EncryptedBdImage, uk_ro: &[u8], titles: &[&[usize]]) -> Dis
     let hash = libfreemkv::aacs::inf::disc_hash_hex(&libfreemkv::aacs::inf::disc_hash(uk_ro));
     Disc {
         volume_id: "KU_E1_FMTS".into(),
-        meta_title: None,
         format: libfreemkv::DiscFormat::Fmts,
-        capacity_sectors: capacity,
-        capacity_bytes: capacity as u64 * 2048,
-        layers: 1,
         titles,
-        region: libfreemkv::disc::DiscRegion::Free,
         aacs: Some(
             libfreemkv::test_util::aacs_state()
                 .disc_hash(hash)
@@ -686,12 +685,8 @@ fn manual_disc(img: &EncryptedBdImage, uk_ro: &[u8], titles: &[&[usize]]) -> Dis
                 .uk_ro(uk_ro.to_vec())
                 .build(),
         ),
-        css: None,
         encrypted: true,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: libfreemkv::ContentFormat::BdTs,
+        ..blank_disc(capacity)
     }
 }
 
@@ -856,21 +851,10 @@ pub(crate) fn branch_titles() -> Vec<libfreemkv::DiscTitle> {
 /// A clear disc of `titles`.
 pub(crate) fn disc_of(titles: Vec<libfreemkv::DiscTitle>) -> Disc {
     Disc {
-        volume_id: "T".into(),
-        meta_title: None,
         format: libfreemkv::DiscFormat::Dvd,
-        capacity_sectors: 1,
-        capacity_bytes: 2048,
-        layers: 1,
         titles,
-        region: libfreemkv::disc::DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
         content_format: libfreemkv::ContentFormat::DvdPs,
+        ..blank_disc(1)
     }
 }
 

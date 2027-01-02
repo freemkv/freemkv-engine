@@ -4,12 +4,15 @@
 //! are readable must come back with that middle recovered, not leapt
 //! over, regardless of which internal mechanism does the recovering.
 
+#[path = "common/disc.rs"]
+mod disc;
+
+use disc::blank_disc;
 use freemkv_engine::CopyOptions;
 use freemkv_engine::PatchOptions;
 use freemkv_engine::{Mapfile, SectorStatus};
-use libfreemkv::disc::DiscRegion;
 use libfreemkv::error::Result;
-use libfreemkv::{ContentFormat, Disc, DiscFormat, SectorSource};
+use libfreemkv::{Disc, DiscFormat, SectorSource};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -104,20 +107,8 @@ impl SectorSource for PatternedSectorReader {
 fn synthetic_disc(capacity_sectors: u32) -> Disc {
     Disc {
         volume_id: String::new(),
-        meta_title: None,
         format: DiscFormat::BluRay,
-        capacity_sectors,
-        capacity_bytes: capacity_sectors as u64 * SECTOR_SIZE as u64,
-        layers: 1,
-        titles: Vec::new(),
-        region: DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
+        ..blank_disc(capacity_sectors)
     }
 }
 
@@ -291,14 +282,11 @@ fn patch_block_sectors_zero_does_not_busy_spin() {
     let reporter = KindReporter::default();
 
     let opts = PatchOptions {
-        decrypt: false,
         block_sectors: Some(0),
-        full_recovery: false,
-        reverse: false,
         wedged_threshold: 0,
         progress: Some(&reporter),
         halt: Some(halt.clone()),
-        keys: None,
+        ..Default::default()
     };
 
     let outcome =
