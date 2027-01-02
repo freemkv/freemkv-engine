@@ -12,7 +12,7 @@
 
 mod common;
 
-use libfreemkv::{DirImage, Disc, ScanOptions, SectorSource};
+use freemkv_engine::{DirImage, Disc, ScanOptions, SectorSource};
 use mimalloc::MiMalloc;
 use std::alloc::{GlobalAlloc, Layout};
 use std::path::Path;
@@ -215,7 +215,7 @@ fn main() {
             continue;
         }
         let dir = std::env::temp_dir().join(format!(
-            "libfreemkv-scan-bench-{}-{}",
+            "freemkv-scan-bench-{}-{}",
             std::process::id(),
             s.name
         ));
@@ -238,7 +238,7 @@ fn main() {
         }
         if prefetch_wanted {
             let (ranges, bytes) = measure(&prefetch, iters, || {
-                libfreemkv::test_util::prefetch_scan_files(&mut img, 64).expect("prefetch")
+                freemkv_engine::test_util::prefetch_scan_files(&mut img, 64).expect("prefetch")
             });
             println!("  {ranges} ranges, {bytes} metadata bytes read back");
         }

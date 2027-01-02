@@ -841,7 +841,7 @@ impl Tally<'_> {
         *self.done = self.done.saturating_add(good.saturating_add(bad));
     }
 
-    /// Emit the run's progress as an [`Event::Pass`](crate::Event::Pass).
+    /// Emit the run's progress as an [`Event::Pass`](crate::event::Event::Pass).
     fn report(&self) {
         let pp = crate::progress::PassProgress {
             kind: crate::progress::PassKind::Extract,

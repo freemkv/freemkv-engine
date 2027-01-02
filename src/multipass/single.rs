@@ -12,8 +12,8 @@ use crate::sink::Sink;
 // scoped pass or `resume_sweep: Some(false)`. No retry loop, no abort gate.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn single_pass(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &crate::Disc,
+    reader: &mut dyn crate::SectorSource,
     iso_path: &std::path::Path,
     job: &Job,
     opts: &MultipassOpts,

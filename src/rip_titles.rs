@@ -1,7 +1,7 @@
 //! ISO/disc → MKV muxing, the multi-title rip loop, and the drive bring-up
 //! ([`open_scan`]) the disc path starts from.
 //!
-//! Resolves which titles to rip, muxes each through `libfreemkv::mux_with_keys`
+//! Resolves which titles to rip, muxes each through `crate::mux_with_keys`
 //! (`mux_url` for a URL source), and decides when a failure is fatal vs
 //! skippable. Three load-bearing behaviours: fail-fast on a disc-level key
 //! failure (every title would fail identically), cancel is a full stop (not a
@@ -55,7 +55,7 @@ pub(crate) fn log_safe(s: &str) -> String {
 /// ranks equivalent cuts. Out-of-range explicit indices are dropped (preflight blocks them).
 /// `Err` is a selection that needs review (only `Episodes`): never an empty list.
 pub fn resolve_selection(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     selection: &Selection,
     audio: &StreamFilter,
     presentation: Option<&str>,
@@ -83,15 +83,15 @@ pub enum TitleResult {
 }
 
 /// Classify the `io::Error` a single-title mux returned into a [`TitleResult`].
-/// Uses libfreemkv's typed classifiers — never string-matches E-codes. Order
+/// Uses the error's typed classifiers — never string-matches E-codes. Order
 /// matters: halt first (a user stop wins), then disc-level no-key (fail-fast),
 /// then the per-title skippable stub, else a hard failure.
 pub fn classify_title_error(e: &std::io::Error) -> TitleResult {
-    if libfreemkv::is_halt(e) {
+    if crate::is_halt(e) {
         TitleResult::Halted
-    } else if libfreemkv::is_disc_level_no_key(e) {
+    } else if crate::is_disc_level_no_key(e) {
         TitleResult::DiscLevelNoKey
-    } else if libfreemkv::is_skippable_title_stub(e) {
+    } else if crate::is_skippable_title_stub(e) {
         TitleResult::SkippableStub
     } else {
         TitleResult::Failed
@@ -152,11 +152,11 @@ pub enum RipOutcome {
     NoKey,
     /// A title the user wanted (the feature, or an explicit `-t`) failed hard.
     ///
-    /// Carries both `code` and `kind` because libfreemkv reports a failure's cause two
+    /// Carries both `code` and `kind` because a failure's cause is reported two
     /// different ways depending on its origin.
     Failed {
         title_index: usize,
-        /// libfreemkv's numeric code, when the error carried one.
+        /// The numeric code, when the error carried one.
         code: Option<u16>,
         /// The `io::ErrorKind`, which is where a passthrough OS error
         /// (`StorageFull`, `PermissionDenied`) keeps its meaning.
@@ -181,7 +181,7 @@ impl RipOutcome {
     }
 }
 
-/// The data of a libfreemkv error's `E<code>: <data>` form; empty when it has none.
+/// The data of an error's `E<code>: <data>` form; empty when it has none.
 fn error_data(e: &std::io::Error) -> String {
     let text = e.to_string();
     crate::parse_error_code(&text).map_or_else(String::new, |(_, d)| d.to_string())
@@ -295,7 +295,7 @@ where
                 );
                 sink.event(&crate::Event::TitleSkipped {
                     idx,
-                    empty: crate::error_code(&error) == Some(libfreemkv::error::E_MKV_INVALID),
+                    empty: crate::error_code(&error) == Some(crate::error::E_MKV_INVALID),
                 });
             }
             TitleAction::StopHalt => {
@@ -349,7 +349,7 @@ where
     RipOutcome::Ok { titles_written }
 }
 
-/// Mux a single title from a source URL to `dest`, driving `libfreemkv::mux_url` and
+/// Mux a single title from a source URL to `dest`, driving `crate::mux_url` and
 /// reporting through the engine [`Sink`]: its write progress is [`Sink::progress`], and
 /// [`Sink::should_cancel`] stops the mux.
 ///
@@ -359,13 +359,13 @@ where
 pub fn mux_title(
     source_url: &str,
     dest: &str,
-    input_opts: libfreemkv::InputOptions,
-    mux_opts: &libfreemkv::MuxOptions,
+    input_opts: crate::InputOptions,
+    mux_opts: &crate::MuxOptions,
     total_bytes_hint: u64,
     sink: &dyn Sink,
-) -> std::io::Result<libfreemkv::MuxOutcome> {
+) -> std::io::Result<crate::MuxOutcome> {
     let _awake = crate::KeepAwake::acquire();
-    let opts = libfreemkv::MuxOptions {
+    let opts = crate::MuxOptions {
         title_index: input_opts.title_index.unwrap_or(mux_opts.title_index),
         raw: input_opts.raw || mux_opts.raw,
         selection: input_opts.selection,
@@ -374,7 +374,7 @@ pub fn mux_title(
     let keys = input_opts.keys;
     with_mux_watcher(sink, dest, |ctx| {
         log_mux_start(sink, source_url, dest, total_bytes_hint);
-        libfreemkv::mux_url(source_url, keys.as_ref(), dest, &opts, ctx)
+        crate::mux_url(source_url, keys.as_ref(), dest, &opts, ctx)
     })
 }
 
@@ -383,12 +383,12 @@ pub fn mux_title(
 /// area of a staged ISO does not matter. `mux_opts.selection` picks the streams.
 pub(crate) fn mux_iso_title(
     path: &std::path::Path,
-    title: libfreemkv::ScannedTitle,
-    keys: &libfreemkv::keys::KeyRing,
+    title: crate::ScannedTitle,
+    keys: &crate::keys::KeyRing,
     dest: &str,
-    mux_opts: &libfreemkv::MuxOptions,
+    mux_opts: &crate::MuxOptions,
     sink: &dyn Sink,
-) -> std::io::Result<libfreemkv::MuxOutcome> {
+) -> std::io::Result<crate::MuxOutcome> {
     let hint = title.title.size_bytes;
     with_mux_watcher(sink, dest, |ctx| {
         let line = iso_mux_line(path, &title.title.playlist);
@@ -396,8 +396,8 @@ pub(crate) fn mux_iso_title(
             Level::Info,
             &format!("{line} -> {}{}", log_safe(dest), size_hint(hint)),
         );
-        let source = libfreemkv::Source::from_image(path, title);
-        libfreemkv::mux_with_keys(source, Some(keys), dest, mux_opts, ctx)
+        let source = crate::Source::from_image(path, title);
+        crate::mux_with_keys(source, Some(keys), dest, mux_opts, ctx)
     })
 }
 
@@ -430,8 +430,8 @@ fn size_hint(bytes: u64) -> String {
     }
 }
 
-// The Sink↔libfreemkv bridge every mux runs inside.
-fn with_mux_watcher<T>(sink: &dyn Sink, dest: &str, f: impl FnOnce(&libfreemkv::Ctx) -> T) -> T {
+// The bridge to the Sink every mux runs inside.
+fn with_mux_watcher<T>(sink: &dyn Sink, dest: &str, f: impl FnOnce(&crate::Ctx) -> T) -> T {
     with_mux_watcher_for(sink, dest, None, false, None, f)
 }
 
@@ -468,10 +468,10 @@ impl LatestWritten {
 pub(crate) fn with_mux_watcher_for<T>(
     sink: &dyn Sink,
     dest: &str,
-    halt: Option<libfreemkv::Halt>,
+    halt: Option<crate::Halt>,
     sink_polled: bool,
-    extra: Option<Arc<dyn libfreemkv::Events>>,
-    f: impl FnOnce(&libfreemkv::Ctx) -> T,
+    extra: Option<Arc<dyn crate::Events>>,
+    f: impl FnOnce(&crate::Ctx) -> T,
 ) -> T {
     use std::sync::mpsc;
 
@@ -483,39 +483,39 @@ pub(crate) fn with_mux_watcher_for<T>(
         halt.cancel();
     }
     let written = Arc::new(LatestWritten::default());
-    let (opened_tx, opened_rx) = mpsc::channel::<(libfreemkv::DiscTitle, Option<(u64, u64)>)>();
+    let (opened_tx, opened_rx) = mpsc::channel::<(crate::DiscTitle, Option<(u64, u64)>)>();
     let (flush_tx, flush_rx) = mpsc::channel::<(u64, u64)>();
 
     // Forwards write progress (latest value only), the output opening and flush progress.
     // Owned + 'static (an Arc and Senders), so it fits the `Ctx`'s `Arc<dyn Events>`.
     struct ChannelEvents {
         written: Arc<LatestWritten>,
-        opened: mpsc::Sender<(libfreemkv::DiscTitle, Option<(u64, u64)>)>,
+        opened: mpsc::Sender<(crate::DiscTitle, Option<(u64, u64)>)>,
         flush: mpsc::Sender<(u64, u64)>,
-        extra: Option<Arc<dyn libfreemkv::Events>>,
+        extra: Option<Arc<dyn crate::Events>>,
     }
-    impl libfreemkv::Events for ChannelEvents {
-        fn event(&self, e: &libfreemkv::Event<'_>) {
+    impl crate::Events for ChannelEvents {
+        fn event(&self, e: &crate::event::Event<'_>) {
             if let Some(extra) = &self.extra {
                 extra.event(e);
             }
             match *e {
-                libfreemkv::Event::BytesWritten { bytes, total } => {
+                crate::event::Event::BytesWritten { bytes, total } => {
                     self.written.store(bytes, total);
                 }
-                libfreemkv::Event::OutputOpened { title, file } => {
+                crate::event::Event::OutputOpened { title, file } => {
                     let _ = self.opened.send((title.clone(), file));
                 }
                 // Stop design v5 §4.5: flush progress becomes `Sink::progress(pass: "sync")`,
                 // one call per event.
-                libfreemkv::Event::BytesDurable { bytes, total } => {
+                crate::event::Event::BytesDurable { bytes, total } => {
                     let _ = self.flush.send((bytes, total));
                 }
                 _ => {}
             }
         }
     }
-    let opened = |title: &libfreemkv::DiscTitle, file| {
+    let opened = |title: &crate::DiscTitle, file| {
         sink.event(&crate::sink::Event::OutputOpened { dest, title, file });
     };
 
@@ -585,8 +585,8 @@ pub(crate) fn with_mux_watcher_for<T>(
     })
 }
 
-fn build_keyspec(credentials: Option<libfreemkv::DriveCredentials>) -> libfreemkv::KeySpec {
-    libfreemkv::KeySpec {
+fn build_keyspec(credentials: Option<crate::DriveCredentials>) -> crate::KeySpec {
+    crate::KeySpec {
         credentials,
         ..Default::default()
     }
@@ -594,8 +594,8 @@ fn build_keyspec(credentials: Option<libfreemkv::DriveCredentials>) -> libfreemk
 
 // `raw_copy` is handed on but changes nothing in the scan: an unreadable AACS key file never
 // fails it (E7031 is recorded and keys are refused later).
-fn scan_options(raw_copy: bool, halt: &libfreemkv::Halt) -> libfreemkv::ScanOptions {
-    libfreemkv::ScanOptions {
+fn scan_options(raw_copy: bool, halt: &crate::Halt) -> crate::ScanOptions {
+    crate::ScanOptions {
         raw_copy,
         halt: Some(halt.clone()),
         ..Default::default()
@@ -609,11 +609,11 @@ fn scan_options(raw_copy: bool, halt: &libfreemkv::Halt) -> libfreemkv::ScanOpti
 /// scan: an unreadable AACS key file never fails it, only records E7031 in `Disc::aacs_error`,
 /// and a decrypting rip is refused at its key step.
 pub fn open_scan(
-    target: libfreemkv::DeviceTarget,
-    credentials: Option<libfreemkv::DriveCredentials>,
+    target: crate::DeviceTarget,
+    credentials: Option<crate::DriveCredentials>,
     raw_copy: bool,
-) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
-    let (halt, progress) = (libfreemkv::Halt::new(), libfreemkv::halt::Liveness::new());
+) -> Result<crate::DiscSession, crate::Error> {
+    let (halt, progress) = (crate::Halt::new(), crate::halt::Liveness::new());
     open_scan_with(target, credentials, raw_copy, &halt, &progress)
 }
 
@@ -621,12 +621,12 @@ pub fn open_scan(
 /// ends the bring-up and the scan `Halted`, and the drive bumps `progress` per CDB and
 /// holds it `busy()` while one is in flight (T29). A Stop leaves the tray unlocked.
 pub(crate) fn open_scan_with(
-    target: libfreemkv::DeviceTarget,
-    credentials: Option<libfreemkv::DriveCredentials>,
+    target: crate::DeviceTarget,
+    credentials: Option<crate::DriveCredentials>,
     raw_copy: bool,
-    halt: &libfreemkv::Halt,
-    progress: &libfreemkv::halt::Liveness,
-) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
+    halt: &crate::Halt,
+    progress: &crate::halt::Liveness,
+) -> Result<crate::DiscSession, crate::Error> {
     open_scan_spec(target, build_keyspec(credentials), raw_copy, halt, progress)
 }
 
@@ -635,13 +635,13 @@ pub(crate) fn open_scan_with(
 /// order and under `halt`, when no other unlocker opened the drive. The session keeps them for
 /// a later scan. No key is looked up here.
 pub fn open_scan_from(
-    target: libfreemkv::DeviceTarget,
-    sources: Vec<Box<dyn libfreemkv::KeySource>>,
+    target: crate::DeviceTarget,
+    sources: Vec<Box<dyn crate::KeySource>>,
     raw_copy: bool,
-    halt: &libfreemkv::Halt,
-    progress: &libfreemkv::halt::Liveness,
-) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
-    let spec = libfreemkv::KeySpec {
+    halt: &crate::Halt,
+    progress: &crate::halt::Liveness,
+) -> Result<crate::DiscSession, crate::Error> {
+    let spec = crate::KeySpec {
         key_sources: sources,
         ..Default::default()
     };
@@ -650,20 +650,20 @@ pub fn open_scan_from(
 
 // The open, the scan and the tray lock of `open_scan_with` and `open_scan_from`.
 fn open_scan_spec(
-    target: libfreemkv::DeviceTarget,
-    spec: libfreemkv::KeySpec,
+    target: crate::DeviceTarget,
+    spec: crate::KeySpec,
     raw_copy: bool,
-    halt: &libfreemkv::Halt,
-    progress: &libfreemkv::halt::Liveness,
-) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
-    let mut session = libfreemkv::DiscSession::open_with(target, spec, halt)?;
+    halt: &crate::Halt,
+    progress: &crate::halt::Liveness,
+) -> Result<crate::DiscSession, crate::Error> {
+    let mut session = crate::DiscSession::open_with(target, spec, halt)?;
     session.attach_progress(progress);
     let opts = scan_options(raw_copy, halt);
     scan_then_lock(
         session,
         |session| session.scan_with(opts).map(drop),
         // Lock the tray so the disc can't eject mid-rip; Drive::drop unlocks it.
-        libfreemkv::DiscSession::lock_tray,
+        crate::DiscSession::lock_tray,
     )
 }
 
@@ -671,14 +671,14 @@ fn open_scan_spec(
 // fails or is stopped never leaves the tray locked.
 fn scan_then_lock<S>(
     mut session: S,
-    scan: impl FnOnce(&mut S) -> Result<(), libfreemkv::Error>,
+    scan: impl FnOnce(&mut S) -> Result<(), crate::Error>,
     lock: impl FnOnce(&mut S),
-) -> Result<S, libfreemkv::Error> {
+) -> Result<S, crate::Error> {
     scan(&mut session)?;
     lock(&mut session);
     Ok(session)
 }
 
 #[cfg(test)]
-#[path = "mux_tests.rs"]
+#[path = "rip_titles_tests.rs"]
 mod tests;

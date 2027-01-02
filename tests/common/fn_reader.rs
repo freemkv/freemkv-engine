@@ -1,5 +1,5 @@
-use libfreemkv::SectorSource;
-use libfreemkv::error::Result;
+use freemkv_engine::SectorSource;
+use freemkv_engine::error::Result;
 
 /// A disc whose reads a closure answers. See [`fn_reader`].
 pub struct FnReader<F> {

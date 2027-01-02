@@ -22,6 +22,7 @@ mod fmts;
 #[cfg(doctest)]
 mod public_api_cannot_decrypt_aacs;
 mod resolve;
+mod rip;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +30,12 @@ pub(crate) use arrival::Arrival;
 pub use evidence::{KeyEvidence, MediaId, Piece, Sampler};
 #[cfg(test)]
 pub(crate) use resolve::whole_disc_pieces;
+pub(crate) use rip::{Acquire, acquire, log_status, main_scope, scope_keyed};
+pub use rip::{
+    KeyParams, RipOutput, Traced, covers_scope, drive_credentials, drive_credentials_with,
+    key_source_factory, key_sources, key_status, key_url_rejection, resolve_for_rip,
+    resolve_for_rip_observed, resolve_for_rip_traced, resolve_loose_clip, rip_scope,
+};
 
 // Range comparisons made on this thread.
 #[cfg(test)]
@@ -537,8 +544,9 @@ impl KeyRing {
         self.0.requests
     }
 
-    /// The rip's on-arrival proof record, shared by every clone of this set (J16).
-    pub fn proof_cache(&self) -> &ProofCache {
+    // The rip's on-arrival proof record, shared by every clone of this set (J16).
+    #[cfg(test)]
+    pub(crate) fn proof_cache(&self) -> &ProofCache {
         &self.0.proofs
     }
 

@@ -3,12 +3,12 @@
 //! keys), and the on-arrival proof's side reads never reach the damage classifier.
 
 use super::read_error::CLASSIFIED;
+use crate::keys::{KeyRing, KeyScope};
 use crate::test_fixtures::{
     Answer, Calls, Damage, Drive, Fx, K1, bd_image, factory, resolve, run_image,
 };
+use crate::test_util::CountingSource;
 use crate::{CopyOptions, Job, PatchOptions, SweepOptions};
-use libfreemkv::keys::{KeyRing, KeyScope};
-use libfreemkv::test_util::CountingSource;
 use std::sync::Arc;
 
 // Two clips of one key, K1: clip 0 proves it; clip 1 is left Lazy when every probe of it
@@ -25,7 +25,7 @@ fn lazy_fixture() -> (Fx, Drive, KeyRing) {
         KeyScope::WholeDisc,
         &f,
         Default::default(),
-        &libfreemkv::Ctx::default(),
+        &crate::Ctx::default(),
     )
     .unwrap()
     .keys;
@@ -153,7 +153,7 @@ fn passes_share_one_set_and_never_ask() {
         KeyScope::WholeDisc,
         &f,
         Default::default(),
-        &libfreemkv::Ctx::default(),
+        &crate::Ctx::default(),
     )
     .unwrap()
     .keys;
@@ -199,13 +199,13 @@ fn copy_refuses_decrypting_aacs_without_a_set() {
         ..Default::default()
     };
     let err = crate::copy(&fx.disc, &mut fx.source(), &iso, &opts).unwrap_err();
-    assert_eq!(err.code(), libfreemkv::error::E_NO_DISC_KEY, "{err}");
+    assert_eq!(err.code(), crate::error::E_NO_DISC_KEY, "{err}");
     assert!(!iso.exists(), "refused before any output");
 }
 
 // Every engine decrypt gate over `disc`: copy, sweep, patch, preflight, a run and
 // a single-pass multipass_rip, each decrypting, each with `keys` (via `Job.keys`).
-fn every_gate_passes(fx: &Fx, disc: &libfreemkv::Disc, keys: Option<KeyRing>) {
+fn every_gate_passes(fx: &Fx, disc: &crate::Disc, keys: Option<KeyRing>) {
     let dir = tempfile::tempdir().unwrap();
     let iso = |n: &str| dir.path().join(n);
     let copy = CopyOptions {
@@ -278,7 +278,7 @@ fn legacy_banked_keys_pass_no_engine_gate() {
     let iso = |n: &str| dir.path().join(n);
     let no_key = |r: crate::Result<()>, gate: &str| {
         let e = r.expect_err(gate);
-        assert_eq!(e.code(), libfreemkv::error::E_NO_DISC_KEY, "{gate}: {e}");
+        assert_eq!(e.code(), crate::error::E_NO_DISC_KEY, "{gate}: {e}");
     };
     let copy = CopyOptions {
         decrypt: true,
@@ -361,10 +361,10 @@ fn only_a_stop_is_not_a_pass_failure() {
     assert!(SendStall::Halted.pass_error().is_none());
     assert!(matches!(
         SendStall::Stalled.pass_error(),
-        Some(libfreemkv::Error::PipelineJoinTimeout)
+        Some(crate::Error::PipelineJoinTimeout)
     ));
     assert!(matches!(
         SendStall::ConsumerGone.pass_error(),
-        Some(libfreemkv::Error::PipelineConsumerGone)
+        Some(crate::Error::PipelineConsumerGone)
     ));
 }

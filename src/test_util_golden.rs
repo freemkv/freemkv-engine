@@ -2,7 +2,7 @@
 //! what a path produced today (output hashes, loss counters, gate verdicts). A later change
 //! must reproduce every cell exactly, or re-bless it on purpose.
 //!
-//! Re-bless every cell: `FREEMKV_BLESS_GOLDENS=1 cargo test --lib parity_` (libfreemkv) or
+//! Re-bless every cell: `FREEMKV_BLESS_GOLDENS=1 cargo test --lib parity_`, or
 //! `FREEMKV_BLESS_GOLDENS=1 cargo test --test parity_goldens` (engine), then review the
 //! `git diff` of `tests/goldens/` and name the reason in the commit message.
 

@@ -8,9 +8,9 @@
 mod common;
 
 use common::{bench_mib, encrypted_units, measure, repeat, report, setup, wanted};
-use libfreemkv::decrypt::DecryptKeys;
-use libfreemkv::sector::{DecryptingSectorSource, SectorSource};
-use libfreemkv::test_util::{MemSource, decrypt_unit, keyed_reader};
+use freemkv_engine::decrypt::DecryptKeys;
+use freemkv_engine::sector::{DecryptingSectorSource, SectorSource};
+use freemkv_engine::test_util::{MemSource, decrypt_unit, keyed_reader};
 
 // The allocator the app uses.
 #[global_allocator]

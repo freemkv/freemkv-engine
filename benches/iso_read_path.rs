@@ -9,8 +9,8 @@
 mod common;
 
 use common::{bench_mib, encrypted_unit, measure, on_disk, repeat, report, setup, wanted};
-use libfreemkv::sector::{FileSectorSource, SectorSource};
-use libfreemkv::test_util::keyed_reader;
+use freemkv_engine::sector::{FileSectorSource, SectorSource};
+use freemkv_engine::test_util::keyed_reader;
 use std::io::Write;
 
 // The allocator the app uses.

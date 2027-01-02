@@ -1,12 +1,12 @@
 use super::*;
 use crate::image::scan_hook::{self, At};
+use crate::keys::{KeyRing, KeyScope};
 use crate::test_fixtures::{
     Answer, Calls, Damage, Drive, Fx, Host, K1, K2, assert_err, bd_image, disc_of, edit_map,
     factory, fn_reader, resolve,
 };
+use crate::{Error, SectorSource};
 use crate::{Level, NoopSink, SectorStatus, mapfile_path_for};
-use libfreemkv::keys::{KeyRing, KeyScope};
-use libfreemkv::{Error, SectorSource};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +31,7 @@ fn disc_image(clips: &[Option<[u8; 16]>], declared: usize) -> (Fx, tempfile::Tem
     (fx, dir, iso)
 }
 
-fn with<'a>(f: libfreemkv::KeySourceFactory) -> RunWith<'a> {
+fn with<'a>(f: crate::KeySourceFactory) -> RunWith<'a> {
     RunWith {
         sources: Some(f),
         ..RunWith::default()
@@ -70,7 +70,7 @@ fn holding_title<'a>(
         keys: Some(keys_for(fx, KeyScope::WholeDisc)),
         held: Some(Held::Title {
             reader: Box::new(reader),
-            title: Box::new(libfreemkv::ScannedTitle::of(&fx.disc, 0).unwrap()),
+            title: Box::new(crate::ScannedTitle::of(&fx.disc, 0).unwrap()),
         }),
         title,
         ..RunWith::default()
@@ -191,12 +191,12 @@ fn an_image_plan_copies_the_image_decrypted() {
     assert!(copy.complete, "{copy:?}");
     assert_eq!(
         names,
-        Some(libfreemkv::whole_disc::DecryptedNames::Renamed {
+        Some(crate::whole_disc::DecryptedNames::Renamed {
             mirror_sectors_restored: 0
         })
     );
-    let mut out = libfreemkv::FileSectorSource::open(&dst).unwrap();
-    let fs = libfreemkv::read_filesystem(&mut out).unwrap();
+    let mut out = crate::FileSectorSource::open(&dst).unwrap();
+    let fs = crate::read_filesystem(&mut out).unwrap();
     assert!(fs.file_extents(&mut out, "/SCAA/Unit_Key_RO.inf").is_ok());
     assert!(fs.find_dir("/AACS").is_none());
     assert_eq!(
@@ -448,7 +448,7 @@ fn image_title_run(
     out: &Path,
     titles: Selection,
     keying: Keying,
-    halt: Option<libfreemkv::Halt>,
+    halt: Option<crate::Halt>,
 ) -> (crate::Result<Report>, bool) {
     let filtered = crate::StreamChoice {
         subtitles: crate::SubtitleFilter {
@@ -495,14 +495,14 @@ fn sound(keying: Keying) -> &'static str {
 fn held_keys(fx: &Fx, source: &str) -> KeyRing {
     let scope = |n: usize| KeyScope::Titles((0..n).collect());
     let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
-    // libfreemkv's scan, not the engine's: the scan-count test counts only the run's.
+    // the scan, not the engine's: the scan-count test counts only the run's.
     let scanned = match crate::ImageSource::from_url(source).unwrap() {
-        crate::ImageSource::Iso(p) => libfreemkv::scan_iso(&p, Default::default()),
-        crate::ImageSource::Dir(p) => libfreemkv::scan_dir(&p, Default::default()),
+        crate::ImageSource::Iso(p) => crate::scan_iso(&p, Default::default()),
+        crate::ImageSource::Dir(p) => crate::scan_dir(&p, Default::default()),
     };
     let own = scanned.and_then(|(disc, mut reader)| {
-        let opts = libfreemkv::keys::AcquireOptions::default();
-        let ctx = libfreemkv::Ctx::default();
+        let opts = crate::keys::AcquireOptions::default();
+        let ctx = crate::Ctx::default();
         let scope = scope(disc.titles.len());
         KeyRing::acquire_for_disc(&disc, &mut *reader, scope, &f, opts, &ctx)
     });
@@ -532,7 +532,7 @@ fn duplicate_only_folder(fx: &Fx, root: &Path) {
 
 // The UDF image of the disc folder `root`, written to `iso`.
 fn iso_of_folder(root: &Path, iso: &Path) {
-    let mut img = libfreemkv::DirImage::open(root).unwrap();
+    let mut img = crate::DirImage::open(root).unwrap();
     let mut bytes = vec![0u8; img.capacity_sectors() as usize * 2048];
     for (lba, sector) in bytes.chunks_mut(2048).enumerate() {
         img.read_sectors(lba as u32, 1, sector, false).unwrap();
@@ -541,7 +541,7 @@ fn iso_of_folder(root: &Path, iso: &Path) {
 }
 
 // A sweep's sidecar for `iso`, of `disc`: its hash, every sector read but `unread`.
-fn swept_sidecar(disc: &libfreemkv::Disc, iso: &Path, unread: Option<(u32, u32)>) {
+fn swept_sidecar(disc: &crate::Disc, iso: &Path, unread: Option<(u32, u32)>) {
     let total = std::fs::metadata(iso).unwrap().len();
     let mut map = crate::Mapfile::create(&mapfile_path_for(iso), total, "t").unwrap();
     map.record(0, total, SectorStatus::Finished).unwrap();
@@ -730,7 +730,7 @@ fn an_image_title_run_scans_the_image_once() {
 }
 
 // A Stop raised before the image scan, as it starts (past the engine's own check, so only
-// libfreemkv's scan can stop it) or as it completes ends a non-explicit title run `Halted`
+// the scan can stop it) or as it completes ends a non-explicit title run `Halted`
 // with no output: the scan itself honours it, and no work follows it.
 #[test]
 fn a_stop_around_the_image_scan_halts_the_title_run() {
@@ -757,7 +757,7 @@ fn a_stop_around_the_image_scan_halts_the_title_run() {
             };
             for titles in selections {
                 for when in [When::BeforeScan, When::AtScanStart, When::AtScanEnd] {
-                    let halt = libfreemkv::Halt::new();
+                    let halt = crate::Halt::new();
                     if when == When::BeforeScan {
                         halt.cancel();
                     }
@@ -812,9 +812,9 @@ fn a_stop_from_the_sink_during_the_mux_halts_the_title_run() {
     // The title's reader, whose first read after the Stop lasts until the watcher has seen it:
     // `halt` cancelled (5 s at most), or without one ten times the watcher's 100 ms poll.
     struct Slow {
-        inner: libfreemkv::test_util::MemSource,
+        inner: crate::test_util::MemSource,
         stop: Arc<AtomicBool>,
-        halt: Option<libfreemkv::Halt>,
+        halt: Option<crate::Halt>,
         waited: bool,
     }
     impl SectorSource for Slow {
@@ -827,7 +827,7 @@ fn a_stop_from_the_sink_during_the_mux_halts_the_title_run() {
             count: u16,
             buf: &mut [u8],
             recovery: bool,
-        ) -> Result<usize, libfreemkv::Error> {
+        ) -> Result<usize, crate::Error> {
             if self.stop.load(Ordering::SeqCst) && !self.waited {
                 self.waited = true;
                 match &self.halt {
@@ -846,7 +846,7 @@ fn a_stop_from_the_sink_during_the_mux_halts_the_title_run() {
 
     let fx = bd_image(&[Some(K1)], 1);
     let dir = tempfile::tempdir().unwrap();
-    for halt in [Some(libfreemkv::Halt::new()), None] {
+    for halt in [Some(crate::Halt::new()), None] {
         let own = halt.is_some();
         let out = dir.path().join(format!("{own}.mkv"));
         let p = plan("disc://", &url("mkv", &out));
@@ -908,19 +908,16 @@ fn hddvd_folder(root: &Path) {
         std::fs::write(p, bytes).unwrap();
     };
     write("HVDVD_TS/FEATURE.EVO", &evo);
-    let vtkf = libfreemkv::test_util::unit_key_ro(
-        libfreemkv::aacs::mkb::AacsVersion::V10,
-        &[[0xEE; 16]],
-        &[1],
-    );
+    let vtkf =
+        crate::test_util::unit_key_ro(crate::aacs::mkb::AacsVersion::V10, &[[0xEE; 16]], &[1]);
     write("AACS/VTKF000.AACS", &vtkf);
     write("AACS/MKBROM.AACS", &[0u8; 2048]);
-    // libfreemkv lays out a BD or DVD tree only; the scan reads HVDVD_TS before VIDEO_TS.
+    // A folder image lays out a BD or DVD tree only; the scan reads HVDVD_TS before VIDEO_TS.
     std::fs::create_dir_all(root.join("VIDEO_TS")).unwrap();
 }
 
 // A title run over a source whose scan found no titles is the source's refusal (E_NO_STREAMS,
-// as libfreemkv's mux of an empty title list), never an invalid destination URL.
+// as the mux of an empty title list), never an invalid destination URL.
 #[test]
 fn a_title_run_over_a_disc_with_no_titles_is_no_streams() {
     let empty = disc_of(Vec::new());
@@ -1039,7 +1036,7 @@ fn a_keyed_main_movie_title_run_muxes_the_audio_preferred_cut() {
 fn muxed_audio(p: &Plan, with: RunWith<'_>, out: &Path) -> Vec<String> {
     muxed(run_with(p, with, &NoopSink));
     let file = std::io::BufReader::new(std::fs::File::open(out).unwrap());
-    let probe = libfreemkv::probe_mkv_with_cues(file).unwrap();
+    let probe = crate::probe_mkv_with_cues(file).unwrap();
     probe.tracks.into_iter().map(|t| t.language).collect()
 }
 
@@ -1059,7 +1056,7 @@ fn a_held_key_main_movie_run_with_its_own_selection_still_follows_the_audio() {
     let with = RunWith {
         keys: Some(held_keys(&fx, &source)),
         title: TitleOptions {
-            selection: Some(libfreemkv::StreamSelection::default()),
+            selection: Some(crate::StreamSelection::default()),
             ..TitleOptions::default()
         },
         ..RunWith::default()
@@ -1127,7 +1124,7 @@ fn key_params_data_round_trips_its_fields() {
 // same order, and `cert_keydb` adds none.
 #[test]
 fn each_key_setting_gives_certificates_and_keys_the_same_sources() {
-    let labels = |s: &[Box<dyn libfreemkv::KeySource>]| -> Vec<&'static str> {
+    let labels = |s: &[Box<dyn crate::KeySource>]| -> Vec<&'static str> {
         s.iter().map(|k| k.label()).collect()
     };
     let dir = tempfile::tempdir().unwrap();
@@ -1160,7 +1157,7 @@ fn each_key_setting_gives_certificates_and_keys_the_same_sources() {
         assert_eq!(labels(&keys), want, "{data:?}");
         // The keydb's own certificate is there; the service is not asked here.
         if want.first() == Some(&"keydb") {
-            assert_eq!(sources[0].host_certs(None).len(), 1, "{data:?}");
+            assert_eq!(sources[0].host_certs(None).unwrap().len(), 1, "{data:?}");
         }
     }
 }
@@ -1196,18 +1193,18 @@ fn a_stop_ends_a_drive_scan_that_waits_for_its_certificate_source() {
         ..KeyParamsData::default()
     };
     let image = bd_image(&[Some(K1)], 1).img.image.clone();
-    let halt = libfreemkv::Halt::new();
+    let halt = crate::Halt::new();
     let (ended, scan_end) = channel();
     let under = halt.clone();
     std::thread::spawn(move || {
-        let (t, _fake) = libfreemkv::test_util::FakeTransport::new();
-        let drive = libfreemkv::Drive::from_transport(Box::new(t.with_image(image)));
-        let opts = libfreemkv::ScanOptions {
+        let (t, _fake) = crate::test_util::FakeTransport::new();
+        let drive = crate::Drive::from_transport(Box::new(t.with_image(image)));
+        let opts = crate::ScanOptions {
             key_sources: data.sources(),
             halt: Some(under),
             ..Default::default()
         };
-        let mut session = libfreemkv::DiscSession::from_drive(drive);
+        let mut session = crate::DiscSession::from_drive(drive);
         let _ = ended.send(session.scan_with(opts).map(drop));
     });
     // Opening a pipe to write waits for its reader; held open, it gives the reader nothing.
@@ -1276,7 +1273,7 @@ fn a_stopped_or_wedged_copy_is_never_renamed() {
         complete: false,
         halted,
     };
-    let eh = crate::EngineHalt::new(&libfreemkv::Halt::new(), None);
+    let eh = crate::EngineHalt::new(&crate::Halt::new(), None);
     assert!(image_names(&copy(true), None, &eh, &path, &fx.disc).is_none());
     assert!(image_names(&copy(false), None, &eh, &path, &fx.disc).is_some());
     eh.mark_wedged();
@@ -1520,7 +1517,7 @@ fn a_staged_patch_pass_over_a_blanked_unit_is_not_complete() {
         let mut image = fx.img.image.clone();
         if garbled {
             let at = (fx.clip(0).0 + 15) as usize * 2048;
-            libfreemkv::test_util::damage_unit_seed(&mut image[at..at + 6144]);
+            crate::test_util::damage_unit_seed(&mut image[at..at + 6144]);
         }
         let dir = tempfile::tempdir().unwrap();
         let dst = dir.path().join("o.iso");
@@ -1601,7 +1598,7 @@ fn an_image_or_folder_run_reports_to_the_front_ends_listener() {
     for scheme in ["iso", "dir"] {
         let heard = Arc::new(AtomicUsize::new(0));
         let count = heard.clone();
-        let listener: Arc<dyn libfreemkv::Events> = Arc::new(move |_: &libfreemkv::Event<'_>| {
+        let listener: Arc<dyn crate::Events> = Arc::new(move |_: &crate::event::Event<'_>| {
             count.fetch_add(1, Ordering::SeqCst);
         });
         let p = plan(&url("iso", &src), &url(scheme, &dir.path().join(scheme)));
@@ -1835,8 +1832,8 @@ fn force_decides_a_non_empty_folder() {
 fn a_locked_run_does_not_wait_for_the_lock_its_caller_holds() {
     let (_, dir, src) = disc_image(&[Some(K1)], 1);
     let dst = dir.path().join("o.iso");
-    let halt = libfreemkv::Halt::new();
-    let _held = libfreemkv::io::artifact_lock::ArtifactLock::acquire(&dst, &[], &halt).unwrap();
+    let halt = crate::Halt::new();
+    let _held = crate::io::artifact_lock::ArtifactLock::acquire(&dst, &[], &halt).unwrap();
     let p = plan(&url("iso", &src), &url("iso", &dst));
     let run = RunWith {
         locked: true,
@@ -1984,7 +1981,7 @@ fn a_title_run_judges_by_the_mapfile_it_read_before_its_scan() {
 }
 
 // An open of `iso` with the caller's scan `disc`, up to its keys.
-fn probe_with(iso: &Path, disc: libfreemkv::Disc) -> crate::Result<()> {
+fn probe_with(iso: &Path, disc: crate::Disc) -> crate::Result<()> {
     let opts = crate::OpenImageOptions {
         disc: Some(disc),
         ..crate::OpenImageOptions::known(KeyRing::none())
@@ -2040,8 +2037,8 @@ fn a_decrypted_image_opens_with_the_scan_of_its_disc() {
     let dst = dir.path().join("out.iso");
     let p = plan(&url("iso", &src), &url("iso", &dst));
     run_with(&p, keydb(&[K1, K2]), &NoopSink).expect("the image copies");
-    let mut out = libfreemkv::FileSectorSource::open(&dst).unwrap();
-    let fs = libfreemkv::read_filesystem(&mut out).unwrap();
+    let mut out = crate::FileSectorSource::open(&dst).unwrap();
+    let fs = crate::read_filesystem(&mut out).unwrap();
     assert!(fs.find_dir("/AACS").is_none());
 
     let scan = || bd_image(&[Some(K1), Some(K2)], 2).disc;
@@ -2107,10 +2104,7 @@ fn a_whole_disc_run_from_a_stopped_image_is_refused() {
 }
 
 /// `drive`, asking `first` before each read whether it fails.
-fn guarded(
-    drive: Drive,
-    mut first: impl FnMut() -> libfreemkv::Result<()> + Send,
-) -> impl SectorSource {
+fn guarded(drive: Drive, mut first: impl FnMut() -> crate::Result<()> + Send) -> impl SectorSource {
     let mut inner = drive;
     fn_reader(inner.capacity_sectors(), move |lba, count, buf| {
         first()?;
@@ -2133,17 +2127,17 @@ fn a_stopped_scoped_pass_does_not_read_its_mapfile_back() {
             ..crate::Job::new("disc://", dst.display().to_string())
         };
         let mut drive = Drive::new(&fx.img.image);
-        let pass = |reader: &mut dyn SectorSource, op: &libfreemkv::Halt| {
+        let pass = |reader: &mut dyn SectorSource, op: &crate::Halt| {
             let eh = crate::EngineHalt::new(op, None);
             let sink = crate::NoopSink;
             scoped_pass(&fx.disc, reader, &dst, &job, true, &staged, &sink, &eh).expect("a pass")
         };
         if patching {
             drive.set(Damage::Range(at + 3, at + 4));
-            let first = pass(&mut drive, &libfreemkv::Halt::new());
+            let first = pass(&mut drive, &crate::Halt::new());
             assert!(first.bytes_pending > 0, "{first:?}");
         }
-        let op = libfreemkv::Halt::new();
+        let op = crate::Halt::new();
         let before = TITLES_READS.get();
         // Stop is pressed at the first read.
         let stop = op.clone();
@@ -2193,7 +2187,7 @@ fn a_hung_outputs_lock_is_not_deleted() {
     };
     run_with(&p, run, &NoopSink).expect("a result");
     assert!(patching.load(Ordering::SeqCst), "no retry pass ran");
-    assert!(libfreemkv::io::artifact_lock::lock_path(&dst).exists());
+    assert!(crate::io::artifact_lock::lock_path(&dst).exists());
 }
 
 // A default language that no track of the title has, or that is no language, is said.
@@ -2256,11 +2250,11 @@ fn a_null_map_is_never_kept_in_a_folder_others_can_change() {
 #[test]
 fn a_default_language_only_a_side_track_has_is_reported() {
     use crate::test_fixtures::{AUDIO_PID, add_german_audio};
-    use libfreemkv::{LabelPurpose, PidFilter, Stream, StreamSelection};
+    use crate::{LabelPurpose, PidFilter, Stream, StreamSelection};
     let fx = bd_image(&[Some(K1)], 1);
     let mut plain = fx.disc.titles[0].clone();
     add_german_audio(&mut plain);
-    let german = |change: &dyn Fn(&mut libfreemkv::AudioStream)| {
+    let german = |change: &dyn Fn(&mut crate::AudioStream)| {
         let mut title = plain.clone();
         for stream in &mut title.streams {
             if let Stream::Audio(a) = stream
@@ -2271,7 +2265,7 @@ fn a_default_language_only_a_side_track_has_is_reported() {
         }
         title
     };
-    let warnings = |asked: Option<&str>, title: &libfreemkv::DiscTitle, kept: &StreamSelection| {
+    let warnings = |asked: Option<&str>, title: &crate::DiscTitle, kept: &StreamSelection| {
         let sink = Recorder::default();
         warn_default_language(asked, title, kept, &sink);
         sink.lines(Level::Warn)
@@ -2293,7 +2287,7 @@ fn a_default_language_only_a_side_track_has_is_reported() {
     }
     let private = german(&|a| a.language = "qaa".into());
     assert!(warnings(Some("QAA"), &private, &all).is_empty());
-    let silent = libfreemkv::DiscTitle::empty();
+    let silent = crate::DiscTitle::empty();
     assert!(warnings(Some("German"), &silent, &all).is_empty());
     for asked in [None, Some(""), Some("und")] {
         assert!(warnings(asked, &plain, &all).is_empty(), "{asked:?}");

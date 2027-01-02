@@ -38,14 +38,4 @@ impl Disc {
     ) -> Ordering {
         titles::main_feature_order(a, b, capacity_bytes, ra, rb)
     }
-
-    /// [`titles::sort_main_feature`]: `titles[0]` is then the main feature.
-    pub fn sort_titles_by_main_feature(
-        titles: &mut Vec<DiscTitle>,
-        capacity_bytes: u64,
-        hint: Option<&FeaturePlaylistHint>,
-        nav_feature: Option<u16>,
-    ) {
-        titles::sort_main_feature(titles, capacity_bytes, hint, nav_feature)
-    }
 }

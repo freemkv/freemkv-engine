@@ -696,22 +696,25 @@ fn stop_during_ake_returns_halted() {
 }
 
 #[derive(Clone, Default)]
-struct SpySource(Arc<Mutex<Vec<Option<u32>>>>);
+struct SpySource(Arc<std::sync::atomic::AtomicUsize>);
 impl crate::KeySource for SpySource {
     fn get_unit_keys(
         &self,
         _ctx: &dyn crate::keysource::ResolveCtx,
-    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+    ) -> std::result::Result<Vec<crate::aacs::types::UnitKey>, crate::keysource::Error> {
         Ok(Vec::new())
     }
-    fn host_certs(&self, mkb: Option<u32>) -> Vec<crate::aacs::types::HostCert> {
-        self.0.lock().unwrap().push(mkb);
-        vec![test_hc()]
+    fn host_certs(
+        &self,
+        _halt: Option<&crate::keysource::Halt>,
+    ) -> std::result::Result<Vec<crate::aacs::types::HostCert>, crate::keysource::Error> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![test_hc()])
     }
 }
 
 #[test]
-fn cert_sources_receive_no_mkb_hint() {
+fn a_scan_asks_the_key_source_for_certificates() {
     let spy = SpySource::default();
     let mut rig = Rig::new(bd_disc(Some(true)), |_| {});
     let opts = ScanOptions {
@@ -719,9 +722,7 @@ fn cert_sources_receive_no_mkb_hint() {
         ..Default::default()
     };
     let _ = Disc::scan(&mut rig.drive, &opts);
-    let seen = spy.0.lock().unwrap().clone();
-    assert!(!seen.is_empty());
-    assert!(seen.iter().all(Option::is_none), "{seen:?}");
+    assert_ne!(spy.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -1140,12 +1141,15 @@ impl crate::KeySource for BusyProbe {
     fn get_unit_keys(
         &self,
         _ctx: &dyn crate::keysource::ResolveCtx,
-    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+    ) -> std::result::Result<Vec<crate::aacs::types::UnitKey>, crate::keysource::Error> {
         Ok(Vec::new())
     }
-    fn host_certs(&self, _mkb: Option<u32>) -> Vec<crate::aacs::types::HostCert> {
+    fn host_certs(
+        &self,
+        _halt: Option<&crate::keysource::Halt>,
+    ) -> std::result::Result<Vec<crate::aacs::types::HostCert>, crate::keysource::Error> {
         self.1.lock().unwrap().push(self.0.is_busy());
-        vec![test_hc()]
+        Ok(vec![test_hc()])
     }
 }
 
@@ -1460,7 +1464,56 @@ fn a_dead_bus_under_the_index_ends_a_capture_that_needs_it() {
     assert_eq!(cap.version, 2, "UHD's stride when nothing says");
 }
 
-// The key files read for a key service carry the stride too. A certificate that hangs the drive
+// Unit_Key_RO.inf, the MKB and the key stride, as the scan of an image reads them.
+fn key_inputs(
+    reader: &mut dyn SectorSource,
+    udf: &crate::udf::UdfFs,
+) -> Result<(Vec<u8>, Vec<u8>, u8)> {
+    use super::encrypt::{CaptureFrom, capture};
+    let mut reads = ScanReads::new(reader);
+    let cap = capture(&mut reads, udf, CaptureFrom::Image);
+    let cap = reads.verdict(cap)?;
+    Ok((cap.uk_ro?, cap.mkb, cap.version))
+}
+
+// A rip reads /AACS/Unit_Key_RO.inf and the MKB through this. A file in several long
+// allocation descriptors (UHD, large Blu-ray) must come whole, not cut to its first extent.
+#[test]
+fn read_aacs_inputs_reads_long_ad_files_in_full() {
+    let files = vec![
+        file_ads("Unit_Key_RO.inf", 22, &[(100, 2048), (300, 2048)], true),
+        file_with("MKB_RO.inf", 23, 500, vec![0xCC; 2048], true),
+    ];
+    let (mut disc, fs) = mount(&dir("", 10, vec![], vec![dir("AACS", 20, files, vec![])]));
+    disc.put_bytes(PART_START + 100, &[0xAA; 2048]);
+    disc.put_bytes(PART_START + 300, &[0xBB; 2048]);
+    let (inf, _mkb, _version) = key_inputs(&mut disc, &fs).expect("both files read");
+    assert_eq!(inf.len(), 4096);
+    assert!(inf[..2048].iter().all(|&b| b == 0xAA));
+    assert!(inf[2048..].iter().all(|&b| b == 0xBB));
+}
+
+// HD DVD keeps its AACS files under /ANY!/ (VTKF000.AACS, MKBROM.AACS), and there is no /AACS
+// here: the candidates fall through to it without asking for the kind of disc.
+#[test]
+fn read_aacs_inputs_falls_through_to_hddvd_any_dir() {
+    let mut vtkf = vec![0u8; 2048];
+    vtkf[..12].copy_from_slice(b"DVD_HD_V_TKF");
+    // A type-0x10 version record of AACS 1.0 (HD DVD).
+    let mut mkb = vec![0u8; 2048];
+    mkb[..12].copy_from_slice(&[
+        0x10, 0x00, 0x00, 0x0C, 0x00, 0x04, 0x10, 0x03, 0x00, 0x00, 0x00, 0x03,
+    ]);
+    let files = vec![
+        file_with("VTKF000.AACS", 22, 100, vtkf, true),
+        file_with("MKBROM.AACS", 23, 200, mkb, true),
+    ];
+    let (mut disc, fs) = mount(&dir("", 10, vec![], vec![dir("ANY!", 20, files, vec![])]));
+    let (inf, _mkb, _version) = key_inputs(&mut disc, &fs).expect("the /ANY!/ files read");
+    assert_eq!(&inf[..12], b"DVD_HD_V_TKF");
+}
+
+// The capture finds the stride too. A certificate that hangs the drive
 // leaves it to the MKB; a dead bus is no answer, so none is guessed.
 #[test]
 fn the_key_input_read_goes_on_past_a_hanging_certificate_only() {
@@ -1468,7 +1521,7 @@ fn the_key_input_read_goes_on_past_a_hanging_certificate_only() {
         let mem = bd_disc(Some(false));
         let mut src = FaultyDisc::new(mem, &[CERT_LBA], timed_out, 0).after(after);
         let udf = crate::udf::read_filesystem(&mut src).expect("udf");
-        Disc::read_aacs_inputs_from_reader(&mut src, &udf).map(|(inf, _, version)| (inf, version))
+        key_inputs(&mut src, &udf).map(|(inf, _, version)| (inf, version))
     };
     let hang = read(AfterFault::SameSectors);
     assert_eq!(hang.ok(), Some((vec![0xAB; 64], 1)));
@@ -1719,7 +1772,7 @@ fn the_key_inputs_of_a_disc_without_an_mkb_are_read() {
     let uk = file_with("Unit_Key_RO.inf", 40, 600, vec![0xAB; 64], false);
     let mut mem = bd_disc_with_aacs(vec![uk]);
     let udf = crate::udf::read_filesystem(&mut mem).expect("udf");
-    let (inf, mkb, _) = Disc::read_aacs_inputs_from_reader(&mut mem, &udf).expect("key inputs");
+    let (inf, mkb, _) = key_inputs(&mut mem, &udf).expect("key inputs");
     assert_eq!(inf, vec![0xAB; 64]);
     assert!(mkb.is_empty());
 }

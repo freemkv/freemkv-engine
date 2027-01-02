@@ -122,7 +122,7 @@ pub fn encrypted_unit(n: u32, key: &[u8; 16]) -> Vec<u8> {
         p[0] |= 0xC0;
         p[4] = 0x47;
     }
-    assert!(libfreemkv::test_util::encrypt_unit(&mut u, key));
+    assert!(freemkv_engine::test_util::encrypt_unit(&mut u, key));
     u
 }
 

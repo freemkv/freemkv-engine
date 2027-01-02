@@ -4,8 +4,8 @@
 //!
 //! ```no_run
 //! # fn run() -> std::io::Result<()> {
-//! let (opts, ctx) = (libfreemkv::MuxOptions::default(), libfreemkv::Ctx::default());
-//! let done = libfreemkv::mux_url("iso://Disc.iso", None, "mkv://Movie.mkv", &opts, &ctx)?;
+//! let (opts, ctx) = (freemkv_engine::MuxOptions::default(), freemkv_engine::Ctx::default());
+//! let done = freemkv_engine::mux_url("iso://Disc.iso", None, "mkv://Movie.mkv", &opts, &ctx)?;
 //! assert!(done.completed && done.undelivered_streams.is_empty());
 //! # Ok(())
 //! # }
@@ -55,31 +55,7 @@ pub(crate) mod stdio;
 pub(crate) mod videomap;
 
 pub(crate) use mpeg::ps;
-#[cfg(not(feature = "bench-internals"))]
 pub(crate) use mpeg::ts;
-
-// `bench.yml` also builds `bench_internals.rs` in older versions, so it uses their names.
-#[cfg(feature = "bench-internals")]
-pub(crate) mod ts {
-    pub(crate) use mpeg::ts::*;
-    pub(crate) use packetizer::Packet as PesPacket;
-}
-#[cfg(feature = "bench-internals")]
-mod mkv {
-    pub(super) use ::mkv::{MkvMuxer, MkvTrack};
-}
-#[cfg(feature = "bench-internals")]
-mod codec {
-    pub(super) use packetizer::codec::{
-        AccessUnit as Frame, CodecParser, ac3, crc, parser_for_codec,
-    };
-}
-
-/// Bench-only wrappers over the crate-private mux stages. Not API.
-#[cfg(feature = "bench-internals")]
-#[doc(hidden)]
-#[path = "bench_internals.rs"]
-pub mod __bench;
 
 // `demux://`/`fvi://` sinks are built internally by `output()`; not public API.
 // The provenance types ARE public: `output()` takes a `SourceInfo` so an `fvi://`

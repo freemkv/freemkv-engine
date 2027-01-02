@@ -10,9 +10,9 @@ use super::{RemuxJob, RemuxReport};
 use crate::engine_halt::EngineHalt;
 use crate::if_found;
 use crate::image::ImageSource;
+use crate::io::ArtifactLock;
 use crate::sink::{Event, Level, Sink};
 use crate::speed::{file_speed, rated};
-use libfreemkv::io::ArtifactLock;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -42,20 +42,18 @@ pub(super) fn refuse_own_source(job: &RemuxJob) -> io::Result<()> {
         ImageSource::Dir(root) => crate::plan::writes_over(root, p),
     };
     if writes(&job.target) || writes(&partial_path(&job.target)) {
-        return Err(libfreemkv::Error::RemuxStagingInvalid.into());
+        return Err(crate::Error::RemuxStagingInvalid.into());
     }
     Ok(())
 }
 
-// What a failed no-replace publication may have left at `target`, from libfreemkv's fault
+// What a failed no-replace publication may have left at `target`, from the publication's fault
 // (`coded_io` wraps the I/O error that carries it).
 fn warn_of_publish_fault(e: &io::Error, target: &Path, sink: &dyn Sink) {
-    use libfreemkv::io::publish::Fault;
-    let inner = e
-        .get_ref()
-        .and_then(|p| p.downcast_ref::<libfreemkv::Error>());
+    use crate::io::publish::Fault;
+    let inner = e.get_ref().and_then(|p| p.downcast_ref::<crate::Error>());
     let fault = match inner {
-        Some(libfreemkv::Error::IoError { source, .. }) => Fault::of(source),
+        Some(crate::Error::IoError { source, .. }) => Fault::of(source),
         _ => Fault::of(e),
     };
     let what = match fault {
@@ -66,7 +64,7 @@ fn warn_of_publish_fault(e: &io::Error, target: &Path, sink: &dyn Sink) {
         _ => return,
     };
     let line = format!("could not publish {}: {what}", target.display());
-    sink.log(Level::Warn, &crate::mux::log_safe(&line));
+    sink.log(Level::Warn, &crate::rip_titles::log_safe(&line));
 }
 
 // Publish atomically without overwriting unless replacement was requested. A failure is a
@@ -84,9 +82,9 @@ pub(super) fn land(landing: &Path, job: &RemuxJob, rio: &dyn RemuxIo) -> io::Res
 
 // An OS error as a typed `Error::IoError` payload (so it has a code), keeping its kind.
 fn coded_io(e: io::Error) -> io::Error {
-    match libfreemkv::error_code(&e) {
+    match crate::error_code(&e) {
         Some(_) => e,
-        None => io::Error::new(e.kind(), libfreemkv::Error::from(e)),
+        None => io::Error::new(e.kind(), crate::Error::from(e)),
     }
 }
 
@@ -156,7 +154,7 @@ pub(super) fn keep_unpublished(
     let kept = kept_names(target).find(|name| keep_at(landing, name, rio));
     let msg = match &kept {
         Some(kept) => {
-            let shown = crate::mux::log_safe(&kept.display().to_string());
+            let shown = crate::rip_titles::log_safe(&kept.display().to_string());
             format!("publish unsupported; verified remux kept at {shown}")
         }
         None => "publish unsupported, and no name beside the target could keep the verified remux"
@@ -194,12 +192,12 @@ fn keep_at(landing: &Path, name: &Path, rio: &dyn RemuxIo) -> bool {
 
 // The identity of the file at `path`: device and inode, or volume serial and file index.
 pub(super) fn file_id(path: &Path) -> Option<(u64, u64)> {
-    libfreemkv::io::artifact_lock::file_identity(path).ok()
+    crate::io::artifact_lock::file_identity(path).ok()
 }
 
 pub(super) fn target_exists(target: &Path) -> io::Error {
     let path = target.display().to_string();
-    libfreemkv::Error::RemuxTargetExists { path }.into()
+    crate::Error::RemuxTargetExists { path }.into()
 }
 
 pub(super) fn partial_path(target: &Path) -> PathBuf {
@@ -211,7 +209,7 @@ pub(super) fn remove_stale_partial(path: &Path) -> io::Result<()> {
 }
 
 // Says what a completed mux did not carry over, before it lands on a file that may be whole.
-fn warn_of_loss(outcome: &libfreemkv::MuxOutcome, target: &Path, replaced: bool, sink: &dyn Sink) {
+fn warn_of_loss(outcome: &crate::MuxOutcome, target: &Path, replaced: bool, sink: &dyn Sink) {
     let streams = &outcome.undelivered_streams;
     if outcome.lost_bytes == 0 && outcome.errors == 0 && streams.is_empty() {
         return;
@@ -228,18 +226,18 @@ fn warn_of_loss(outcome: &libfreemkv::MuxOutcome, target: &Path, replaced: bool,
         },
         target.display()
     );
-    sink.log(Level::Warn, &crate::mux::log_safe(&line));
+    sink.log(Level::Warn, &crate::rip_titles::log_safe(&line));
 }
 
 // Mux (via `mux`, given the partial file's sink URL), verify, and move into place.
 pub(super) fn land_verified(
     job: &RemuxJob,
     idx: usize,
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     sink: &dyn Sink,
     halt: &EngineHalt<'_>,
     rio: &dyn RemuxIo,
-    mux: impl FnOnce(&str) -> io::Result<libfreemkv::MuxOutcome>,
+    mux: impl FnOnce(&str) -> io::Result<crate::MuxOutcome>,
 ) -> io::Result<RemuxReport> {
     let timing = rio.timing();
     sink.title_opened(title);
@@ -247,7 +245,7 @@ pub(super) fn land_verified(
     // The mux takes a String URL: a non-UTF-8 path would be written under a lossy name.
     let Some(partial_str) = partial.to_str() else {
         let url = format!("mkv://{}", partial.display());
-        return Err(libfreemkv::Error::StreamUrlInvalid { url }.into());
+        return Err(crate::Error::StreamUrlInvalid { url }.into());
     };
     // §4.2: "`land_verified` … takes `<target>.lock` (the §2.5 acquire loop) **before**
     // creating `.partial`"; "deleted while held on every exit" (dropped last).
@@ -278,7 +276,7 @@ pub(super) fn land_verified(
 
     sink.event(&Event::Phase { name: "verify" });
     let verified = verify_watched(&partial, title, halt, sink, rio, timing);
-    if !verified.as_ref().is_err_and(libfreemkv::is_halt) {
+    if !verified.as_ref().is_err_and(crate::is_halt) {
         sink.event(&Event::Verify {
             path: &partial,
             ok: verified.is_ok(),
@@ -295,7 +293,7 @@ pub(super) fn land_verified(
     // §2.6: "**Done after Stop** only if the commit … happened before `t_cancel`"; the rename
     // is the commit, so a Stop that arrived before it leaves the target untouched.
     if halt.is_cancelled() {
-        return Err(libfreemkv::Error::Halted.into());
+        return Err(crate::Error::Halted.into());
     }
     warn_of_loss(&outcome, &job.target, replaced, sink);
     if let Err(e) = land(&partial, job, rio) {
@@ -325,7 +323,7 @@ pub(super) fn land_verified(
     // The rename committed: a Stop or a failure during the folder sync cuts only the sync
     // short (§2.6, §4.4), and the caller is still told the target was replaced.
     match sync_parent(rio, &job.target, halt) {
-        Err(e) if libfreemkv::is_halt(&e) => sink.log(
+        Err(e) if crate::is_halt(&e) => sink.log(
             Level::Warn,
             "stopped during the folder sync after the target was replaced; the rename may not be durable yet",
         ),

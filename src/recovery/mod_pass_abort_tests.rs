@@ -28,8 +28,8 @@ fn non_read_errors_keep_their_own_code() {
 // "clean the disc"; the NOT READY of a bad sector and a medium error still are.
 #[test]
 fn a_changed_or_missing_disc_is_not_a_dirty_disc() {
-    use libfreemkv::ScsiSense;
-    use libfreemkv::error::{E_DISC_READ, E_SCSI_ERROR};
+    use crate::ScsiSense;
+    use crate::error::{E_DISC_READ, E_SCSI_ERROR};
     let forms = |sense_key, asc, ascq| {
         let sense = Some(ScsiSense {
             sense_key,
@@ -66,12 +66,12 @@ fn a_changed_or_missing_disc_is_not_a_dirty_disc() {
 
 #[test]
 fn a_dead_bus_keeps_its_own_code() {
-    use libfreemkv::error::{E_DEVICE_NOT_FOUND, E_IO_ERROR, E_SCSI_ERROR};
+    use crate::error::{E_DEVICE_NOT_FOUND, E_IO_ERROR, E_SCSI_ERROR};
     let faults = [
         (
             Error::ScsiError {
                 opcode: 0x28,
-                status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
                 sense: None,
             },
             E_SCSI_ERROR,
@@ -96,7 +96,7 @@ fn a_dead_bus_keeps_its_own_code() {
 
 #[test]
 fn a_raw_read_fault_is_anchored_to_its_block() {
-    let sense = Some(libfreemkv::ScsiSense {
+    let sense = Some(crate::ScsiSense {
         sense_key: 0x03,
         asc: 0x11,
         ascq: 0x05,

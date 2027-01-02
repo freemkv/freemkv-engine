@@ -15,7 +15,7 @@ use super::image_file::open_as_is;
 use super::mapfile::{self, Mapfile, SectorStatus};
 use super::section_recover::SECTOR;
 use crate::if_found;
-use libfreemkv::whole_disc::{DecryptedNames, ImageNames, NamesKept};
+use crate::whole_disc::{DecryptedNames, ImageNames, NamesKept};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -25,7 +25,7 @@ const MAGIC: &[u8; 8] = b"FMKVUND4";
 const STATE_AT: usize = 8;
 const HEADER: usize = 8 + 1 + 8 + 4 + 8;
 const RECORD: usize = 4 + 1 + 1 + 2 * SECTOR as usize;
-// Far past any real undo: it holds both copies of a few directory sectors, and libfreemkv
+// Far past any real undo: it holds both copies of a few directory sectors, and a scan
 // reads no directory over 1 MiB (1024 records for both copies; this allows about 4000).
 const MAX_UNDO_BYTES: u64 = 16 << 20;
 const PENDING: u8 = 0;
@@ -90,9 +90,9 @@ fn finish_with(path: &Path, aacs: bool, hook: Hook<'_>) -> Option<DecryptedNames
         _ => return None,
     }
     let unreadable = unfinished(&map);
-    let plan = match libfreemkv::whole_disc::plan_image_names(path, &unreadable) {
+    let plan = match crate::whole_disc::plan_image_names(path, &unreadable) {
         Ok(Some(plan)) => plan,
-        Ok(None) => return libfreemkv::whole_disc::check_image_names(path, &unreadable, aacs),
+        Ok(None) => return crate::whole_disc::check_image_names(path, &unreadable, aacs),
         // Nothing written: a later run that reads the damage renames it.
         Err(e) => {
             tracing::warn!(
@@ -205,7 +205,7 @@ fn write_and_verify(
         }
     }
     let mask = without(unreadable, &plan.restored);
-    match libfreemkv::whole_disc::check_image_names(path, &mask, aacs) {
+    match crate::whole_disc::check_image_names(path, &mask, aacs) {
         Some(DecryptedNames::Renamed { .. }) => Ok(()),
         got => Err(io::Error::other(format!("the image lists {got:?}"))),
     }
@@ -404,7 +404,7 @@ fn write_undo(undo: &Path, image_len: u64, records: &[Record]) -> io::Result<()>
         return Err(io::Error::other("folder sync"));
     }
     match mapfile::parent_dir(undo) {
-        Some(parent) => libfreemkv::io::fsync::dir_checked(parent),
+        Some(parent) => crate::io::fsync::dir_checked(parent),
         None => Ok(()),
     }
 }
@@ -455,7 +455,7 @@ fn remove_undo(undo: &Path) -> io::Result<()> {
     if_found(std::fs::remove_file(undo))?;
     // Best effort: a failed folder sync is logged by `dir`, never returned.
     if let Some(parent) = mapfile::parent_dir(undo) {
-        libfreemkv::io::fsync::dir(parent);
+        crate::io::fsync::dir(parent);
     }
     Ok(())
 }

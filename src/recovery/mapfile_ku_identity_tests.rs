@@ -3,8 +3,8 @@
 //! (KS-16: "Kvu = AES-G(Km, IDv)"), so it is secret-class and only its hash is kept.
 
 use super::*;
+use crate::keys::{AcquireOptions, KeyRing, KeyScope};
 use crate::test_fixtures::{Answer, Calls, K1, K2, VID, bd_image, resolve};
-use libfreemkv::keys::{AcquireOptions, KeyRing, KeyScope};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -31,7 +31,7 @@ fn fingerprints_match_the_key_set() {
             vid: Some(VID),
             ..Default::default()
         },
-        &libfreemkv::Ctx::default(),
+        &crate::Ctx::default(),
     )
     .unwrap()
     .keys;
@@ -55,7 +55,7 @@ fn mapfile_never_writes_key_or_raw_vid_lines() {
     for banned in ["freemkv-uk", "freemkv-vid:", &hex(&K1), &hex(&VID)] {
         assert!(!text.contains(banned), "{banned} on disk:\n{text}");
     }
-    let disc_hash = libfreemkv::hex::strip_hex_prefix(&fx.disc.aacs.as_ref().unwrap().disc_hash)
+    let disc_hash = crate::hex::strip_hex_prefix(&fx.disc.aacs.as_ref().unwrap().disc_hash)
         .to_ascii_lowercase();
     assert!(
         text.contains(&format!("# freemkv-disc: {disc_hash}\n")),
@@ -166,7 +166,7 @@ fn identity_lines_round_trip_and_a_malformed_one_is_refused() {
     }
 }
 
-fn disc_with(hash: &str, vid: [u8; 16]) -> libfreemkv::Disc {
+fn disc_with(hash: &str, vid: [u8; 16]) -> crate::Disc {
     let mut d = bd_image(&[Some(K1)], 1).disc;
     let a = d.aacs.as_mut().unwrap();
     a.disc_hash = hash.to_string();
@@ -194,7 +194,7 @@ const HASH_B: &str = "0x2222222222222222222222222222222222222222";
 fn identity_rules() {
     let (_d, p) = scratch("rules");
     let other_vid = [0x33; 16];
-    let ok = |mf: &Mapfile, d: &libfreemkv::Disc| check_mapfile_identity(mf, d, None).is_ok();
+    let ok = |mf: &Mapfile, d: &crate::Disc| check_mapfile_identity(mf, d, None).is_ok();
     // Rule 1.
     assert!(ok(
         &map_with(&p, Some(HASH_A), None, &[]),
@@ -247,13 +247,13 @@ fn identity_falls_back_to_the_key_sets_vid() {
         KeyScope::Titles(vec![0]),
         &f,
         opts,
-        &libfreemkv::Ctx::default(),
+        &crate::Ctx::default(),
     )
     .unwrap()
     .keys;
     let other_vid = [0x33; 16];
     let no_vid = disc_with(HASH_A, [0; 16]);
-    let check = |map_vid: [u8; 16], d: &libfreemkv::Disc| {
+    let check = |map_vid: [u8; 16], d: &crate::Disc| {
         check_mapfile_identity(&map_with(&p, None, Some(map_vid), &[]), d, Some(&set)).is_ok()
     };
     assert!(check(VID, &no_vid));

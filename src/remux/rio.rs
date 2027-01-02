@@ -1,7 +1,7 @@
 //! The remux path's file primitives and waits, a seam so tests can slow or stall them.
 
 use super::landing::file_id;
-use libfreemkv::Halt;
+use crate::Halt;
 use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::time::Duration;
@@ -24,7 +24,7 @@ impl Default for RemuxTiming {
         Self {
             verify_stall: Duration::from_secs(60),
             activity_every: Duration::from_millis(250),
-            lock_beat: libfreemkv::io::artifact_lock::ARTIFACT_LOCK_WINDOW / 10,
+            lock_beat: crate::io::artifact_lock::ARTIFACT_LOCK_WINDOW / 10,
             cleanup_wait: Duration::from_secs(5),
         }
     }
@@ -46,7 +46,7 @@ pub(crate) trait RemuxIo: Sync {
         halt: &Halt,
         on_progress: &mut dyn FnMut(u64, u64),
     ) -> io::Result<()> {
-        libfreemkv::io::durable_sync_file(file, Some(halt), on_progress)
+        crate::io::durable_sync_file(file, Some(halt), on_progress)
     }
     /// Open `path` for the verify reads.
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
@@ -77,7 +77,7 @@ pub(crate) trait RemuxIo: Sync {
     }
     /// Move `landing` to `target` only if `target` is absent.
     fn publish(&self, landing: &Path, target: &Path) -> io::Result<()> {
-        libfreemkv::io::publish::no_replace(landing, target)
+        crate::io::publish::no_replace(landing, target)
     }
     /// Move `landing` to `target`, replacing it.
     fn replace(&self, landing: &Path, target: &Path) -> io::Result<()> {

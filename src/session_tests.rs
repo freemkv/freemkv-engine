@@ -19,7 +19,10 @@ fn creds_with(n: usize) -> DriveCredentials {
 
 struct TestSource;
 impl KeySource for TestSource {
-    fn get_unit_keys(&self, _ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>> {
+    fn get_unit_keys(
+        &self,
+        _ctx: &dyn ResolveCtx,
+    ) -> std::result::Result<Vec<UnitKey>, crate::keysource::Error> {
         Ok(Vec::new())
     }
     fn label(&self) -> &'static str {

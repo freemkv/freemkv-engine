@@ -1,13 +1,16 @@
 //! Where the mapfile of an output goes, the null device included.
 
 use super::Disc;
+use crate::io::artifact_lock::with_suffix;
 
-// Mapfile path for a regular output file: appends `.mapfile` to the output
-// path. For `/dev/null` (benchmark) output use `Disc::mapfile_for` instead.
-pub(crate) fn mapfile_path_for(iso_path: &std::path::Path) -> std::path::PathBuf {
-    let mut s = iso_path.as_os_str().to_os_string();
-    s.push(".mapfile");
-    std::path::PathBuf::from(s)
+/// Mapfile path for a regular output file: appends `.mapfile` to the output
+/// path.
+///
+/// For callers that only have an output path. With a `Disc`, use
+/// [`Disc::mapfile_for`], which also maps `/dev/null` (benchmark output) to a
+/// temp-dir path derived from the disc title.
+pub fn mapfile_path_for(iso_path: &std::path::Path) -> std::path::PathBuf {
+    with_suffix(iso_path, ".mapfile")
 }
 
 // Disc-authored names can be arbitrarily long; the sanitised name stays well under NAME_MAX.

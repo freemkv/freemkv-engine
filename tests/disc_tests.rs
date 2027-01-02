@@ -1,8 +1,8 @@
 //! Disc scanning pipeline tests.
 
-use libfreemkv::SectorSource;
-use libfreemkv::error::Result;
-use libfreemkv::{Disc, DiscTitle, ScanOptions};
+use freemkv_engine::SectorSource;
+use freemkv_engine::error::Result;
+use freemkv_engine::{Disc, DiscTitle, ScanOptions};
 use std::collections::HashMap;
 
 const SECTOR_SIZE: usize = 2048;
@@ -50,7 +50,7 @@ fn scan_image_empty_reader() {
     let opts = ScanOptions::default();
     let result = Disc::scan_image(&mut reader, 0, &opts);
     assert!(
-        matches!(result, Err(libfreemkv::error::Error::UdfNotFilesystem)),
+        matches!(result, Err(freemkv_engine::error::Error::UdfNotFilesystem)),
         "empty reader (no AVDP) must surface the not-UDF verdict"
     );
 }
@@ -112,11 +112,11 @@ fn disc_title_total_sectors() {
     let mut t = DiscTitle::empty();
     assert_eq!(t.total_sectors(), 0);
 
-    t.extents.push(libfreemkv::Extent {
+    t.extents.push(freemkv_engine::Extent {
         start_lba: 0,
         sector_count: 100,
     });
-    t.extents.push(libfreemkv::Extent {
+    t.extents.push(freemkv_engine::Extent {
         start_lba: 200,
         sector_count: 50,
     });
@@ -135,7 +135,7 @@ fn scan_options_default_has_no_credentials() {
 #[test]
 fn scan_options_with_credentials() {
     let opts = ScanOptions {
-        credentials: Some(libfreemkv::DriveCredentials::default()),
+        credentials: Some(freemkv_engine::DriveCredentials::default()),
         ..Default::default()
     };
     assert!(opts.credentials.is_some());
@@ -169,7 +169,7 @@ fn disc_title_duration_display_edge_cases() {
 fn content_format_default_bdts() {
     assert_eq!(
         DiscTitle::empty().content_format,
-        libfreemkv::ContentFormat::BdTs
+        freemkv_engine::ContentFormat::BdTs
     );
 }
 

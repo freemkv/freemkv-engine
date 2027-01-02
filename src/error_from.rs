@@ -1,7 +1,6 @@
 //! The errors of the crates beside this one, as [`Error`].
 
 use crate::error::Error;
-#[cfg(feature = "rip")]
 use std::io;
 
 impl From<::drive::Error> for Error {
@@ -50,7 +49,6 @@ impl<T> From<crate::halt::Halted<T>> for Error {
     }
 }
 
-#[cfg(feature = "rip")]
 impl From<udf::Error> for Error {
     fn from(e: udf::Error) -> Self {
         use udf::Error as U;
@@ -80,7 +78,6 @@ impl From<udf::Error> for Error {
     }
 }
 
-#[cfg(feature = "rip")]
 impl From<titles::Error> for Error {
     fn from(e: titles::Error) -> Self {
         use titles::Error as T;
@@ -95,7 +92,6 @@ impl From<titles::Error> for Error {
     }
 }
 
-#[cfg(feature = "rip")]
 impl From<::css::Error> for Error {
     fn from(e: ::css::Error) -> Self {
         use ::css::Error as C;
@@ -109,7 +105,6 @@ impl From<::css::Error> for Error {
     }
 }
 
-#[cfg(feature = "rip")]
 impl From<packetizer::Error> for Error {
     fn from(e: packetizer::Error) -> Self {
         use packetizer::Error as P;
@@ -123,7 +118,6 @@ impl From<packetizer::Error> for Error {
     }
 }
 
-#[cfg(feature = "rip")]
 impl From<mp4::Error> for Error {
     fn from(e: mp4::Error) -> Self {
         use mp4::Error as M;
@@ -139,7 +133,6 @@ impl From<mp4::Error> for Error {
     }
 }
 
-#[cfg(feature = "rip")]
 impl From<mkv::Error> for Error {
     fn from(e: mkv::Error) -> Self {
         use mkv::Error as M;
@@ -158,7 +151,6 @@ impl From<mkv::Error> for Error {
     }
 }
 
-#[cfg(feature = "rip")]
 impl From<mpeg::Error> for Error {
     fn from(e: mpeg::Error) -> Self {
         use mpeg::Error as M;
@@ -173,8 +165,32 @@ impl From<mpeg::Error> for Error {
     }
 }
 
+impl From<freemkv_keysources::Error> for Error {
+    fn from(e: freemkv_keysources::Error) -> Self {
+        use freemkv_keysources::Error as K;
+        match e {
+            K::Halted => Error::Halted,
+            // Without a sector to name, 0 stands for it.
+            K::DiscRead { .. } => Error::unread(0u32),
+            K::KeydbLoad { path } => Error::KeydbLoad { path },
+            K::KeydbWrite { path } => Error::KeydbWrite { path },
+            K::KeydbParse => Error::KeydbParse,
+            K::KeydbInvalid => Error::KeydbInvalid,
+            K::KeyServiceUrlInvalid => Error::KeyServiceUrlInvalid,
+            K::KeyServiceTokenInvalid => Error::KeyServiceTokenInvalid,
+            K::KeyServiceHostNotFound => Error::KeyServiceHostNotFound,
+            K::KeyServiceTls => Error::KeyServiceTls,
+            K::KeyServiceTimeout => Error::KeyServiceTimeout,
+            K::KeyServiceUnavailable => Error::KeyServiceUnavailable,
+            K::KeyServiceUnauthorized => Error::KeyServiceUnauthorized,
+            K::KeyServiceRateLimited => Error::KeyServiceRateLimited,
+            K::KeyServiceServerError => Error::KeyServiceServerError,
+            K::KeyServiceBadReply => Error::KeyServiceBadReply,
+        }
+    }
+}
+
 /// The error of a reader or writer of a format, with one of the format crates in it as ours.
-#[cfg(feature = "rip")]
 pub(crate) fn of_format(e: io::Error) -> io::Error {
     fn ours<E>(e: io::Error) -> Result<io::Error, io::Error>
     where
@@ -191,7 +207,6 @@ pub(crate) fn of_format(e: io::Error) -> io::Error {
 }
 
 /// The error of a failed read of an image file or folder, which has one of `udf` in it.
-#[cfg(feature = "rip")]
 pub(crate) fn of_image(e: io::Error) -> Error {
     match e.downcast::<udf::Error>() {
         Ok(e) => Error::from(e),
@@ -199,6 +214,6 @@ pub(crate) fn of_image(e: io::Error) -> Error {
     }
 }
 
-#[cfg(all(test, feature = "rip"))]
+#[cfg(test)]
 #[path = "error_from_tests.rs"]
 mod tests;

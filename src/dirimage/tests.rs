@@ -270,12 +270,13 @@ fn a_dir_url_mux_reports_read_progress_to_the_ctx() {
     let s = playable_bdmv("direvents", false);
     let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let seen = read.clone();
-    let ctx =
-        crate::Ctx::default().with_events(std::sync::Arc::new(move |e: &crate::Event<'_>| {
-            if let crate::Event::BytesRead { bytes, .. } = *e {
+    let ctx = crate::Ctx::default().with_events(std::sync::Arc::new(
+        move |e: &crate::event::Event<'_>| {
+            if let crate::event::Event::BytesRead { bytes, .. } = *e {
                 seen.store(bytes, std::sync::atomic::Ordering::Relaxed);
             }
-        }));
+        },
+    ));
     let url = format!("dir://{}", s.path().display());
     // The fixture's TS carries no PES, so the drain refuses as NoStreams after reading it all.
     let _ = crate::mux_url(&url, None, "null://", &crate::MuxOptions::default(), &ctx);

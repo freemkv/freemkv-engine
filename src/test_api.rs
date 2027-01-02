@@ -3,15 +3,15 @@
 
 pub use crate::engine_halt::EngineOutcome;
 pub use crate::multipass::{abort_lost_bytes, loss_aborts, should_abort_for_loss};
-pub use crate::mux::{TitleAction, decide_title};
 pub use crate::recovery::{CopyOptions, PatchOptions, PatchOutcome, SweepOptions};
 pub use crate::remux::remux_iso_with;
+pub use crate::rip_titles::{TitleAction, decide_title};
 
+use crate::SectorSource;
 use crate::engine_halt::EngineHalt;
 use crate::multipass::{ReaderHost, recover};
 use crate::recovery::{copy_titled, patch_titled, sector_scope_to_bytes, sweep_titled};
 use crate::{CopyResult, Job, MultipassOpts, MultipassResult, Result, Sink};
-use libfreemkv::SectorSource;
 use std::path::Path;
 
 /// Copy `disc` to the image at `path`, one pass a call, as its mapfile says: with none (or a
@@ -22,7 +22,7 @@ use std::path::Path;
 /// the drive. One of the other raw/decrypt mode is overwritten; one known to be another disc's
 /// is refused (E6011). [`copy_with`] takes a stop token.
 pub fn copy(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &Path,
     opts: &CopyOptions,
@@ -34,8 +34,8 @@ pub fn copy(
 /// [`copy()`] under the op token `op` (stop design v5 §4.2): the token is observed at every
 /// read, pause and hand-off. A Stop is [`EngineOutcome::Stopped`].
 pub fn copy_with(
-    op: &libfreemkv::Halt,
-    disc: &libfreemkv::Disc,
+    op: &crate::Halt,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &Path,
     opts: &CopyOptions,
@@ -55,7 +55,7 @@ pub fn copy_with(
 /// [`multipass_rip`] runs the whole sweep-and-patch loop.
 /// A resume over a scoped (MKV-staging) mapfile widens it to the whole disc.
 pub fn sweep(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &Path,
     opts: &SweepOptions,
@@ -66,8 +66,8 @@ pub fn sweep(
 
 /// [`sweep()`] under the op token `op`, as [`copy_with`].
 pub fn sweep_with(
-    op: &libfreemkv::Halt,
-    disc: &libfreemkv::Disc,
+    op: &crate::Halt,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &Path,
     opts: &SweepOptions,
@@ -78,14 +78,14 @@ pub fn sweep_with(
 }
 
 /// [`sweep()`] over only `scope` (`(lba, sectors)`, e.g. from
-/// [`libfreemkv::Disc::mkv_staging_ranges`]): a staged image for an MKV rip. The
+/// [`crate::Disc::mkv_staging_ranges`]): a staged image for an MKV rip. The
 /// mapfile records the scope, so the file is never taken for a whole-disc image.
 ///
 /// No bus-map gate: every sector in such a scope is either BEF=0 (AACS BD Pre-recorded
 /// 0.953 §3.7: "the BEF shall be set to 0b for the sectors that do not correspond to
 /// Clip AV stream files") or a title extent the drive de-busses.
 pub fn sweep_scoped(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &Path,
     opts: &SweepOptions,
@@ -106,7 +106,7 @@ pub fn sweep_scoped(
 /// recovered byte counts and wedge-detection signals. Paired with
 /// [`sweep()`]; caller drives the retry loop and pass dispatch.
 pub fn patch(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &Path,
     opts: &PatchOptions,
@@ -118,8 +118,8 @@ pub fn patch(
 /// [`patch()`] under the op token `op` (stop design v5 §4.2); the pass latch
 /// stays exempt. A Stop is [`EngineOutcome::Stopped`].
 pub fn patch_with(
-    op: &libfreemkv::Halt,
-    disc: &libfreemkv::Disc,
+    op: &crate::Halt,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &Path,
     opts: &PatchOptions,
@@ -139,7 +139,7 @@ pub fn patch_with(
 /// is a `recovery::sweep` (resuming the image's mapfile when one exists), followed by up
 /// to `opts.max_passes` `recovery::patch` passes.
 pub fn multipass_rip(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     iso_path: &Path,
     job: &Job,
@@ -152,7 +152,7 @@ pub fn multipass_rip(
 /// [`multipass_rip`] for an MKV deliverable staged through an image: with `scope`
 /// (from [`crate::mkv_staging_scope`]) the sweep and patch passes read only those sectors.
 pub fn multipass_rip_staged(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     iso_path: &Path,
     job: &Job,
@@ -181,8 +181,8 @@ pub fn multipass_rip_staged(
 /// [`multipass_rip`] under the op token `op` (stop design v5 §4.2): every pass and the
 /// pass boundaries observe it. A Stop is [`EngineOutcome::Stopped`].
 pub fn multipass_rip_with(
-    op: &libfreemkv::Halt,
-    disc: &libfreemkv::Disc,
+    op: &crate::Halt,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     iso_path: &Path,
     job: &Job,

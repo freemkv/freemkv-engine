@@ -9,30 +9,32 @@ fn parse_error_code_splits_code_and_data() {
     assert_eq!(
         parse_error_code("E99999"),
         None,
-        "no libfreemkv code is wider than u16"
+        "no code is wider than u16"
     );
     assert_eq!(parse_error_code("No drive found"), None);
     assert_eq!(parse_error_code("E"), None);
     assert_eq!(parse_error_code("Eabc"), None);
 }
 
-// Agrees with the library's own reading of every error it renders, and of any text.
+// Agrees with `error_code` on every error the engine renders, and on any text.
 #[test]
-fn error_code_matches_the_library() {
+fn parse_error_code_matches_error_code() {
+    use crate::error_code;
     for e in [
-        libfreemkv::Error::MkvInvalid,
-        libfreemkv::Error::Halted,
-        libfreemkv::Error::MkvSourceInvalid,
+        crate::Error::MkvInvalid,
+        crate::Error::Halted,
+        crate::Error::MkvSourceInvalid,
     ] {
         let code = e.code();
         let io: std::io::Error = e.into();
         assert_eq!(error_code(&io), Some(code));
-        assert_eq!(error_code(&io), libfreemkv::error_code(&io));
+        let text = io.to_string();
+        assert_eq!(parse_error_code(&text).map(|(c, _)| c), Some(code));
     }
     assert_eq!(error_code(&std::io::Error::other("disk full")), None);
     for s in ["E99999", "E65536: x", "E65535", "E7022: a", "E", "E-1", "x"] {
         let io = std::io::Error::other(s);
-        assert_eq!(error_code(&io), libfreemkv::error_code(&io), "{s}");
+
         assert_eq!(parse_error_code(s).map(|(c, _)| c), error_code(&io), "{s}");
     }
 }
@@ -68,7 +70,7 @@ struct Probe<S> {
     fail: Option<(u32, u32)>,
 }
 
-impl<S: libfreemkv::SectorSource> libfreemkv::SectorSource for Probe<S> {
+impl<S: crate::SectorSource> crate::SectorSource for Probe<S> {
     fn capacity_sectors(&self) -> u32 {
         self.inner.capacity_sectors()
     }
@@ -78,7 +80,7 @@ impl<S: libfreemkv::SectorSource> libfreemkv::SectorSource for Probe<S> {
         count: u16,
         buf: &mut [u8],
         recovery: bool,
-    ) -> libfreemkv::Result<usize> {
+    ) -> crate::Result<usize> {
         let end = lba + count as u32;
         if (lba..end).contains(&256) {
             self.anchor_reads += 1;
@@ -180,7 +182,7 @@ fn a_kept_io_refusal_keeps_its_os_error() {
 // caller is told `Halted`, never the scan's own failure.
 #[test]
 fn a_scan_that_fails_after_a_stop_is_halted() {
-    let halt = libfreemkv::Halt::new();
+    let halt = crate::Halt::new();
     let stop = halt.clone();
     scan_hook::set(move |at| {
         if at == scan_hook::At::Start {
@@ -192,7 +194,7 @@ fn a_scan_that_fails_after_a_stop_is_halted() {
     scan_hook::clear();
     assert!(matches!(r, Err(Error::Halted)), "{r:?}");
     // With no Stop the same scan is its own error.
-    let r = scan_image_halted(&src, Some(&libfreemkv::Halt::new())).map(|_| ());
+    let r = scan_image_halted(&src, Some(&crate::Halt::new())).map(|_| ());
     assert!(matches!(r, Err(Error::IoError { .. })), "{r:?}");
 }
 
@@ -202,8 +204,8 @@ fn a_scan_that_fails_after_a_stop_is_halted() {
 fn a_prescanned_non_aacs_disc_matches_its_image_without_a_key_file() {
     let dir = tempfile::tempdir().unwrap();
     crate::test_fixtures::clear_folder(dir.path());
-    let (mut disc, mut reader) = libfreemkv::scan_dir(dir.path(), Default::default()).unwrap();
-    for format in [libfreemkv::DiscFormat::BluRay, libfreemkv::DiscFormat::Dvd] {
+    let (mut disc, mut reader) = crate::scan_dir(dir.path(), Default::default()).unwrap();
+    for format in [crate::DiscFormat::BluRay, crate::DiscFormat::Dvd] {
         disc.format = format;
         assert!(disc.aacs.is_none() && disc.intrinsic_id().is_none());
         check_prescanned(&disc, reader.as_mut(), None, None, &[], None).expect("its own image");
@@ -215,7 +217,7 @@ fn a_prescanned_non_aacs_disc_matches_its_image_without_a_key_file() {
 
 // Reports a different capacity from the image it wraps.
 struct Capacity<S>(S, u32);
-impl<S: libfreemkv::SectorSource> libfreemkv::SectorSource for Capacity<S> {
+impl<S: crate::SectorSource> crate::SectorSource for Capacity<S> {
     fn capacity_sectors(&self) -> u32 {
         self.1
     }
@@ -225,7 +227,7 @@ impl<S: libfreemkv::SectorSource> libfreemkv::SectorSource for Capacity<S> {
         count: u16,
         buf: &mut [u8],
         recovery: bool,
-    ) -> libfreemkv::Result<usize> {
+    ) -> crate::Result<usize> {
         self.0.read_sectors(lba, count, buf, recovery)
     }
 }
@@ -271,7 +273,7 @@ fn only_an_unread_key_file_extent_counts_as_unread() {
         map
     };
     let mut r = fx.source();
-    let fs = libfreemkv::read_filesystem(&mut r).unwrap();
+    let fs = crate::read_filesystem(&mut r).unwrap();
     assert!(inf.0 > 8, "the key file is not at the start of the image");
     let elsewhere = map_with("a.mapfile", 1);
     assert!(!key_file_unread(Some(&elsewhere), Some(&fs), &mut r).unwrap());
@@ -308,7 +310,7 @@ fn every_kept_key_service_failure_rebuilds_as_itself() {
     ];
     assert_eq!(
         all.each_ref().map(Error::code),
-        libfreemkv::error::KEY_SERVICE_FAILURES
+        crate::error::KEY_SERVICE_FAILURES
     );
     for e in all {
         let back = Remembered::of(&e).expect("kept").rebuild();
@@ -320,7 +322,7 @@ fn every_kept_key_service_failure_rebuilds_as_itself() {
 // verdict to the sidecar.
 #[test]
 fn an_unread_copy_of_a_read_bd_key_file_does_not_count_as_unread() {
-    use libfreemkv::SectorSource;
+    use crate::SectorSource;
     let fx = bd_image(&[Some(K1)], 1);
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("disc");
@@ -328,9 +330,9 @@ fn an_unread_copy_of_a_read_bd_key_file_does_not_count_as_unread() {
     std::fs::create_dir_all(folder.join("AACS/DUPLICATE")).unwrap();
     let copy = folder.join("AACS/DUPLICATE/Unit_Key_RO.inf");
     std::fs::copy(folder.join("AACS/Unit_Key_RO.inf"), copy).unwrap();
-    let mut r = libfreemkv::DirImage::open(&folder).unwrap();
+    let mut r = crate::DirImage::open(&folder).unwrap();
     let total = r.capacity_sectors() as u64 * 2048;
-    let fs = libfreemkv::read_filesystem(&mut r).unwrap();
+    let fs = crate::read_filesystem(&mut r).unwrap();
     let (lba, _) = fs
         .file_extents(&mut r, "/AACS/DUPLICATE/Unit_Key_RO.inf")
         .unwrap()[0];
@@ -344,7 +346,7 @@ fn an_unread_copy_of_a_read_bd_key_file_does_not_count_as_unread() {
 #[test]
 fn a_stopped_prescanned_check_is_halted() {
     let fx = bd_image(&[Some(K1)], 1);
-    let halt = libfreemkv::Halt::new();
+    let halt = crate::Halt::new();
     halt.cancel();
     let got = check_prescanned(&fx.disc, &mut fx.source(), None, None, &[], Some(&halt));
     assert!(matches!(got, Err(Error::Halted)), "{got:?}");
@@ -353,16 +355,16 @@ fn a_stopped_prescanned_check_is_halted() {
 // A title key file is 2480 bytes: one far larger is none, and is never read.
 #[test]
 fn an_oversized_title_key_file_is_not_read() {
-    use libfreemkv::SectorSource;
+    use crate::SectorSource;
     let mut fx = bd_image(&[Some(K1)], 1);
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("disc");
     fx.write_folder(&folder);
     std::fs::write(folder.join("AACS/VTKF000.AACS"), vec![0x5A; 1 << 20]).unwrap();
-    let mut r = libfreemkv::DirImage::open(&folder).unwrap();
+    let mut r = crate::DirImage::open(&folder).unwrap();
     fx.disc.capacity_sectors = r.capacity_sectors();
     fx.disc.aacs.as_mut().unwrap().disc_hash = "0".repeat(40);
-    let fs = libfreemkv::read_filesystem(&mut r).unwrap();
+    let fs = crate::read_filesystem(&mut r).unwrap();
     let (lba, sectors) = fs.file_extents(&mut r, "/AACS/VTKF000.AACS").unwrap()[0];
     let mut r = Probe {
         inner: r,

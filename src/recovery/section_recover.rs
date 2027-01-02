@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use super::patch::{DiscWitness, SubRanges, recovery_read};
-use libfreemkv::error::Error;
-use libfreemkv::scsi::SenseFamily;
-use libfreemkv::sector::SectorSource;
+use crate::error::Error;
+use crate::scsi::SenseFamily;
+use crate::sector::SectorSource;
 
 /// One 2048-byte sector.
-pub(super) use libfreemkv::consts::SECTOR_BYTES_U64 as SECTOR;
+pub(super) use crate::consts::SECTOR_BYTES_U64 as SECTOR;
 /// Batch size a linear handler reads at once (sectors). A failed batch is left
 /// bad whole (no per-sector re-read); Bisect salvages readable islands in it.
 const BATCH_SECTORS: u64 = 32;
@@ -206,7 +206,7 @@ pub(super) trait PatchReader: SectorSource {
 
 impl PatchReader for super::whole_disc::WholeDiscReader<'_> {
     fn unit_block_end(&self, start: u64, end: u64) -> u64 {
-        libfreemkv::whole_disc::UnitAligned::unit_block_end(self, start, end)
+        crate::whole_disc::UnitAligned::unit_block_end(self, start, end)
     }
 
     fn blanked_units(&self) -> u64 {

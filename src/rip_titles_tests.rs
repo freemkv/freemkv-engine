@@ -1,9 +1,9 @@
 use super::*;
+use crate::disc::{ContentSegment, Extent};
 use crate::sink::{Event, NoopSink, Progress};
 use crate::test_fixtures::{StopWhen, audio_title, clip_title, disc_of};
+use crate::{ContentFormat, DiscTitle};
 use crate::{Job, SelectionReviewReason};
-use libfreemkv::disc::{ContentSegment, Extent};
-use libfreemkv::{ContentFormat, DiscTitle};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -204,8 +204,8 @@ fn regression_episodes_choose_audio_before_dedup_in_either_disc_order() {
     for (format, [eng, deu]) in [("Blu-ray", blu_ray), ("DVD", dvd)] {
         for (german, titles) in [(1, vec![eng.clone(), deu.clone()]), (0, vec![deu, eng])] {
             let titles = authored(titles);
-            let disc = libfreemkv::Disc {
-                format: libfreemkv::DiscFormat::BluRay,
+            let disc = crate::Disc {
+                format: crate::DiscFormat::BluRay,
                 titles: titles.clone(),
                 ..crate::test_fixtures::blank_disc(1)
             };
@@ -260,7 +260,7 @@ fn regression_audio_ranking_prefers_language_coverage_not_duplicate_tracks() {
 }
 
 // The same cells in another order are another presentation, the same cells in the same order
-// are one. (Extents that are not cells map to no segments in libfreemkv.)
+// are one. (Extents that are not cells map to no segments.)
 #[test]
 fn regression_dvd_cell_order_is_identity() {
     let two_cells = edited(dvd("eng", 1000), |t| {
@@ -329,7 +329,7 @@ fn a_selection_needing_review_is_an_error_with_its_candidates() {
     assert_eq!(review.reason, SelectionReviewReason::MissingEpisodeRoster);
     assert_eq!(review.candidates, [0, 1, 2]);
     assert_eq!(
-        libfreemkv::Error::from(review).to_string(),
+        crate::Error::from(review).to_string(),
         "E9086: missing-episode-roster"
     );
 }
@@ -338,28 +338,28 @@ fn a_selection_needing_review_is_an_error_with_its_candidates() {
 
 // A title the loop may skip, per `is_skippable_title_stub`.
 fn stub() -> std::io::Error {
-    libfreemkv::Error::MkvInvalid.into()
+    crate::Error::MkvInvalid.into()
 }
 fn hard() -> std::io::Error {
-    libfreemkv::Error::IoError {
+    crate::Error::IoError {
         source: std::io::Error::other("boom"),
     }
     .into()
 }
 fn disk_full() -> std::io::Error {
-    libfreemkv::Error::IoError {
+    crate::Error::IoError {
         source: std::io::ErrorKind::StorageFull.into(),
     }
     .into()
 }
 fn no_disc_key() -> std::io::Error {
-    libfreemkv::Error::NoDiscKey {
+    crate::Error::NoDiscKey {
         disc_hash: "deadbeef".into(),
     }
     .into()
 }
 fn halted() -> std::io::Error {
-    libfreemkv::Error::Halted.into()
+    crate::Error::Halted.into()
 }
 
 /// A front end that keeps every line it is given.
@@ -450,7 +450,7 @@ fn the_failure_cause_says_which_failure_it_was() {
         RipOutcome::Failed { code, kind, .. } => (code, kind),
         other => panic!("expected Failed, got {other:?}"),
     };
-    assert_eq!(cause(stub).0, Some(libfreemkv::error::E_MKV_INVALID));
+    assert_eq!(cause(stub).0, Some(crate::error::E_MKV_INVALID));
     assert_eq!(cause(disk_full), (None, std::io::ErrorKind::StorageFull));
 }
 
@@ -602,9 +602,9 @@ fn mux_start_line_omits_an_unknown_size() {
 //
 // The scan needs a live drive, so what these cannot run they read in the source.
 
-/// The source of one function of `mux.rs`, from `name` to its end.
+/// The source of one function of `rip_titles.rs`, from `name` to its end.
 fn source_of(name: &str) -> String {
-    let src = include_str!("mux.rs").replace("\r\n", "\n");
+    let src = include_str!("rip_titles.rs").replace("\r\n", "\n");
     let (_, rest) = src.split_once(name).expect("definition present");
     rest[..rest.find("\n}\n").unwrap()].to_string()
 }
@@ -614,7 +614,7 @@ fn source_of(name: &str) -> String {
 #[test]
 fn build_keyspec_forwards_the_caller_credentials() {
     assert!(build_keyspec(None).credentials.is_none());
-    let creds = libfreemkv::DriveCredentials {
+    let creds = crate::DriveCredentials {
         host_certs: Vec::new(),
     };
     assert!(build_keyspec(Some(creds)).credentials.is_some());
@@ -622,7 +622,7 @@ fn build_keyspec_forwards_the_caller_credentials() {
 
 #[test]
 fn scan_options_carry_raw_copy_and_the_open_token() {
-    let halt = libfreemkv::Halt::new();
+    let halt = crate::Halt::new();
     assert!(scan_options(true, &halt).raw_copy);
     let opts = scan_options(false, &halt);
     assert!(!opts.raw_copy);
@@ -635,8 +635,8 @@ fn scan_options_carry_raw_copy_and_the_open_token() {
 /// `open_scan` (KU §3.2): the raw drive bring-up, no key call; signature pinned.
 #[test]
 fn open_scan_signature() {
-    use libfreemkv::halt::Liveness;
-    use libfreemkv::{DeviceTarget, DiscSession, DriveCredentials, Error, Halt, KeySource};
+    use crate::halt::Liveness;
+    use crate::{DeviceTarget, DiscSession, DriveCredentials, Error, Halt, KeySource};
     type Opened = Result<DiscSession, Error>;
     type With<K> = fn(DeviceTarget, K, bool, &Halt, &Liveness) -> Opened;
     let _: fn(DeviceTarget, Option<DriveCredentials>, bool) -> Opened = open_scan;
@@ -654,13 +654,13 @@ fn open_scan_with_locks_tray_after_scan() {
         let scan = |_: &mut ()| {
             steps.borrow_mut().push("scan");
             if stopped {
-                return Err(libfreemkv::Error::Halted);
+                return Err(crate::Error::Halted);
             }
             Ok(())
         };
         let done = scan_then_lock((), scan, |_| steps.borrow_mut().push("lock"));
         if stopped {
-            assert!(matches!(done, Err(libfreemkv::Error::Halted)));
+            assert!(matches!(done, Err(crate::Error::Halted)));
             assert_eq!(*steps.borrow(), ["scan"]);
         } else {
             assert!(done.is_ok());
@@ -707,13 +707,13 @@ fn open_scan_with_threads_the_open_token_into_the_scan() {
 
 const DEST: &str = "mkv:///o.mkv";
 
-fn written(ctx: &libfreemkv::Ctx, bytes: u64, total: u64) {
-    let event = libfreemkv::Event::BytesWritten { bytes, total };
+fn written(ctx: &crate::Ctx, bytes: u64, total: u64) {
+    let event = crate::event::Event::BytesWritten { bytes, total };
     ctx.events.event(&event);
 }
 
-fn durable(ctx: &libfreemkv::Ctx, bytes: u64, total: u64) {
-    let event = libfreemkv::Event::BytesDurable { bytes, total };
+fn durable(ctx: &crate::Ctx, bytes: u64, total: u64) {
+    let event = crate::event::Event::BytesDurable { bytes, total };
     ctx.events.event(&event);
 }
 
@@ -828,7 +828,7 @@ fn output_opened_reaches_the_sink_even_from_a_mux_that_returns_at_once() {
     }
     let sink = Opened::default();
     with_mux_watcher(&sink, "mpg:///o.mpg", |ctx| {
-        ctx.events.event(&libfreemkv::Event::OutputOpened {
+        ctx.events.event(&crate::event::Event::OutputOpened {
             title: &DiscTitle::empty(),
             file: Some((7, 42)),
         });
@@ -916,7 +916,7 @@ fn ticks_are_read_before_the_openings_they_follow() {
     let (meeting, mux) = meeting();
     let sink = Gate(Mutex::default(), meeting);
     with_mux_watcher(&sink, DEST, |ctx| {
-        ctx.events.event(&libfreemkv::Event::OutputOpened {
+        ctx.events.event(&crate::event::Event::OutputOpened {
             title: &DiscTitle::empty(),
             file: None,
         });
@@ -962,7 +962,7 @@ fn a_run_polled_sink_is_asked_once_by_the_mux_watcher() {
         }
     }
     let sink = Asks::default();
-    let halt = libfreemkv::Halt::new();
+    let halt = crate::Halt::new();
     with_mux_watcher_for(&sink, DEST, Some(halt), true, None, |ctx| {
         written(ctx, 1, 2);
         std::thread::sleep(Duration::from_millis(350));
@@ -1021,7 +1021,7 @@ fn a_close_flush_reports_its_speed() {
 // The mux and its close flush move bytes between files: no optical drive's speed cap.
 #[test]
 fn a_mux_and_its_flush_are_not_capped_at_a_drives_speed() {
-    type Tell = fn(&libfreemkv::Ctx, u64, u64);
+    type Tell = fn(&crate::Ctx, u64, u64);
     for (pass, send) in [("mux", written as Tell), ("sync", durable)] {
         let sink = Ticks::default();
         with_mux_watcher(&sink, DEST, |ctx| {

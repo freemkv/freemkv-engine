@@ -112,8 +112,16 @@ fn every_long_running_entry_point_holds_a_guard() {
             include_str!("multipass.rs"),
             "pub(crate) fn recover(",
         ),
-        ("mux.rs", include_str!("mux.rs"), "fn title_loop<F>("),
-        ("mux.rs", include_str!("mux.rs"), "pub fn mux_title("),
+        (
+            "rip_titles.rs",
+            include_str!("rip_titles.rs"),
+            "fn title_loop<F>(",
+        ),
+        (
+            "rip_titles.rs",
+            include_str!("rip_titles.rs"),
+            "pub fn mux_title(",
+        ),
         (
             "remux.rs",
             include_str!("remux.rs"),

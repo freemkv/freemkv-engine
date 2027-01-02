@@ -1,17 +1,18 @@
 //! Translate the [`Job`](crate::Job)'s language-based stream policy into the
-//! library's PID primitive (`libfreemkv::StreamSelection`) for one scanned
+//! library's PID primitive (`crate::StreamSelection`) for one scanned
 //! title. Pure — no I/O. Language identity is resolved with `isolang` so
 //! `-a English`, `-a en`, and `-a eng` all match a stream tagged `eng`.
 
 use crate::job::{StreamChoice, StreamFilter};
+use crate::{PidFilter, StreamSelection};
 use isolang::Language;
-use libfreemkv::{PidFilter, StreamSelection};
+use titles::language::iso639_b_to_t;
 
 /// A subtitle policy whose FORCED-subtitle language set is independent of its
 /// normal-subtitle language set.
 ///
 /// The `forced` side is matched against subtitle streams whose `forced` flag is
-/// set (libfreemkv decides forcedness, including its PGS forced probe; this
+/// set (the scan decides forcedness, including its PGS forced probe; this
 /// only reads the flag); the `normal` side against the rest. The resolved
 /// selection is the UNION of the two: neither side can remove what the other
 /// kept, and either may be [`StreamFilter::None`]. A plain [`StreamFilter`]
@@ -45,10 +46,7 @@ impl From<StreamFilter> for SubtitleFilter {
 impl StreamChoice {
     /// Translate this choice into the library's PID [`StreamSelection`] for one
     /// scanned title. See [`resolve_stream_selection`].
-    pub fn resolve(
-        &self,
-        title: &libfreemkv::DiscTitle,
-    ) -> Result<StreamSelection, StreamSelError> {
+    pub fn resolve(&self, title: &crate::DiscTitle) -> Result<StreamSelection, StreamSelError> {
         resolve_stream_selection_forced(title, &self.audio, &self.subtitles)
     }
 
@@ -56,7 +54,7 @@ impl StreamChoice {
     /// `title` has is logged, and for audio every track is kept, never none.
     pub(crate) fn resolve_or_keep(
         &self,
-        title: &libfreemkv::DiscTitle,
+        title: &crate::DiscTitle,
         sink: &dyn crate::Sink,
     ) -> Result<StreamSelection, StreamSelError> {
         let mut selection = self.resolve(title)?;
@@ -74,7 +72,7 @@ impl StreamChoice {
                 false => miss.requested.join(", "),
             };
             let line = format!("no {class} stream in {asked} (the title has {has}): {kept}");
-            sink.log(crate::Level::Warn, &crate::mux::log_safe(&line));
+            sink.log(crate::Level::Warn, &crate::rip_titles::log_safe(&line));
         }
         Ok(selection)
     }
@@ -85,7 +83,7 @@ impl StreamChoice {
     /// Empty result = nothing to warn about: every class was `all`/`none`, or
     /// its language filter matched at least one stream, or the title simply has
     /// no streams of that class (nothing could match).
-    pub fn unmatched(&self, title: &libfreemkv::DiscTitle) -> Vec<UnmatchedClass> {
+    pub fn unmatched(&self, title: &crate::DiscTitle) -> Vec<UnmatchedClass> {
         (self.classes().into_iter())
             .filter_map(|(class, sel)| match class.check(title, sel) {
                 ClassVerdict::Missed(miss) => Some(miss),
@@ -128,7 +126,7 @@ impl StreamChoice {
     /// Keys are returned in the fixed order audio, subtitle, subtitle_forced.
     pub(crate) fn unmatched_everywhere<'a>(
         &self,
-        titles: impl IntoIterator<Item = &'a libfreemkv::DiscTitle>,
+        titles: impl IntoIterator<Item = &'a crate::DiscTitle>,
     ) -> Vec<&'static str> {
         let classes = self.classes();
         let mut missed = vec![false; classes.len()];
@@ -215,21 +213,19 @@ pub enum StreamSelError {
 
 /// The coded form, for callers that surface a selection error as an I/O error: E9083 for an
 /// unknown language, E9087 for an index out of range.
-impl From<StreamSelError> for libfreemkv::Error {
+impl From<StreamSelError> for crate::Error {
     fn from(e: StreamSelError) -> Self {
         match e {
             StreamSelError::IndexOutOfRange {
                 class,
                 requested,
                 count,
-            } => libfreemkv::Error::StreamIndexOutOfRange {
+            } => crate::Error::StreamIndexOutOfRange {
                 class: class.into(),
                 requested,
                 count,
             },
-            StreamSelError::UnknownLanguage { tag } => {
-                libfreemkv::Error::StreamLanguageUnknown { tag }
-            }
+            StreamSelError::UnknownLanguage { tag } => crate::Error::StreamLanguageUnknown { tag },
         }
     }
 }
@@ -240,7 +236,7 @@ impl From<StreamSelError> for libfreemkv::Error {
 /// no matching stream on THIS title yields no PIDs for it here — the caller
 /// (preflight) decides whether that is a disc-wide error or a per-title skip.
 pub fn resolve_stream_selection(
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     audio: &StreamFilter,
     subtitles: &StreamFilter,
 ) -> Result<StreamSelection, StreamSelError> {
@@ -252,7 +248,7 @@ pub fn resolve_stream_selection(
 /// PIDs are the UNION of (non-forced streams matching `subtitles.normal`) and
 /// (forced streams matching `subtitles.forced`), in stream order.
 pub fn resolve_stream_selection_forced(
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     audio: &StreamFilter,
     subtitles: &SubtitleFilter,
 ) -> Result<StreamSelection, StreamSelError> {
@@ -285,8 +281,8 @@ struct Track<'a> {
 impl StreamClass {
     // The streams of this class on `title`, in stream order. Untagged ones are RETAINED, so "no
     // tracks" stays distinguishable from "no tagged". Each subtitle is classed by the `forced`
-    // flag libfreemkv already set, never re-derived.
-    fn tracks(self, title: &libfreemkv::DiscTitle) -> Vec<Track<'_>> {
+    // flag the scan already set, never re-derived.
+    fn tracks(self, title: &crate::DiscTitle) -> Vec<Track<'_>> {
         let track = |(number, pid, language)| Track {
             number,
             pid,
@@ -310,7 +306,7 @@ impl StreamClass {
     }
 
     // What `sel` does against this class of `title`.
-    fn check(self, title: &libfreemkv::DiscTitle, sel: &StreamFilter) -> ClassVerdict {
+    fn check(self, title: &crate::DiscTitle, sel: &StreamFilter) -> ClassVerdict {
         // Only an explicit language filter can "miss"; all/none are always honored.
         let StreamFilter::Langs(tags) = sel else {
             return ClassVerdict::Unfiltered;
@@ -453,7 +449,7 @@ impl Wanted {
 // The PIDs the filters of `sides` keep, each among its own class's streams: one side for audio,
 // one or two disjoint ones for subtitles, whose union this is.
 fn resolve_class(
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     sides: &[(StreamClass, &StreamFilter)],
 ) -> Result<PidFilter, StreamSelError> {
     // `All` stays the library's `All` rather than an enumerated PID list, so an
@@ -490,14 +486,9 @@ pub(crate) fn stream_lang(tag: &str) -> Option<Language> {
     }
 }
 
-// The general language of one that has a code of its own: the pairs libfreemkv's default-track
-// choice knows (labels `SPECIFIC_LANGUAGES`).
+// The general language of one that has a code of its own, as the default-track choice knows it.
 fn general_language(language: Language) -> Option<&'static str> {
-    match language.to_639_3() {
-        "cmn" | "yue" => Some("zho"),
-        "nob" | "nno" => Some("nor"),
-        _ => None,
-    }
+    titles::language::general_language(language.to_639_3())
 }
 
 // The same language, or a specific one and its general one; never two specific ones.
@@ -532,15 +523,11 @@ pub fn canonical_language_code(tag: &str) -> Option<String> {
 
 // Whether a main audio track of `title` that `kept` holds is in `asked`, or tagged just so (a
 // private code): the tracks the library picks an asked default from.
-pub(crate) fn has_main_audio_in(
-    title: &libfreemkv::DiscTitle,
-    kept: &PidFilter,
-    asked: &str,
-) -> bool {
+pub(crate) fn has_main_audio_in(title: &crate::DiscTitle, kept: &PidFilter, asked: &str) -> bool {
     let want = normalize_lang(asked);
     title
         .audio_streams()
-        .filter(|a| !a.secondary && a.purpose == libfreemkv::LabelPurpose::Normal)
+        .filter(|a| !a.secondary && a.purpose == crate::LabelPurpose::Normal)
         .filter(|a| !matches!(kept, PidFilter::Only(pids) if !pids.contains(&a.pid)))
         .any(|a| {
             a.language
@@ -553,7 +540,7 @@ pub(crate) fn has_main_audio_in(
         })
 }
 
-// Canonicalize an optional language tag for libfreemkv, preserving non-empty unrecognized
+// Canonicalize an optional language tag for the title selection, preserving non-empty unrecognized
 // codes as passthrough while dropping empty or undetermined (`"und"`) tags.
 pub(crate) fn canonical_or_raw(tag: Option<&str>) -> Option<String> {
     let trimmed = tag?.trim();
@@ -624,7 +611,7 @@ fn code_lang(code: &str) -> Option<Language> {
     };
     Language::from_639_1(current)
         .or_else(|| Language::from_639_3(code))
-        .or_else(|| bib_to_terminologic(code).and_then(Language::from_639_3))
+        .or_else(|| iso639_b_to_t(code).and_then(Language::from_639_3))
 }
 
 // The registered variants of letters only (IANA language subtag registry). A list, because by
@@ -688,34 +675,6 @@ fn is_locale_suffix(language: Language, rest: &str) -> bool {
     subtags.all(|s| {
         anchored |= has_digit(s) || LETTER_VARIANTS.contains(&s);
         anchored && (s.len() >= 5 || (s.len() == 4 && s.starts_with(|c: char| c.is_ascii_digit())))
-    })
-}
-
-/// The ISO 639-2/B (bibliographic) codes that differ from 639-2/T (=639-3),
-/// mapped to their /T form so `isolang::from_639_3` can resolve them.
-fn bib_to_terminologic(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "alb" => "sqi",
-        "arm" => "hye",
-        "baq" => "eus",
-        "bur" => "mya",
-        "cze" => "ces",
-        "chi" => "zho",
-        "dut" => "nld",
-        "fre" => "fra",
-        "geo" => "kat",
-        "ger" => "deu",
-        "gre" => "ell",
-        "ice" => "isl",
-        "mac" => "mkd",
-        "mao" => "mri",
-        "may" => "msa",
-        "per" => "fas",
-        "rum" => "ron",
-        "slo" => "slk",
-        "tib" => "bod",
-        "wel" => "cym",
-        _ => return None,
     })
 }
 
@@ -795,7 +754,7 @@ fn everyday_name(name: &str) -> Option<&'static str> {
 // An index counts the complete audio or subtitle list, forced or not.
 fn validate_indices(
     sel: &StreamFilter,
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     class: StreamClass,
 ) -> Result<(), StreamSelError> {
     let StreamFilter::Indices(indices) = sel else {

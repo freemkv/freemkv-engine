@@ -4,12 +4,12 @@
 //! legacy single-list path unchanged.
 
 use freemkv_engine::{
-    PidFilter, StreamFilter, SubtitleFilter, resolve_stream_selection,
-    resolve_stream_selection_forced,
-};
-use libfreemkv::{
     AudioChannels, AudioStream, Codec, DiscTitle, LabelQualifier, SampleRate, Stream,
     SubtitleStream,
+};
+use freemkv_engine::{
+    PidFilter, StreamFilter, SubtitleFilter, resolve_stream_selection,
+    resolve_stream_selection_forced,
 };
 
 fn audio(pid: u16, lang: &str) -> Stream {
@@ -20,7 +20,7 @@ fn audio(pid: u16, lang: &str) -> Stream {
         language: lang.into(),
         sample_rate: SampleRate::S48,
         secondary: false,
-        purpose: libfreemkv::LabelPurpose::Normal,
+        purpose: freemkv_engine::LabelPurpose::Normal,
         label: Default::default(),
     })
 }

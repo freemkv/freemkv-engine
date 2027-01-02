@@ -6,7 +6,7 @@ use crate::test_api::{multipass_rip, multipass_rip_staged, multipass_rip_with};
 use crate::test_fixtures::{
     Host, Runs, audio_title, clean, dead_bus, edit_map, heals_after, marked, plant,
 };
-use libfreemkv::{Disc, DiscTitle, Error, Halt, SectorSource};
+use crate::{Disc, DiscTitle, Error, Halt, SectorSource};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ fn test_title(start_lba: u32, sector_count: u32) -> DiscTitle {
         playlist_id: 800,
         duration_secs: 7200.0,
         size_bytes: u64::from(sector_count) * 2048,
-        extents: vec![libfreemkv::disc::Extent {
+        extents: vec![crate::disc::Extent {
             start_lba,
             sector_count,
         }],
@@ -40,7 +40,7 @@ fn at_rate(title: DiscTitle, size_bytes: u64, duration_secs: f64) -> DiscTitle {
 fn test_disc(sectors: u32, titles: Vec<DiscTitle>) -> Disc {
     Disc {
         volume_id: "TESTDISC".into(),
-        format: libfreemkv::DiscFormat::BluRay,
+        format: crate::DiscFormat::BluRay,
         titles,
         ..crate::test_fixtures::blank_disc(sectors)
     }
@@ -52,7 +52,7 @@ fn whole_disc() -> Disc {
 }
 
 fn disc_with_hash(c: char) -> Disc {
-    let mut aacs = libfreemkv::test_util::aacs_state().build();
+    let mut aacs = crate::test_util::aacs_state().build();
     aacs.disc_hash = c.to_string().repeat(40);
     Disc {
         aacs: Some(aacs),
@@ -63,10 +63,10 @@ fn disc_with_hash(c: char) -> Disc {
 /// A CSS disc: a decrypting pass over it reads the UDF as it is set up.
 fn css_disc() -> Disc {
     Disc {
-        format: libfreemkv::DiscFormat::Dvd,
-        content_format: libfreemkv::ContentFormat::DvdPs,
+        format: crate::DiscFormat::Dvd,
+        content_format: crate::ContentFormat::DvdPs,
         encrypted: true,
-        css: Some(libfreemkv::css::CssState {
+        css: Some(crate::css::CssState {
             title_key: [0x11, 0x22, 0x33, 0x44, 0x55],
             crack_span: None,
         }),
@@ -244,7 +244,7 @@ fn wedges_in_patch(mut swept: bool) -> impl SectorSource {
 fn lost_bridge(lba: u32) -> Error {
     Error::DiscRead {
         sector: lba.into(),
-        status: Some(libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
+        status: Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
         sense: None,
     }
 }
@@ -804,17 +804,17 @@ fn a_timed_loss_past_the_tolerance_aborts_beside_a_title_that_cannot_be_timed() 
 }
 
 fn video_title(
-    resolution: libfreemkv::Resolution,
+    resolution: crate::Resolution,
     secondary: bool,
-    format: libfreemkv::ContentFormat,
+    format: crate::ContentFormat,
 ) -> DiscTitle {
-    let video = libfreemkv::Stream::Video(libfreemkv::VideoStream {
+    let video = crate::Stream::Video(crate::VideoStream {
         pid: 0x1011,
-        codec: libfreemkv::Codec::H264,
+        codec: crate::Codec::H264,
         resolution,
-        frame_rate: libfreemkv::FrameRate::F23_976,
-        hdr: libfreemkv::HdrFormat::Sdr,
-        color_space: libfreemkv::ColorSpace::Bt709,
+        frame_rate: crate::FrameRate::F23_976,
+        hdr: crate::HdrFormat::Sdr,
+        color_space: crate::ColorSpace::Bt709,
         display_aspect: None,
         secondary,
         label: Default::default(),
@@ -829,7 +829,7 @@ fn video_title(
 
 #[test]
 fn estimated_rates_follow_the_video_class_and_ignore_secondary_video() {
-    use libfreemkv::{ContentFormat as F, Resolution as R};
+    use crate::{ContentFormat as F, Resolution as R};
     for (resolution, secondary, format, rate) in [
         (R::R2160p, false, F::BdTs, 7_500_000.0),
         (R::R1080p, false, F::MpegPs, 3_750_000.0),
@@ -850,7 +850,7 @@ fn estimated_rates_follow_the_video_class_and_ignore_secondary_video() {
 fn title_rate_takes_size_from_extents_and_duration_from_clips() {
     let t = at_rate(test_title(0, 1000), 0, 2.0);
     assert_eq!(title_bytes_per_sec(&t), 1_024_000.0);
-    let clip = |secs: f64| libfreemkv::Clip {
+    let clip = |secs: f64| crate::Clip {
         marks_on_pes_clock: true,
         clip_id: "00001".into(),
         in_time: 0,
@@ -1977,10 +1977,10 @@ fn setup_fault_run(
 
 fn no_disc() -> Error {
     Error::ScsiError {
-        opcode: libfreemkv::scsi::SCSI_READ_10,
-        status: libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION,
-        sense: Some(libfreemkv::scsi::ScsiSense {
-            sense_key: libfreemkv::scsi::SENSE_KEY_NOT_READY,
+        opcode: crate::scsi::SCSI_READ_10,
+        status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
+        sense: Some(crate::scsi::ScsiSense {
+            sense_key: crate::scsi::SENSE_KEY_NOT_READY,
             asc: 0x3A,
             ascq: 0,
         }),

@@ -13,9 +13,9 @@ use freemkv_engine::SectorStatus::{Finished, NonTried, NonTrimmed, Unreadable};
 use freemkv_engine::test_api::{
     CopyOptions, PatchOptions, SweepOptions, copy, patch, patch_with, sweep, sweep_with,
 };
+use freemkv_engine::test_util::aacs_state;
+use freemkv_engine::{ContentFormat, Disc, DiscFormat, Error, Halt, SectorSource};
 use freemkv_engine::{CopyResult, Mapfile, SectorStatus};
-use libfreemkv::test_util::aacs_state;
-use libfreemkv::{ContentFormat, Disc, DiscFormat, Error, Halt, SectorSource};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -76,14 +76,14 @@ impl MockReader {
     }
 }
 
-impl libfreemkv::sector::SectorSource for MockReader {
+impl freemkv_engine::sector::SectorSource for MockReader {
     fn read_sectors(
         &mut self,
         lba: u32,
         count: u16,
         buf: &mut [u8],
         recovery: bool,
-    ) -> libfreemkv::error::Result<usize> {
+    ) -> freemkv_engine::error::Result<usize> {
         let bad = (lba..lba + u32::from(count)).find(|l| self.bad.contains(l));
         let ok = bad.is_none();
         self.events.push(DriveEvent::Read {
@@ -98,10 +98,10 @@ impl libfreemkv::sector::SectorSource for MockReader {
             halt.cancel();
         }
         if let Some(bad) = bad {
-            return Err(libfreemkv::error::Error::DiscRead {
+            return Err(freemkv_engine::error::Error::DiscRead {
                 sector: bad.into(),
                 status: Some(0x02),
-                sense: Some(libfreemkv::ScsiSense {
+                sense: Some(freemkv_engine::ScsiSense {
                     sense_key: 0x02,
                     asc: 0x04,
                     ascq: 0x3E,
@@ -142,7 +142,7 @@ fn assert_lba_stamped(img: &[u8], lbas: std::ops::Range<u32>) {
     }
 }
 
-const SEC: u64 = libfreemkv::consts::SECTOR_BYTES_U64;
+const SEC: u64 = freemkv_engine::consts::SECTOR_BYTES_U64;
 
 /// A disc being ripped to an image in a directory of its own.
 struct Rip {
@@ -189,7 +189,7 @@ impl Rip {
         std::fs::read(&self.iso).unwrap()
     }
 
-    fn copy(&self, drive: &mut MockReader, multipass: bool) -> libfreemkv::Result<CopyResult> {
+    fn copy(&self, drive: &mut MockReader, multipass: bool) -> freemkv_engine::Result<CopyResult> {
         copy(&self.disc, drive, &self.iso, &copy_opts(multipass))
     }
 
@@ -197,7 +197,7 @@ impl Rip {
         &self,
         drive: &mut dyn SectorSource,
         opts: &SweepOptions,
-    ) -> libfreemkv::Result<CopyResult> {
+    ) -> freemkv_engine::Result<CopyResult> {
         sweep(&self.disc, drive, &self.iso, opts)
     }
 }
@@ -217,7 +217,7 @@ fn sweep_opts(resume: bool, skip_on_error: bool) -> SweepOptions<'static> {
     }
 }
 
-fn is_another_discs<T>(r: libfreemkv::Result<T>) -> bool {
+fn is_another_discs<T>(r: freemkv_engine::Result<T>) -> bool {
     matches!(
         r,
         Err(Error::MapfileInvalid {
@@ -427,7 +427,7 @@ fn a_short_read_is_a_failed_read_and_never_reaches_the_image() {
             count: u16,
             buf: &mut [u8],
             _recovery: bool,
-        ) -> libfreemkv::Result<usize> {
+        ) -> freemkv_engine::Result<usize> {
             let first = !std::mem::replace(&mut self.0, true);
             let (fill, n) = if first {
                 (0xBB, count as usize * 2048)
@@ -753,9 +753,9 @@ fn mapfile_from_a_different_disc_is_refused() {
 #[test]
 fn cancelling_reporter_stops_the_patch_chain_promptly() {
     struct CancelOnFirstTick(Halt);
-    impl libfreemkv::Events for CancelOnFirstTick {
-        fn event(&self, e: &libfreemkv::Event<'_>) {
-            if let libfreemkv::Event::Pass(_) = e {
+    impl freemkv_engine::Events for CancelOnFirstTick {
+        fn event(&self, e: &freemkv_engine::event::Event<'_>) {
+            if let freemkv_engine::event::Event::Pass(_) = e {
                 self.0.cancel();
             }
         }
@@ -826,16 +826,16 @@ fn unaligned_mapfile_ranges_never_produce_unaligned_records() {
 // rip that decrypted with a real unit key and read the disc's VID.
 #[test]
 fn the_mapfile_header_never_carries_the_unit_keys() {
-    use libfreemkv::aacs::types::UnitKey;
-    use libfreemkv::keys::{KeyRing, KeyScope};
-    use libfreemkv::test_util::{BdFile, encrypted_bd_image, unit_key_ro};
+    use freemkv_engine::aacs::types::UnitKey;
+    use freemkv_engine::keys::{KeyRing, KeyScope};
+    use freemkv_engine::test_util::{BdFile, encrypted_bd_image, unit_key_ro};
 
     struct Pool([u8; 16]);
-    impl libfreemkv::KeySource for Pool {
+    impl freemkv_engine::KeySource for Pool {
         fn get_unit_keys(
             &self,
-            _ctx: &dyn libfreemkv::keysource::ResolveCtx,
-        ) -> libfreemkv::Result<Vec<UnitKey>> {
+            _ctx: &dyn freemkv_engine::keysource::ResolveCtx,
+        ) -> Result<Vec<UnitKey>, freemkv_engine::keysource::Error> {
             Ok(vec![UnitKey::new(1, self.0)])
         }
         fn label(&self) -> &'static str {
@@ -844,7 +844,11 @@ fn the_mapfile_header_never_carries_the_unit_keys() {
     }
 
     const KEY: [u8; 16] = [0xAB; 16];
-    let uk_ro = unit_key_ro(libfreemkv::aacs::mkb::AacsVersion::V10, &[[0u8; 16]], &[1]);
+    let uk_ro = unit_key_ro(
+        freemkv_engine::aacs::mkb::AacsVersion::V10,
+        &[[0u8; 16]],
+        &[1],
+    );
     let clip = BdFile::new("BDMV/STREAM/00001.m2ts", 30, Some(KEY));
     let fx = encrypted_bd_image(&[clip], &uk_ro);
     let mut r = rip((fx.image.len() / 2048) as u32);
@@ -852,15 +856,15 @@ fn the_mapfile_header_never_carries_the_unit_keys() {
     r.disc.encrypted = true;
     r.disc.aacs = Some(aacs_state().uk_ro(uk_ro).volume_id([0x11; 16]).build());
     let mut drive = fx.source();
-    let factory: libfreemkv::KeySourceFactory =
-        Arc::new(|| vec![Box::new(Pool(KEY)) as Box<dyn libfreemkv::KeySource>]);
+    let factory: freemkv_engine::KeySourceFactory =
+        Arc::new(|| vec![Box::new(Pool(KEY)) as Box<dyn freemkv_engine::KeySource>]);
     let acquired = KeyRing::acquire_for_disc(
         &r.disc,
         &mut drive,
         KeyScope::WholeDisc,
         &factory,
         Default::default(),
-        &libfreemkv::Ctx::default(),
+        &freemkv_engine::Ctx::default(),
     );
     let opts = SweepOptions {
         decrypt: true,
@@ -922,7 +926,7 @@ fn a_decrypting_css_sweep_descrambles_the_scrambled_sectors() {
         s
     }
 
-    let css = libfreemkv::css::CssState {
+    let css = freemkv_engine::css::CssState {
         title_key: [0x11, 0x22, 0x33, 0x44, 0x55],
         crack_span: None,
     };
@@ -949,7 +953,7 @@ fn a_decrypting_css_sweep_descrambles_the_scrambled_sectors() {
         let raw = raw_sector(lba);
         let mut want = raw;
         if scrambled(lba) {
-            libfreemkv::css::descramble_sector(&css, &mut want);
+            freemkv_engine::css::descramble_sector(&css, &mut want);
             assert_ne!(want, raw, "descrambling changes sector {lba}");
             assert_eq!(got[0x14] & 0x30, 0, "sector {lba} keeps its flag");
         }

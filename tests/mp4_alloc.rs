@@ -67,8 +67,9 @@ fn long_tables(chunks: u32, runs: u32) -> Vec<u8> {
 // The bytes requested to open the file at `path`, and the damage it reports.
 fn open(path: &std::path::Path) -> (u64, u64) {
     let url = format!("mp4://{}", path.display());
-    let (_, requested, source) =
-        alloc::measure(|| libfreemkv::mux::input(&url, &Default::default(), &Default::default()));
+    let (_, requested, source) = alloc::measure(|| {
+        freemkv_engine::mux::input(&url, &Default::default(), &Default::default())
+    });
     let source = source.expect("opens");
     (requested, source.errors())
 }

@@ -1,4 +1,4 @@
-//! Test fixtures for libfreemkv and its consumers (feature `test-util`; also built
+//! Test fixtures for the engine and its consumers (feature `test-util`; also built
 //! for this crate's own unit tests). Never enabled in a release build.
 //!
 //! - [`unit_key_ro`]: a spec-laid-out `Unit_Key_RO.inf` (KS-12, KS-13, KS-14).
@@ -276,7 +276,7 @@ thread_local! {
 fn fixture_dir() -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("libfreemkv-test-util-{}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("freemkv-test-util-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("fixture dir");
     LAST_FIXTURE_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));

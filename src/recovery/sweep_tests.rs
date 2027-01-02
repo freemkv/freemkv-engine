@@ -13,7 +13,7 @@ fn sink_over(dir: &std::path::Path, total: u64) -> (SweepSink, std::path::PathBu
         .write(true)
         .open(&iso)
         .unwrap();
-    let wf = libfreemkv::io::WritebackFile::new(f).unwrap();
+    let wf = crate::io::WritebackFile::new(f).unwrap();
     let map = Mapfile::create(&dir.join("out.map"), total, "test").unwrap();
     let (sink, _rx) = SweepSink::new(wf, map, true);
     (sink, iso)
@@ -27,7 +27,7 @@ fn sink_over_dev_null(dir: &std::path::Path) -> SweepSink {
         .write(true)
         .open("/dev/null")
         .unwrap();
-    let wf = libfreemkv::io::WritebackFile::new(f).unwrap();
+    let wf = crate::io::WritebackFile::new(f).unwrap();
     let map = Mapfile::create(&dir.join("out.map"), 8192, "test").unwrap();
     let (sink, _rx) = SweepSink::new(wf, map, false);
     sink
@@ -163,7 +163,7 @@ fn a_failed_sync_all_is_exempt_when_the_output_is_not_regular() {
     .unwrap();
 
     // A cancelled token makes the sync fail on every platform.
-    let halt = libfreemkv::halt::Halt::new();
+    let halt = crate::halt::Halt::new();
     halt.cancel();
     sink.out.file.set_halt(halt);
     let summary = sink
@@ -185,7 +185,7 @@ fn a_failed_sync_all_is_exempt_when_the_output_is_not_regular() {
 fn a_typed_sync_failure_surfaces_typed_not_as_io_error() {
     let dir = scratch("synctyped");
     let (mut sink, _iso) = sink_over(&dir, 8192);
-    let halt = libfreemkv::halt::Halt::new();
+    let halt = crate::halt::Halt::new();
     halt.cancel();
     sink.out.file.set_halt(halt);
     let err = sink.close().err().expect("a halted fsync must fail");
@@ -216,7 +216,7 @@ fn a_failed_close_does_not_persist_finished_for_unsynced_data() {
 }
 
 fn failed_close_case(mut sink: SweepSink, dir: &std::path::Path) {
-    let halt = libfreemkv::halt::Halt::new();
+    let halt = crate::halt::Halt::new();
     halt.cancel();
     sink.out.file.set_halt(halt);
     assert!(sink.close().is_err(), "a halted fsync must fail");
@@ -272,7 +272,7 @@ fn a_failed_write_does_not_persist_earlier_finished_records() {
         let dir = scratch("writefail-drop");
         let (mut sink, iso) = sink_over(&dir, 8192);
         let read_only = std::fs::File::open(&iso).unwrap();
-        sink.out.file = libfreemkv::io::WritebackFile::new(read_only).unwrap();
+        sink.out.file = crate::io::WritebackFile::new(read_only).unwrap();
         let fresh = freshly_flushed(&mut sink.out.map);
         sink.out
             .map
@@ -670,7 +670,7 @@ fn bench_sweep_pipeline_producer_stall() {
     let dir = scratch("bench-stall");
     let rate = 50_000_000u64;
     let batches = 12 * rate / BENCH_BATCH;
-    let old = libfreemkv::io::DEFAULT_PIPELINE_DEPTH;
+    let old = crate::io::DEFAULT_PIPELINE_DEPTH;
     for depth in [
         old,
         crate::recovery::sweep_queue_depth(BENCH_BATCH as usize),
@@ -683,7 +683,7 @@ fn bench_sweep_pipeline_producer_stall() {
         let map = Mapfile::create(&dir.join("bench.map"), total, "bench").unwrap();
         let (mut sink, _rx) = SweepSink::new(img.clone(), map, true);
         sink.out.persist_every = std::time::Duration::from_secs(1);
-        let pipe = libfreemkv::io::Pipeline::spawn_named("bench-sweep", depth, sink).unwrap();
+        let pipe = crate::io::Pipeline::spawn_named("bench-sweep", depth, sink).unwrap();
         let t0 = std::time::Instant::now();
         let mut blocked = std::time::Duration::ZERO;
         for i in 0..batches {
@@ -708,7 +708,7 @@ fn bench_sweep_pipeline_producer_stall() {
 #[test]
 fn the_sweep_queue_holds_about_eight_mib() {
     use crate::recovery::sweep_queue_depth;
-    let floor = libfreemkv::io::DEFAULT_PIPELINE_DEPTH;
+    let floor = crate::io::DEFAULT_PIPELINE_DEPTH;
     assert_eq!(sweep_queue_depth(64 * 1024), 128);
     assert_eq!(sweep_queue_depth(120 * 1024), (8 << 20) / (120 * 1024));
     assert_eq!(
@@ -820,7 +820,7 @@ fn a_fresh_sized_image_reads_zero_where_a_fill_skipped_its_write() {
     let total = 3 * ZERO_CHUNK as u64;
     let f = std::fs::File::create(&iso).unwrap();
     f.set_len(total).unwrap();
-    let wf = libfreemkv::io::WritebackFile::new(f).unwrap();
+    let wf = crate::io::WritebackFile::new(f).unwrap();
     let map = Mapfile::create(&dir.join("out.map"), total, "test").unwrap();
     let (mut sink, _rx) = SweepSink::new(wf, map, true);
     sink.image_is_fresh();
@@ -955,7 +955,7 @@ fn a_stop_on_a_slow_output_reports_what_the_saved_map_holds() {
         let (mut sink, _rx) = SweepSink::new(slow, map, true);
         let halt = Halt::new();
         sink.stop_on(halt.clone());
-        let pipe = libfreemkv::io::Pipeline::spawn_named("test-sweep", n as usize, sink).unwrap();
+        let pipe = crate::io::Pipeline::spawn_named("test-sweep", n as usize, sink).unwrap();
         for i in 1..n {
             let item = WorkItem::Good {
                 pos: i * B,

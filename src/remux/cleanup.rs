@@ -2,8 +2,8 @@
 //! that a Stop can leave.
 
 use crate::engine_halt::EngineHalt;
-use libfreemkv::halt::WAIT_SLICE;
-use libfreemkv::io::ArtifactLock;
+use crate::halt::WAIT_SLICE;
+use crate::io::ArtifactLock;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,9 +27,9 @@ pub(super) fn on_share<T: Send + 'static>(
         match rx.recv_timeout(WAIT_SLICE) {
             Ok(result) => return result,
             Err(Disconnected) => {
-                return Err(libfreemkv::Error::WorkerLost { op: "share" }.into());
+                return Err(crate::Error::WorkerLost { op: "share" }.into());
             }
-            Err(Timeout) if halt.is_cancelled() => return Err(libfreemkv::Error::Halted.into()),
+            Err(Timeout) if halt.is_cancelled() => return Err(crate::Error::Halted.into()),
             Err(Timeout) => {}
         }
     }

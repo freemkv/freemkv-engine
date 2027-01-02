@@ -104,7 +104,7 @@ fn all_streamless_fallback_is_deterministic_and_consistent() {
     let capacity = 50_000_000_000u64;
 
     let mut titles = vec![b, a];
-    Disc::sort_titles_by_main_feature(&mut titles, capacity, None, None);
+    titles::sort_main_feature(&mut titles, capacity, None, None);
     assert_eq!(
         titles[0].playlist_id, 10,
         "the largest title is the deterministic fallback pick"
@@ -243,7 +243,7 @@ impl crate::keysource::KeySource for Counting {
     fn get_unit_keys(
         &self,
         _: &dyn crate::keysource::ResolveCtx,
-    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+    ) -> std::result::Result<Vec<crate::aacs::types::UnitKey>, crate::keysource::Error> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Vec::new())
     }
@@ -984,26 +984,6 @@ fn windows_device_path_uses_optical_default() {
             "windows path {path:?} batch {batch} exceeds optical cap {MAX_BATCH_SECTORS}"
         );
     }
-}
-
-// read_aacs_inputs on a missing ISO must surface E_IO_ERROR (5000), NOT
-// AacsNoKeys (7000) — else callers dispatching on .code() would tell the
-// user "check your KEYDB" when the ISO simply doesn't exist.
-#[test]
-fn read_aacs_inputs_missing_iso_is_io_error_not_no_keys() {
-    let missing = std::path::Path::new("/nonexistent/freemkv/does-not-exist.iso");
-    let err = Disc::read_aacs_inputs(missing).expect_err("opening a nonexistent ISO must fail");
-    assert_eq!(
-        err.code(),
-        crate::error::E_IO_ERROR,
-        "missing ISO must map to E_IO_ERROR (5000), got {} ({err:?})",
-        err.code()
-    );
-    assert_ne!(
-        err.code(),
-        crate::error::E_AACS_NO_KEYS,
-        "missing ISO must not be reported as AacsNoKeys (7000)"
-    );
 }
 
 /// The sysfs probe only applies on Linux and only to `/`-delimited node

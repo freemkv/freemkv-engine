@@ -1,17 +1,17 @@
 //! Parity goldens for the engine paths: image mux, remux, folder extract, whole-disc copy,
 //! sweep and patch over a damaged drive, multipass, and the pure gate and loop policies.
-//! Pinned as output hashes, counters and verdicts (`libfreemkv::test_util::Golden`); cells
+//! Pinned as output hashes, counters and verdicts (`crate::test_util::Golden`); cells
 //! are `parity_engine_*`. Re-bless: `FREEMKV_BLESS_GOLDENS=1 cargo test parity_engine`.
 
 use crate::image::{ImageSource, OpenImageOptions, open_image_with};
+use crate::keys::{KeyRing, KeyScope};
 use crate::remux::MuxPlan;
 use crate::test_fixtures::{Answer, Calls, Damage, Drive, Fx, K1, K2, bd_image, factory, run_tree};
+use crate::test_util::Golden;
 use crate::{
     CopyOptions, Job, MultipassOpts, NoopSink, PatchOptions, RemuxJob, Selection, StreamChoice,
     SweepOptions,
 };
-use libfreemkv::keys::{KeyRing, KeyScope};
-use libfreemkv::test_util::Golden;
 use std::path::Path;
 
 fn golden(cell: &str) -> Golden {
@@ -21,7 +21,7 @@ fn golden(cell: &str) -> Golden {
 // A file's length and hash, its build stamp (version and commit) masked to a same-length run.
 fn record_file(g: &mut Golden, key: &str, path: &Path) {
     let mut bytes = std::fs::read(path).unwrap();
-    let stamp = format!("freemkv {}", libfreemkv::VERSION_LABEL).into_bytes();
+    let stamp = format!("freemkv {}", crate::VERSION_LABEL).into_bytes();
     let mut i = 0;
     while i + stamp.len() <= bytes.len() {
         if bytes[i..i + stamp.len()] == stamp[..] {
@@ -34,15 +34,15 @@ fn record_file(g: &mut Golden, key: &str, path: &Path) {
     g.bytes(key, &bytes);
 }
 
-fn keys_for(fx: &Fx, pool: &[[u8; 16]], scope: KeyScope) -> libfreemkv::Result<KeyRing> {
+fn keys_for(fx: &Fx, pool: &[[u8; 16]], scope: KeyScope) -> crate::Result<KeyRing> {
     let f = factory(&[(Answer::Keydb, pool)], &Calls::default());
     KeyRing::acquire_for_disc(
         &fx.disc,
         &mut fx.source(),
         scope,
         &f,
-        libfreemkv::keys::AcquireOptions::default(),
-        &libfreemkv::Ctx::default(),
+        crate::keys::AcquireOptions::default(),
+        &crate::Ctx::default(),
     )
     .map(|r| r.keys)
 }
@@ -99,7 +99,7 @@ fn mkv_with_batch(iso: &Path, batch: u16) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("t0.mkv");
     let plan = MuxPlan {
-        mux: libfreemkv::MuxOptions {
+        mux: crate::MuxOptions {
             batch_sectors: batch,
             ..crate::mux_options(false)
         },
@@ -174,9 +174,9 @@ fn parity_engine_image_mux() {
     let mut none = plan(&[0], false);
     none.streams = vec![(
         0,
-        libfreemkv::StreamSelection {
-            audio: libfreemkv::PidFilter::Only(vec![]),
-            subtitle: libfreemkv::PidFilter::All,
+        crate::StreamSelection {
+            audio: crate::PidFilter::Only(vec![]),
+            subtitle: crate::PidFilter::All,
         },
     )];
     image_mux(&mut g, "keyed-no-audio", &fx, &iso, &[K1, K2], none);
@@ -201,7 +201,7 @@ fn parity_engine_image_mux() {
     let (s, _) = dfx.clip(1);
     for u in [2u32, 3, 5] {
         let at = (s + u * 3) as usize * 2048;
-        libfreemkv::test_util::damage_unit_seed(&mut bytes[at..at + 6144]);
+        crate::test_util::damage_unit_seed(&mut bytes[at..at + 6144]);
     }
     std::fs::write(&diso, bytes).unwrap();
     image_mux(
@@ -237,7 +237,7 @@ fn parity_engine_remux_iso() {
         ("bad-title", mk(Some(9), true)),
     ] {
         let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
-        match crate::remux::remux_iso_sources(&job, f, &NoopSink, &libfreemkv::Halt::new()) {
+        match crate::remux::remux_iso_sources(&job, f, &NoopSink, &crate::Halt::new()) {
             Ok(r) => {
                 let o = &r.outcome;
                 g.kv(
@@ -259,7 +259,7 @@ fn parity_engine_remux_iso() {
             Err(e) => {
                 g.kv(
                     &format!("{tag} refused"),
-                    format_args!("E{}", libfreemkv::error_code(&e).unwrap_or(0)),
+                    format_args!("E{}", crate::error_code(&e).unwrap_or(0)),
                 );
             }
         }
@@ -552,7 +552,7 @@ fn parity_engine_policies() {
         }
     }
     // The loop: a stub among several titles is skipped, the feature failing is fatal.
-    let run = |idx: &[usize], explicit: bool, fail: &[(usize, libfreemkv::Error)]| {
+    let run = |idx: &[usize], explicit: bool, fail: &[(usize, crate::Error)]| {
         let fails: Vec<(usize, u16)> = fail.iter().map(|(i, e)| (*i, e.code())).collect();
         crate::run_titles(idx, explicit, &NoopSink, |i| {
             match fails.iter().find(|f| f.0 == i) {
@@ -569,35 +569,29 @@ fn parity_engine_policies() {
         "loop no-streams is fatal",
         format_args!(
             "{:?}",
-            run(&[0, 1, 2], false, &[(1, libfreemkv::Error::NoStreams)])
+            run(&[0, 1, 2], false, &[(1, crate::Error::NoStreams)])
         ),
     );
     g.kv(
         "loop no-streams explicit",
-        format_args!(
-            "{:?}",
-            run(&[0, 1], true, &[(1, libfreemkv::Error::NoStreams)])
-        ),
+        format_args!("{:?}", run(&[0, 1], true, &[(1, crate::Error::NoStreams)])),
     );
     g.kv(
         "loop stub skipped",
         format_args!(
             "{:?}",
-            run(&[0, 1, 2], false, &[(1, libfreemkv::Error::MkvInvalid)])
+            run(&[0, 1, 2], false, &[(1, crate::Error::MkvInvalid)])
         ),
     );
     g.kv(
         "loop stub explicit",
-        format_args!(
-            "{:?}",
-            run(&[0, 1], true, &[(1, libfreemkv::Error::MkvInvalid)])
-        ),
+        format_args!("{:?}", run(&[0, 1], true, &[(1, crate::Error::MkvInvalid)])),
     );
     g.kv(
         "loop feature fails",
         format_args!(
             "{:?}",
-            run(&[0, 1], false, &[(0, libfreemkv::Error::DecryptFailed)])
+            run(&[0, 1], false, &[(0, crate::Error::DecryptFailed)])
         ),
     );
     g.kv(
@@ -609,7 +603,7 @@ fn parity_engine_policies() {
                 false,
                 &[(
                     0,
-                    libfreemkv::Error::NoDiscKey {
+                    crate::Error::NoDiscKey {
                         disc_hash: String::new()
                     }
                 )]
@@ -620,9 +614,9 @@ fn parity_engine_policies() {
     g.check();
 }
 
-// An `io::Error` carrying the coded libfreemkv error `code`, as a mux returns it.
+// An `io::Error` carrying the coded error `code`, as a mux returns it.
 fn coded(code: u16) -> std::io::Error {
-    use libfreemkv::Error as E;
+    use crate::Error as E;
     match code {
         c if c == E::NoStreams.code() => E::NoStreams.into(),
         c if c == E::MkvInvalid.code() => E::MkvInvalid.into(),

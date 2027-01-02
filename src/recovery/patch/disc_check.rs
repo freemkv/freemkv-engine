@@ -3,8 +3,8 @@
 
 use std::io::SeekFrom;
 
-use libfreemkv::error::{Error, Result};
-use libfreemkv::sector::SectorSource;
+use crate::error::{Error, Result};
+use crate::sector::SectorSource;
 
 use super::super::mapfile::{self, Mapfile, SectorStatus};
 use super::super::section_recover::{AfterChange, SECTOR, disc_after_change, pause_not_ready};

@@ -198,3 +198,30 @@ fn an_error_of_a_format_keeps_the_code_it_always_had() {
     let other = crate::error_from::of_format(std::io::ErrorKind::StorageFull.into());
     assert_eq!(other.kind(), std::io::ErrorKind::StorageFull);
 }
+
+#[test]
+fn an_error_of_a_key_source_keeps_the_code_it_always_had() {
+    use freemkv_keysources::Error as K;
+    let path = || "keydb.cfg".to_string();
+    for (error, code) in [
+        (K::Halted, E_HALTED),
+        (K::DiscRead { reason: path() }, E_DISC_READ),
+        (K::KeydbLoad { path: path() }, E_KEYDB_LOAD),
+        (K::KeydbWrite { path: path() }, E_KEYDB_WRITE),
+        (K::KeydbParse, E_KEYDB_PARSE),
+        (K::KeydbInvalid, E_KEYDB_INVALID),
+        (K::KeyServiceUrlInvalid, E_KEY_SERVICE_URL_INVALID),
+        (K::KeyServiceTokenInvalid, E_KEY_SERVICE_TOKEN_INVALID),
+        (K::KeyServiceHostNotFound, E_KEY_SERVICE_HOST_NOT_FOUND),
+        (K::KeyServiceTls, E_KEY_SERVICE_TLS),
+        (K::KeyServiceTimeout, E_KEY_SERVICE_TIMEOUT),
+        (K::KeyServiceUnavailable, E_KEY_SERVICE_UNAVAILABLE),
+        (K::KeyServiceUnauthorized, E_KEY_SERVICE_UNAUTHORIZED),
+        (K::KeyServiceRateLimited, E_KEY_SERVICE_RATE_LIMITED),
+        (K::KeyServiceServerError, E_KEY_SERVICE_SERVER_ERROR),
+        (K::KeyServiceBadReply, E_KEY_SERVICE_BAD_REPLY),
+    ] {
+        let text = error.to_string();
+        assert_eq!(Error::from(error).code(), code, "{text}");
+    }
+}

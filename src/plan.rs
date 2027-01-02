@@ -9,12 +9,12 @@
 //! [`Plan`] is plain data with public fields; a front end destructures it exhaustively
 //! (no `..`), so a field added here fails to compile until every front end handles it.
 
+use crate::Error;
 use crate::job::{Selection, StreamChoice};
 use crate::keys::KeyParams;
 use crate::multipass::{MultipassOpts, MultipassResult, PassHost};
 use crate::recovery::CopyResult;
 use crate::sink::{Event, Sink, Tap};
-use libfreemkv::Error;
 use std::path::{Path, PathBuf};
 
 /// One rip request: what to read, what to write, and how. Pure data.
@@ -85,7 +85,7 @@ impl KeyParamsData {
     }
 
     /// The configured key sources in order, for the keys and for the drive's host certificates.
-    pub fn sources(&self) -> Vec<Box<dyn libfreemkv::KeySource>> {
+    pub fn sources(&self) -> Vec<Box<dyn crate::KeySource>> {
         crate::keys::key_sources(&self.params())
     }
 }
@@ -111,11 +111,11 @@ impl Plan {
 // What a run from `source` to `dest` writes: the one rule `run` and `preflight` share.
 // `null://` from a live drive is a whole-disc read test, not a title mux.
 pub(crate) fn output_of(source: &str, dest: &str) -> Output {
-    use libfreemkv::StreamUrl as U;
-    match libfreemkv::parse_url(dest) {
+    use crate::StreamUrl as U;
+    match crate::parse_url(dest) {
         U::Iso { path } => Output::Image { path, null: false },
-        U::Null if matches!(libfreemkv::parse_url(source), U::Disc { .. }) => Output::Image {
-            path: libfreemkv::io::null_device().to_path_buf(),
+        U::Null if matches!(crate::parse_url(source), U::Disc { .. }) => Output::Image {
+            path: crate::io::null_device().to_path_buf(),
             null: true,
         },
         U::Dir { path } => Output::Tree { path },
@@ -136,16 +136,16 @@ pub enum Report {
     Image {
         copy: CopyResult,
         recovery: Option<MultipassResult>,
-        disc: Option<Box<libfreemkv::Disc>>,
+        disc: Option<Box<crate::Disc>>,
         path: PathBuf,
         /// What the decrypted image did with its root `AACS` folder (renamed `SCAA`, or kept);
         /// `None` for a raw, null, stopped, wedged, hung or staged copy, or a disc without one.
-        names: Option<libfreemkv::whole_disc::DecryptedNames>,
+        names: Option<crate::whole_disc::DecryptedNames>,
     },
     /// A file tree: per-file accounting.
-    Tree { extract: libfreemkv::ExtractResult },
+    Tree { extract: crate::ExtractResult },
     /// One title muxed into the plan's destination.
-    Title { outcome: libfreemkv::MuxOutcome },
+    Title { outcome: crate::MuxOutcome },
 }
 
 /// A source the front end already opened, handed to [`run_with`] so the run does not open
@@ -153,22 +153,22 @@ pub enum Report {
 /// Its keys are [`RunWith::keys`]: the run asks no key source for a held source.
 pub enum Held<'a> {
     /// A live drive, opened and scanned: a title run reads it as the session's reader.
-    Session(&'a mut libfreemkv::DiscSession),
+    Session(&'a mut crate::DiscSession),
     /// A scanned disc and its raw reader (a drive, an opened image or folder).
     Disc {
-        disc: &'a libfreemkv::Disc,
-        reader: &'a mut dyn libfreemkv::SectorSource,
+        disc: &'a crate::Disc,
+        reader: &'a mut dyn crate::SectorSource,
     },
     /// A scanned disc whose reader a [`PassHost`] owns (a recovery with the host's hooks
     /// between the passes).
     Host {
-        disc: &'a libfreemkv::Disc,
+        disc: &'a crate::Disc,
         host: &'a mut dyn PassHost,
     },
     /// One scanned title over a raw reader (a held drive): a title run muxes it.
     Title {
-        reader: Box<dyn libfreemkv::SectorSource>,
-        title: Box<libfreemkv::ScannedTitle>,
+        reader: Box<dyn crate::SectorSource>,
+        title: Box<crate::ScannedTitle>,
     },
 }
 
@@ -177,7 +177,7 @@ pub enum Held<'a> {
 pub struct TitleOptions {
     /// The streams to keep as PIDs the front end already resolved against the title.
     /// `None` resolves [`Plan::streams`] against the scanned title.
-    pub selection: Option<libfreemkv::StreamSelection>,
+    pub selection: Option<crate::StreamSelection>,
     /// Zero-fill and count a read error instead of failing the title (a live drive).
     pub skip_errors: bool,
     /// A live drive's read batch in sectors; 0 is the drive's detected maximum (an optical
@@ -195,12 +195,12 @@ pub struct TitleOptions {
 pub struct RunWith<'a> {
     /// The key sources to ask instead of [`Plan::keys`] (a seeded factory, a test seam). Only a
     /// run that opens the source itself asks any: with [`held`](Self::held) set, none is asked.
-    pub sources: Option<libfreemkv::KeySourceFactory>,
+    pub sources: Option<crate::KeySourceFactory>,
     /// The rip's key ring, acquired once up front (KU §2.1): the run reads through it and looks
     /// up no key. A drive the run opens itself may still ask the sources for host certificates.
     /// A [`held`](Self::held) source is read with this ring alone: without it, a run that decrypts
     /// an AACS disc is refused (E7022).
-    pub keys: Option<libfreemkv::keys::KeyRing>,
+    pub keys: Option<crate::keys::KeyRing>,
     /// A source the front end already opened.
     pub held: Option<Held<'a>>,
     /// A title run's read and stream options.
@@ -216,11 +216,11 @@ pub struct RunWith<'a> {
     pub locked: bool,
     /// The front end's own stop token, used as the run's halt; the [`Sink`]'s
     /// `should_cancel` still cancels it.
-    pub halt: Option<libfreemkv::Halt>,
+    pub halt: Option<crate::Halt>,
     /// The front end's own listener for the library's run events, beside the [`Sink`]: a title
     /// run's read progress, skipped sectors and output opening; an image or folder run's
     /// passes.
-    pub events: Option<std::sync::Arc<dyn libfreemkv::Events>>,
+    pub events: Option<std::sync::Arc<dyn crate::Events>>,
 }
 
 /// Run `plan`, reporting through `sink`; its [`Sink::should_cancel`] stops the run. The
@@ -255,7 +255,7 @@ pub fn run_with(plan: &Plan, with: RunWith<'_>, sink: &dyn Sink) -> crate::Resul
 // Whether writing `dest` would change what `src` reads: the image itself, or a folder source's
 // own root or disc structure, links followed. A file beside that structure is fine.
 pub(crate) fn writes_over(src: &Path, dest: &Path) -> bool {
-    let id = |p: &Path| libfreemkv::io::artifact_lock::file_identity(p).ok();
+    let id = |p: &Path| crate::io::artifact_lock::file_identity(p).ok();
     if id(dest).is_some_and(|d| id(src) == Some(d)) {
         return true;
     }
@@ -285,7 +285,7 @@ pub(crate) fn writes_over(src: &Path, dest: &Path) -> bool {
     inside(&file) || named.is_some_and(|f| inside(&f))
 }
 
-// The folders a disc keeps at its root: the same list as libfreemkv's own check of a title
+// The folders a disc keeps at its root: the same list as the mux's own check of a title
 // output (`DISC_FOLDERS` in its mux/pes_output.rs).
 fn is_disc_dir(name: &std::ffi::OsStr) -> bool {
     const DISC_DIRS: [&str; 8] = [
@@ -321,8 +321,8 @@ fn disc_folders(root: &Path) -> Vec<PathBuf> {
 
 // E9002 when the run would write over what it reads: opening the output truncates it.
 fn refuse_own_source(plan: &Plan, sink: &dyn Sink) -> crate::Result<()> {
-    use libfreemkv::StreamUrl as U;
-    let source = match libfreemkv::parse_url(&plan.source) {
+    use crate::StreamUrl as U;
+    let source = match crate::parse_url(&plan.source) {
         U::Iso { path }
         | U::Dir { path }
         | U::M2ts { path }
@@ -354,12 +354,12 @@ fn invalid_url(url: &str) -> Error {
 // `should_cancel` cancels it either way, polled by a watcher for the life of the run.
 fn with_run_halt<T>(
     sink: &dyn Sink,
-    halt: Option<libfreemkv::Halt>,
-    f: impl FnOnce(&libfreemkv::Halt) -> T,
+    halt: Option<crate::Halt>,
+    f: impl FnOnce(&crate::Halt) -> T,
 ) -> T {
     let Some(halt) = halt else {
         return crate::run::with_cancel_watcher(sink, |flag| {
-            f(&libfreemkv::Halt::from_arc(flag.clone()))
+            f(&crate::Halt::from_arc(flag.clone()))
         });
     };
     crate::run::watched(
@@ -373,16 +373,16 @@ fn with_run_halt<T>(
 
 // An opened source: the scanned disc, its raw reader, and the keys the run acquired.
 struct Opened {
-    disc: libfreemkv::Disc,
+    disc: crate::Disc,
     reader: OwnReader,
-    keys: libfreemkv::keys::KeyRing,
+    keys: crate::keys::KeyRing,
 }
 
 // The host over a reader the run opened itself: nothing between passes.
-struct OwnReader(Box<dyn libfreemkv::SectorSource>);
+struct OwnReader(Box<dyn crate::SectorSource>);
 
 impl PassHost for OwnReader {
-    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+    fn reader(&mut self) -> &mut dyn crate::SectorSource {
         self.0.as_mut()
     }
 }
@@ -391,18 +391,18 @@ impl PassHost for OwnReader {
 // live drive is scanned under `halt`; an image or folder goes through the one image door.
 fn open(
     plan: &Plan,
-    scope: libfreemkv::keys::KeyScope,
-    ring: Option<&libfreemkv::keys::KeyRing>,
-    sources: &libfreemkv::KeySourceFactory,
-    halt: &libfreemkv::Halt,
+    scope: crate::keys::KeyScope,
+    ring: Option<&crate::keys::KeyRing>,
+    sources: &crate::KeySourceFactory,
+    halt: &crate::Halt,
     sink: &dyn Sink,
 ) -> crate::Result<Opened> {
     sink.event(&Event::Phase { name: "open" });
     match (
-        libfreemkv::parse_url(&plan.source),
+        crate::parse_url(&plan.source),
         crate::ImageSource::from_url(&plan.source),
     ) {
-        (libfreemkv::StreamUrl::Disc { device }, _) => {
+        (crate::StreamUrl::Disc { device }, _) => {
             let mut session = open_drive(device, plan, sources, halt)?;
             let device = session.device_path().to_string();
             let disc = session.take_disc().ok_or(Error::NoStreams)?;
@@ -432,7 +432,7 @@ fn open(
                     keys?
                 }
             };
-            libfreemkv::keys::check_decryptable(&disc, plan.raw, Some(&keys), &scope)?;
+            crate::keys::check_decryptable(&disc, plan.raw, Some(&keys), &scope)?;
             let reader = OwnReader(reader);
             Ok(Opened { disc, reader, keys })
         }
@@ -463,12 +463,7 @@ fn open(
                 });
             }
             let opened = opened?;
-            libfreemkv::keys::check_decryptable(
-                &opened.disc,
-                plan.raw,
-                Some(&opened.keys),
-                &scope,
-            )?;
+            crate::keys::check_decryptable(&opened.disc, plan.raw, Some(&opened.keys), &scope)?;
             Ok(Opened {
                 disc: opened.disc,
                 reader: OwnReader(opened.reader),
@@ -484,21 +479,18 @@ fn open(
 fn open_drive(
     device: Option<PathBuf>,
     plan: &Plan,
-    sources: &libfreemkv::KeySourceFactory,
-    halt: &libfreemkv::Halt,
-) -> crate::Result<libfreemkv::DiscSession> {
-    let target = device.map_or(
-        libfreemkv::DeviceTarget::Autodetect,
-        libfreemkv::DeviceTarget::Path,
-    );
-    let progress = libfreemkv::halt::Liveness::new();
-    crate::mux::open_scan_from(target, sources(), plan.raw, halt, &progress)
+    sources: &crate::KeySourceFactory,
+    halt: &crate::Halt,
+) -> crate::Result<crate::DiscSession> {
+    let target = device.map_or(crate::DeviceTarget::Autodetect, crate::DeviceTarget::Path);
+    let progress = crate::halt::Liveness::new();
+    crate::rip_titles::open_scan_from(target, sources(), plan.raw, halt, &progress)
 }
 
 // What the run reads for an image or tree: what the front end holds, or what `open` opened.
 enum Source<'a> {
-    Reader(&'a libfreemkv::Disc, crate::multipass::ReaderHost<'a>),
-    Host(&'a libfreemkv::Disc, &'a mut dyn PassHost),
+    Reader(&'a crate::Disc, crate::multipass::ReaderHost<'a>),
+    Host(&'a crate::Disc, &'a mut dyn PassHost),
     Opened(Box<Opened>),
 }
 
@@ -507,9 +499,9 @@ impl Source<'_> {
     fn parts(
         &mut self,
     ) -> (
-        &libfreemkv::Disc,
+        &crate::Disc,
         &mut dyn PassHost,
-        Option<&libfreemkv::keys::KeyRing>,
+        Option<&crate::keys::KeyRing>,
     ) {
         match self {
             Source::Reader(disc, r) => (*disc, r, None),
@@ -524,10 +516,10 @@ impl Source<'_> {
 fn whole_source<'a>(
     plan: &Plan,
     held: Option<Held<'a>>,
-    scope: libfreemkv::keys::KeyScope,
-    ring: Option<&libfreemkv::keys::KeyRing>,
-    sources: &libfreemkv::KeySourceFactory,
-    halt: &libfreemkv::Halt,
+    scope: crate::keys::KeyScope,
+    ring: Option<&crate::keys::KeyRing>,
+    sources: &crate::KeySourceFactory,
+    halt: &crate::Halt,
     sink: &dyn Sink,
 ) -> crate::Result<Source<'a>> {
     match held {
@@ -608,14 +600,14 @@ fn image(
     with: RunWith<'_>,
     path: &Path,
     null: bool,
-    sources: &libfreemkv::KeySourceFactory,
-    halt: &libfreemkv::Halt,
+    sources: &crate::KeySourceFactory,
+    halt: &crate::Halt,
     sink: &dyn Sink,
 ) -> crate::Result<Report> {
     let scope = if plan.raw {
-        libfreemkv::keys::KeyScope::None
+        crate::keys::KeyScope::None
     } else {
-        libfreemkv::keys::KeyScope::WholeDisc
+        crate::keys::KeyScope::WholeDisc
     };
     let RunWith {
         keys,
@@ -629,7 +621,7 @@ fn image(
     // Each pass report also goes to the front end's own listener.
     let own = |e: &Event<'_>| {
         if let (Event::Pass(p), Some(own)) = (e, &events) {
-            own.event(&libfreemkv::Event::Pass(p));
+            own.event(&crate::event::Event::Pass(p));
         }
     };
     let sink: &dyn Sink = &Tap {
@@ -644,7 +636,7 @@ fn image(
         true => None,
         false => {
             let mapfile = crate::mapfile_path_for(path);
-            Some(libfreemkv::io::ArtifactLock::acquire(
+            Some(crate::io::ArtifactLock::acquire(
                 path,
                 &[mapfile.as_path()],
                 halt,
@@ -718,8 +710,8 @@ fn image(
 // or with `multipass` a patch pass once all of them were tried and some can be retried.
 #[allow(clippy::too_many_arguments)]
 fn scoped_pass(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &crate::Disc,
+    reader: &mut dyn crate::SectorSource,
     path: &Path,
     job: &crate::Job,
     multipass: bool,
@@ -784,23 +776,23 @@ fn tree(
     plan: &Plan,
     with: RunWith<'_>,
     path: &Path,
-    sources: &libfreemkv::KeySourceFactory,
-    halt: &libfreemkv::Halt,
+    sources: &crate::KeySourceFactory,
+    halt: &crate::Halt,
     sink: &dyn Sink,
 ) -> crate::Result<Report> {
     if plan.raw {
         return Err(Error::DirRawRejected);
     }
-    let scope = libfreemkv::keys::KeyScope::WholeDisc;
+    let scope = crate::keys::KeyScope::WholeDisc;
     let RunWith {
         keys, held, events, ..
     } = with;
     let mut source = whole_source(plan, held, scope, keys.as_ref(), sources, halt, sink)?;
     sink.event(&Event::Phase { name: "extract" });
-    let mut out = libfreemkv::io::TreeSink::create(path, plan.force)?;
+    let mut out = crate::io::TreeSink::create(path, plan.force)?;
     let (disc, host, acquired) = source.parts();
     let keys = keys.as_ref().or(acquired);
-    type Extracted = crate::Result<libfreemkv::ExtractResult>;
+    type Extracted = crate::Result<crate::ExtractResult>;
     let extract = crate::run::with_pass_events(sink, events, halt, |ctx| -> Extracted {
         let mut prepared = crate::recovery::whole_disc_decrypting_reader(
             disc,
@@ -825,9 +817,9 @@ pub(crate) fn image_names(
     recovery: Option<&MultipassResult>,
     eh: &crate::EngineHalt<'_>,
     path: &Path,
-    disc: &libfreemkv::Disc,
-) -> Option<libfreemkv::whole_disc::DecryptedNames> {
-    use libfreemkv::whole_disc::{DecryptedNames, NamesKept};
+    disc: &crate::Disc,
+) -> Option<crate::whole_disc::DecryptedNames> {
+    use crate::whole_disc::{DecryptedNames, NamesKept};
     let wedged = recovery.map_or_else(|| eh.wedged(), |r| r.wedged);
     if copy.halted || recovery.is_some_and(|r| r.halted) || wedged {
         return None;
@@ -849,7 +841,7 @@ pub(crate) fn image_names(
 fn title(
     plan: &Plan,
     with: RunWith<'_>,
-    sources: &libfreemkv::KeySourceFactory,
+    sources: &crate::KeySourceFactory,
     sink: &dyn Sink,
 ) -> crate::Result<Report> {
     let RunWith {
@@ -866,12 +858,12 @@ fn title(
         halt,
         events,
     };
-    let opts = |idx: usize, title: Option<&libfreemkv::DiscTitle>| {
+    let opts = |idx: usize, title: Option<&crate::DiscTitle>| {
         let kept = selection(plan, &topts, title, sink)?;
         if let Some(title) = title {
             warn_default_language(topts.default_audio_language.as_deref(), title, &kept, sink);
         }
-        Ok::<_, Error>(libfreemkv::MuxOptions {
+        Ok::<_, Error>(crate::MuxOptions {
             skip_errors: topts.skip_errors,
             batch_sectors: topts.batch_sectors,
             raw: plan.raw,
@@ -888,39 +880,38 @@ fn title(
             let idx = title_index(plan, Some(disc))?;
             let mut mux = opts(idx, disc.titles.get(idx))?;
             if mux.batch_sectors == 0 {
-                mux.batch_sectors =
-                    libfreemkv::disc::detect_max_batch_sectors(session.device_path());
+                mux.batch_sectors = crate::disc::detect_max_batch_sectors(session.device_path());
             }
             let hint = disc.titles.get(idx).map_or(0, |t| t.size_bytes);
             let label = format!("disc title {}", idx + 1);
             session.stage_drive_as_reader();
-            let source = libfreemkv::Source::from_session(session);
+            let source = crate::Source::from_session(session);
             watch.mux(&label, hint, |ctx| {
-                libfreemkv::mux_with_keys(source, keys.as_ref(), &plan.dest, &mux, ctx)
+                crate::mux_with_keys(source, keys.as_ref(), &plan.dest, &mux, ctx)
             })
         }
         Some(Held::Title { reader, title }) => {
             let mut mux = opts(0, Some(&title.title))?;
             if mux.batch_sectors == 0 {
                 // A reader names no device: the plan's drive, else the optical default.
-                let device = match libfreemkv::parse_url(&plan.source) {
-                    libfreemkv::StreamUrl::Disc { device: Some(d) } => d.display().to_string(),
+                let device = match crate::parse_url(&plan.source) {
+                    crate::StreamUrl::Disc { device: Some(d) } => d.display().to_string(),
                     _ => String::new(),
                 };
-                mux.batch_sectors = libfreemkv::disc::detect_max_batch_sectors(&device);
+                mux.batch_sectors = crate::disc::detect_max_batch_sectors(&device);
             }
             let hint = title.title.size_bytes;
             let label = format!("disc playlist {}", title.title.playlist);
-            let source = libfreemkv::Source::from_reader(reader, *title);
+            let source = crate::Source::from_reader(reader, *title);
             watch.mux(&label, hint, |ctx| {
-                libfreemkv::mux_with_keys(source, keys.as_ref(), &plan.dest, &mux, ctx)
+                crate::mux_with_keys(source, keys.as_ref(), &plan.dest, &mux, ctx)
             })
         }
         Some(Held::Disc { .. } | Held::Host { .. }) => {
             return Err(invalid_url(&plan.source));
         }
-        None => match libfreemkv::parse_url(&plan.source) {
-            libfreemkv::StreamUrl::Disc { device } => {
+        None => match crate::parse_url(&plan.source) {
+            crate::StreamUrl::Disc { device } => {
                 return title_off_drive(plan, device, keys, sources, &topts, &watch);
             }
             _ => {
@@ -932,7 +923,7 @@ fn title(
                 let mux = opts(idx, scanned.as_ref())?;
                 let hint = scanned.as_ref().map_or(0, |t| t.size_bytes);
                 watch.mux(&plan.source, hint, |ctx| {
-                    libfreemkv::mux_url(&plan.source, keys.as_ref(), &plan.dest, &mux, ctx)
+                    crate::mux_url(&plan.source, keys.as_ref(), &plan.dest, &mux, ctx)
                 })
             }
         },
@@ -945,8 +936,8 @@ fn title(
 fn title_off_drive(
     plan: &Plan,
     device: Option<PathBuf>,
-    keys: Option<libfreemkv::keys::KeyRing>,
-    sources: &libfreemkv::KeySourceFactory,
+    keys: Option<crate::keys::KeyRing>,
+    sources: &crate::KeySourceFactory,
     topts: &TitleOptions,
     watch: &Watch<'_>,
 ) -> crate::Result<Report> {
@@ -961,14 +952,14 @@ fn title_off_drive(
         });
     }
     let idx = title_index(plan, session.disc())?;
-    let scope = libfreemkv::keys::KeyScope::Titles(vec![idx]);
+    let scope = crate::keys::KeyScope::Titles(vec![idx]);
     // A raw title reads the ciphertext: no key is acquired.
     let keys = match keys {
         Some(k) => Some(k),
         None if plan.raw => None,
         None => {
-            let walk = std::sync::Mutex::new(libfreemkv::aacs::trace::ResolutionTrace::new());
-            let opts = libfreemkv::keys::AcquireOptions {
+            let walk = std::sync::Mutex::new(crate::aacs::trace::ResolutionTrace::new());
+            let opts = crate::keys::AcquireOptions {
                 trace: Some(&walk),
                 ..Default::default()
             };
@@ -985,7 +976,7 @@ fn title_off_drive(
         }
     };
     let disc = session.disc().ok_or(Error::NoStreams)?;
-    libfreemkv::keys::check_decryptable(disc, plan.raw, keys.as_ref(), &scope)?;
+    crate::keys::check_decryptable(disc, plan.raw, keys.as_ref(), &scope)?;
     let with = RunWith {
         keys,
         held: Some(Held::Session(&mut session)),
@@ -999,35 +990,35 @@ fn title_off_drive(
 
 // A URL source's title index, keys and title. An image is opened once under the run's halt by
 // the image open itself, a non-explicit selection resolved on that scan, so every selection
-// meets the same checks; `mux_url` still re-probes it (libfreemkv takes no opened image).
+// meets the same checks; `mux_url` still re-probes it (the mux takes no opened image).
 #[allow(clippy::type_complexity)]
 fn url_source(
     plan: &Plan,
     need_keys: bool,
     need_title: bool,
-    sources: &libfreemkv::KeySourceFactory,
+    sources: &crate::KeySourceFactory,
     watch: &Watch<'_>,
 ) -> crate::Result<(
     usize,
-    Option<libfreemkv::keys::KeyRing>,
-    Option<libfreemkv::DiscTitle>,
+    Option<crate::keys::KeyRing>,
+    Option<crate::DiscTitle>,
 )> {
     let halt = watch.halt.clone().unwrap_or_default();
     let opening = || watch.sink.event(&Event::Phase { name: "open" });
-    let opened_source = |disc: &libfreemkv::Disc| {
+    let opened_source = |disc: &crate::Disc| {
         watch
             .sink
             .event(&Event::SourceOpened { device: None, disc })
     };
-    let keys_event = |trace: &libfreemkv::aacs::trace::ResolutionTrace, ring| {
+    let keys_event = |trace: &crate::aacs::trace::ResolutionTrace, ring| {
         if need_keys {
             watch.sink.event(&Event::Keys { trace, ring });
         }
     };
     let Some(src) = crate::ImageSource::from_url(&plan.source) else {
         let idx = title_index(plan, None)?;
-        let url = libfreemkv::parse_url(&plan.source);
-        let (true, libfreemkv::StreamUrl::M2ts { path }) = (need_keys, url) else {
+        let url = crate::parse_url(&plan.source);
+        let (true, crate::StreamUrl::M2ts { path }) = (need_keys, url) else {
             return Ok((idx, None, None));
         };
         let (keys, trace) = crate::keys::resolve_loose_clip(&path, sources, Some(&halt));
@@ -1073,8 +1064,8 @@ fn url_source(
     // A source refused before its keys were asked for still reports that step, empty.
     let (idx, probed) = judged().inspect_err(|_| keys_event(&Default::default(), None))?;
     let scope = match need_keys {
-        true => libfreemkv::keys::KeyScope::Titles(vec![idx]),
-        false => libfreemkv::keys::KeyScope::None,
+        true => crate::keys::KeyScope::Titles(vec![idx]),
+        false => crate::keys::KeyScope::None,
     };
     let (opened, trace) = probed.key_traced(scope);
     keys_event(&trace, opened.as_ref().ok().map(|o| &o.keys));
@@ -1096,9 +1087,9 @@ enum Unjudged {
 // what could not be read is handed back for the caller to judge or report.
 fn refuse_unstaged(
     src: &crate::ImageSource,
-    disc: Option<&libfreemkv::Disc>,
+    disc: Option<&crate::Disc>,
     idx: usize,
-    halt: &libfreemkv::Halt,
+    halt: &crate::Halt,
 ) -> crate::Result<Option<Unjudged>> {
     let crate::ImageSource::Iso(path) = src else {
         return Ok(None);
@@ -1135,7 +1126,7 @@ pub(crate) fn refuse_unstaged_opened(
     src: &crate::ImageSource,
     probed: &crate::image::Probed,
     idx: usize,
-    halt: &libfreemkv::Halt,
+    halt: &crate::Halt,
     sink: &dyn Sink,
 ) -> crate::Result<()> {
     let mut unread = match refuse_unstaged(src, Some(probed.disc()), idx, halt)? {
@@ -1176,13 +1167,13 @@ fn warn_unjudged(unread: Unjudged, sink: &dyn Sink) {
         }
     };
     let line = format!("{what}: sectors its copy never read would be muxed as zeros");
-    sink.log(crate::Level::Warn, &crate::mux::log_safe(&line));
+    sink.log(crate::Level::Warn, &crate::rip_titles::log_safe(&line));
 }
 
 // The one title a title run muxes: `Titles([i])`, else the selection on the scanned disc
 // (review E9086; no titles E_NO_STREAMS, as the mux reports it). With no disc, `MainMovie`
 // is title 0. Anything naming several titles is not a title run.
-fn title_index(plan: &Plan, disc: Option<&libfreemkv::Disc>) -> crate::Result<usize> {
+fn title_index(plan: &Plan, disc: Option<&crate::Disc>) -> crate::Result<usize> {
     let several = || invalid_url(&plan.dest);
     if let crate::Selection::Titles(t) = &plan.titles {
         let &[idx] = t.as_slice() else {
@@ -1212,8 +1203,8 @@ fn title_index(plan: &Plan, disc: Option<&libfreemkv::Disc>) -> crate::Result<us
 // Says when `asked` makes no audio track of `title` the default: the disc's default stays.
 pub(crate) fn warn_default_language(
     asked: Option<&str>,
-    title: &libfreemkv::DiscTitle,
-    kept: &libfreemkv::StreamSelection,
+    title: &crate::DiscTitle,
+    kept: &crate::StreamSelection,
     sink: &dyn Sink,
 ) {
     let Some(asked) = asked.filter(|&a| crate::streams::canonical_or_raw(Some(a)).is_some()) else {
@@ -1225,7 +1216,7 @@ pub(crate) fn warn_default_language(
         return;
     }
     let line = format!("no main audio track in {asked:?}: the disc's default stays");
-    sink.log(crate::Level::Warn, &crate::mux::log_safe(&line));
+    sink.log(crate::Level::Warn, &crate::rip_titles::log_safe(&line));
 }
 
 // The PIDs a title run keeps: the front end's, else `plan.streams` against the scanned
@@ -1233,14 +1224,14 @@ pub(crate) fn warn_default_language(
 fn selection(
     plan: &Plan,
     topts: &TitleOptions,
-    title: Option<&libfreemkv::DiscTitle>,
+    title: Option<&crate::DiscTitle>,
     sink: &dyn Sink,
-) -> crate::Result<libfreemkv::StreamSelection> {
+) -> crate::Result<crate::StreamSelection> {
     if let Some(sel) = &topts.selection {
         return Ok(sel.clone());
     }
     if plan.streams.is_all() {
-        return Ok(libfreemkv::StreamSelection::default());
+        return Ok(crate::StreamSelection::default());
     }
     let title = title.ok_or_else(|| {
         let line = "choosing streams needs a disc, image or folder source; this source can \
@@ -1258,8 +1249,8 @@ fn selection(
 struct Watch<'a> {
     sink: &'a dyn Sink,
     dest: &'a str,
-    halt: Option<libfreemkv::Halt>,
-    events: Option<std::sync::Arc<dyn libfreemkv::Events>>,
+    halt: Option<crate::Halt>,
+    events: Option<std::sync::Arc<dyn crate::Events>>,
 }
 
 impl Watch<'_> {
@@ -1267,17 +1258,17 @@ impl Watch<'_> {
         &self,
         label: &str,
         hint: u64,
-        f: impl FnOnce(&libfreemkv::Ctx) -> std::io::Result<libfreemkv::MuxOutcome>,
-    ) -> std::io::Result<libfreemkv::MuxOutcome> {
+        f: impl FnOnce(&crate::Ctx) -> std::io::Result<crate::MuxOutcome>,
+    ) -> std::io::Result<crate::MuxOutcome> {
         // The run's token: `run_with`'s watcher already polls this sink into it.
-        crate::mux::with_mux_watcher_for(
+        crate::rip_titles::with_mux_watcher_for(
             self.sink,
             self.dest,
             self.halt.clone(),
             self.halt.is_some(),
             self.events.clone(),
             |ctx| {
-                crate::mux::log_mux_start(self.sink, label, self.dest, hint);
+                crate::rip_titles::log_mux_start(self.sink, label, self.dest, hint);
                 f(ctx)
             },
         )

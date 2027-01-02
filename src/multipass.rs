@@ -55,7 +55,7 @@ use loss::{end_of_recovery_lost_ms, interrupted_severity, loss_is_unscopable};
 use titles::{titles_abort_lost_bytes, titles_lost_ms};
 
 /// Bytes in one optical sector — the unit damage is scored in.
-pub(crate) use libfreemkv::consts::SECTOR_BYTES_U64 as SECTOR_BYTES;
+pub(crate) use crate::consts::SECTOR_BYTES_U64 as SECTOR_BYTES;
 
 /// The mapfile sector statuses that count as "still bad" (not yet recovered)
 /// for the muxable-scope convergence check.
@@ -194,15 +194,15 @@ pub enum AfterWedge {
 }
 
 /// What a staged image for an MKV rip of `titles` must cover: `None` = the whole disc,
-/// `Some(ranges)` = only [`libfreemkv::Disc::mkv_staging_ranges`] (nav, UDF and those
+/// `Some(ranges)` = only [`crate::Disc::mkv_staging_ranges`] (nav, UDF and those
 /// titles), which holds no bus-encrypted byte even when a stream file is unmapped.
 ///
 /// JUDGEMENT (`keep_image`): a kept staging image must be a real whole-disc image, so
 /// it is whole only when kept AND the drive's bus map located every stream file. A
 /// scoped image is never a keepable deliverable: the caller discards it after the mux.
 pub fn mkv_staging_scope(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &crate::Disc,
+    reader: &mut dyn crate::SectorSource,
     titles: &[usize],
     keep_image: bool,
 ) -> crate::Result<Option<Vec<(u32, u32)>>> {
@@ -260,7 +260,7 @@ fn cut_short(
 // it still holds.
 fn resumed_progress(
     map: &Mapfile,
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     iso_path: &std::path::Path,
     job: &Job,
     scope: Option<&[(u64, u64)]>,
@@ -313,7 +313,7 @@ fn resumed_progress(
 /// passes to a staged image's sectors.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn recover(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     host: &mut dyn PassHost,
     iso_path: &std::path::Path,
     job: &Job,
@@ -338,7 +338,7 @@ pub(crate) fn recover(
         {
             None
         }
-        Err(e) => return Err(libfreemkv::Error::from(e)),
+        Err(e) => return Err(crate::Error::from(e)),
     };
     let map_mode = prior.as_ref().and_then(|m| m.is_raw());
     if map_mode.is_some_and(|r| r != job.raw) {
@@ -401,16 +401,14 @@ pub(crate) fn recover(
     let mut attempt = 0u32;
     let mut last_err = None;
     // A Stop during a fault of the drive, or while the host recovers it, ends the run as a Stop.
-    let failed = |e: libfreemkv::Error| match halt.is_cancelled() {
-        true => libfreemkv::Error::Halted,
+    let failed = |e: crate::Error| match halt.is_cancelled() {
+        true => crate::Error::Halted,
         false => e,
     };
     let sr = loop {
         attempt += 1;
         if attempt > opts.max_sweep_attempts.max(1) {
-            return Err(failed(
-                last_err.unwrap_or(libfreemkv::Error::SourceTerminated),
-            ));
+            return Err(failed(last_err.unwrap_or(crate::Error::SourceTerminated)));
         }
         let bridge = ProgressBridge::new(sink);
         // With no map before, whatever is there is the attempt's own. Else a failed stat
@@ -420,7 +418,7 @@ pub(crate) fn recover(
                 && match map_file() {
                     Ok(now) => now.is_some() && now != before,
                     Err(_) if before.is_none() && !halt.is_cancelled() => true,
-                    Err(e) => return Err(failed(libfreemkv::Error::from(e))),
+                    Err(e) => return Err(failed(crate::Error::from(e))),
                 });
         let sweep_opts = SweepOptions {
             decrypt: !job.raw,
@@ -554,7 +552,7 @@ pub(crate) fn recover(
             let pr = match patched {
                 Ok(pr) => pr,
                 // A Stop while the pass was being set up: it read nothing, the image resumes.
-                Err(libfreemkv::Error::Halted) if halt.is_cancelled() => {
+                Err(crate::Error::Halted) if halt.is_cancelled() => {
                     milestone(sink, RecoveryEvent::Stopped { pass });
                     halted = true;
                     break;
@@ -577,7 +575,7 @@ pub(crate) fn recover(
                         && !crate::recovery::is_key_stop(&e)
                         && !matches!(
                             e,
-                            libfreemkv::Error::MapfileInvalid {
+                            crate::Error::MapfileInvalid {
                                 kind: "disc-mismatch"
                             }
                         )
@@ -811,8 +809,8 @@ pub(crate) fn recover(
 /// bad sectors), or once it is done a patch pass over what it left — chosen from the image's
 /// mapfile. No promotion, no loss gate: the next run carries on.
 pub(crate) fn one_pass(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &crate::Disc,
+    reader: &mut dyn crate::SectorSource,
     iso_path: &std::path::Path,
     job: &Job,
     multipass: bool,

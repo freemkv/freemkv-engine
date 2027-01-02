@@ -24,6 +24,7 @@ fn a_clone_shares_halt_and_stats() {
 
 // Each switch follows its own variable; no other test reads either one.
 #[test]
+#[allow(unsafe_code)]
 fn diag_from_env_reads_each_switch_from_its_own_variable() {
     let set = |k: &str, on: bool| unsafe {
         if on {

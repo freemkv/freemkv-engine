@@ -2,7 +2,7 @@
 //!
 //! "These replace v4's Sim-motivated `disallowed-methods` list": clippy's list is
 //! crate-wide, and these rules are scoped by directory and exempt tests. The walk
-//! follows `mod` declarations from `src/lib.rs` and `crates/*/src/lib.rs`, drops every
+//! follows `mod` declarations from `src/lib.rs`, drops every
 //! item or file gated on a test-only `cfg` (`test`, `feature = "test-util"`), and masks
 //! comments and literals, so only code that ships is checked. Every allow-list entry names its site and must
 //! still match, so an entry cannot outlive its reason.
@@ -276,14 +276,12 @@ fn fn_spans(code: &[u8]) -> Vec<(usize, usize, String)> {
     out
 }
 
-// Every production source file, reached from each crate's `lib.rs` through non-test `mod` items.
+// Every production source file, reached from `lib.rs` through non-test `mod` items.
 fn production() -> Vec<Src> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut out = Vec::new();
     let mut todo = vec![root.join("src/lib.rs")];
-    for krate in std::fs::read_dir(root.join("crates")).unwrap() {
-        todo.push(krate.unwrap().path().join("src/lib.rs"));
-    }
+
     while let Some(file) = todo.pop() {
         let raw = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
         let mut code = mask(&raw);
@@ -370,26 +368,12 @@ fn in_dirs(src: &Src, dirs: &[&str]) -> bool {
     dirs.iter().any(|d| src.path.starts_with(d))
 }
 
-fn not_halt(src: &Src) -> bool {
-    src.path != "crates/drive/src/halt.rs" && !src.path.starts_with("crates/drive/src/halt/")
-}
-
-/// §5.8 "Ban `std::thread::sleep` on op paths: libfreemkv `src/{drive,disc,sector,io,mux}`
+/// §5.8 "Ban `std::thread::sleep` on op paths: `src/{drive,disc,sector,io,mux}`
 /// … Use `Halt::wait` / `pause` instead." Also catches `use std::thread::{sleep, ..}`.
 #[test]
 fn no_thread_sleep_on_op_paths() {
-    const OP_DIRS: &[&str] = &["src/disc/", "src/sector/", "src/io/", "src/mux/", "crates/"];
+    const OP_DIRS: &[&str] = &["src/disc/", "src/sector/", "src/io/", "src/mux/"];
     const ALLOW: &[Allow] = &[
-        (
-            "crates/drive/src/scsi/fd_handoff.rs",
-            "await_recovered_fd",
-            "10 ms slices of a bounded wait by a caller without a token",
-        ),
-        (
-            "crates/aacs/src/login/scsi.rs",
-            "pause",
-            "the default for a caller that cannot cancel; libfreemkv brings its own",
-        ),
         (
             "src/io/tree_sink.rs",
             "probe_case_insensitive",
@@ -403,7 +387,7 @@ fn no_thread_sleep_on_op_paths() {
     ];
     let srcs = production();
     let mut hits = Vec::new();
-    for s in srcs.iter().filter(|s| in_dirs(s, OP_DIRS) && not_halt(s)) {
+    for s in srcs.iter().filter(|s| in_dirs(s, OP_DIRS)) {
         hits.extend(s.hits("thread::sleep").into_iter().map(|i| (s, i)));
         hits.extend(sleep_imports(&s.code).into_iter().map(|i| (s, i)));
     }
@@ -426,37 +410,6 @@ fn sleep_imports(code: &str) -> Vec<usize> {
 fn sleep_imports_finds_a_grouped_sleep_only() {
     let code = "use std::thread::{self, sleep};\nuse std::thread::{self, spawn};\nuse a::thread::{sleeper};";
     assert_eq!(sleep_imports(code), vec![code.find("thread::{").unwrap()]);
-}
-
-/// §2.2: "**Every** raw `self.scsi.as_mut().execute` in `drive/mod.rs` and `identity.rs`
-/// goes through [`Drive::exec`]"; §5.8 widens the grep to all of `drive/`.
-#[test]
-fn no_raw_execute_in_drive_or_identity() {
-    const ALLOW: &[Allow] = &[
-        (
-            "crates/drive/src/drive/mod.rs",
-            "dispatch",
-            "the one transport call behind exec / exec_cleanup / exec_uncancellable",
-        ),
-        (
-            "crates/drive/src/identity.rs",
-            "from_drive",
-            "public API over a bare transport; Drive::open uses identify(exec)",
-        ),
-    ];
-    let srcs = production();
-    let mut hits = Vec::new();
-    let mut scanned = 0;
-    for s in srcs.iter().filter(|s| {
-        s.path.starts_with("crates/drive/src/drive/") || s.path == "crates/drive/src/identity.rs"
-    }) {
-        scanned += 1;
-        for pat in [".execute(", ".execute_cleanup("] {
-            hits.extend(s.hits(pat).into_iter().map(|i| (s, i)));
-        }
-    }
-    assert!(scanned >= 3, "the walk lost drive/ files: {scanned}");
-    check("raw transport execute outside Drive::exec", hits, ALLOW);
 }
 
 /// The lowercased receiver token before the atomic op at `i`. Trailing whitespace is
@@ -484,19 +437,29 @@ fn atomic_receiver_sees_through_wrapped_chains() {
 
 /// §5.8 "A raw-halt-load grep test. Its allow-list: the `from_arc` bridges and the patch
 /// latch." A `Halt`'s flag is read via `check` / `is_cancelled`, never as a raw atomic.
-/// The patch latch is the engine's (§4.2 `EngineHalt`); libfreemkv has none.
+
 #[test]
 fn no_raw_halt_loads_in_production() {
     const ALLOW: &[Allow] = &[
         (
-            "crates/drive/src/drive/mod.rs",
-            "halt_flag",
-            "from_arc bridge: the token as the pub Arc<AtomicBool> view",
+            "src/engine_halt.rs",
+            "linked",
+            "from_arc bridge: the front end's flag as a token",
         ),
         (
-            "crates/drive/src/scsi/macos.rs",
-            "cancel_byte",
-            "from_arc bridge: the token as the macOS shim's cancel byte",
+            "src/plan.rs",
+            "with_run_halt",
+            "from_arc bridge: the watcher's flag as the run's token",
+        ),
+        (
+            "src/recovery/patch.rs",
+            "recover_section",
+            "the latch of one patch pass, which the tick sets, and its from_arc bridge",
+        ),
+        (
+            "src/run.rs",
+            "with_cancel_watcher",
+            "the watcher sets the flag that it lends",
         ),
     ];
     const ATOMIC_OPS: &[&str] = &[
@@ -515,7 +478,7 @@ fn no_raw_halt_loads_in_production() {
     ];
     let srcs = production();
     let mut hits = Vec::new();
-    for s in srcs.iter().filter(|s| not_halt(s)) {
+    for s in &srcs {
         for pat in [".as_arc()", "from_arc(", ".halt_flag()"] {
             for i in s.hits(pat) {
                 let line = s.code[..i].rfind('\n').map_or(0, |n| n + 1);
@@ -543,14 +506,21 @@ fn no_raw_halt_loads_in_production() {
 fn no_is_finished_spins_outside_halt() {
     let srcs = production();
     let mut hits = Vec::new();
-    for s in srcs.iter().filter(|s| not_halt(s)) {
+    for s in &srcs {
         hits.extend(s.hits("is_finished").into_iter().map(|i| (s, i)));
     }
-    const ALLOW: &[Allow] = &[(
-        "src/io/pipeline.rs",
-        "consumer_gone",
-        "one look per Halt::wait slice, by a caller that must keep the handle",
-    )];
+    const ALLOW: &[Allow] = &[
+        (
+            "src/io/pipeline.rs",
+            "consumer_gone",
+            "one look per Halt::wait slice, by a caller that must keep the handle",
+        ),
+        (
+            "src/recovery/mapfile.rs",
+            "is_finished",
+            "asks a sector's state, not a thread",
+        ),
+    ];
     check("is_finished (use halt::join_within)", hits, ALLOW);
 }
 
@@ -558,18 +528,8 @@ fn no_is_finished_spins_outside_halt() {
 // each is a §5.8 violation awaiting a per-site fix. The list only shrinks.
 const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
     (
-        "crates/aacs/src/login/error.rs",
-        r#"expect(dead_code,reason="detailforDebug;theloginmatchesthecase")"#,
-        1,
-    ),
-    (
         "src/disc/extract.rs",
         r#"allow(clippy::too_many_arguments)"#,
-        1,
-    ),
-    (
-        "crates/drive/src/drive/mod.rs",
-        r#"cfg_attr(not(target_os="linux"),allow(unused_variables))"#,
         1,
     ),
     (
@@ -582,81 +542,52 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
         r#"allow(clippy::too_many_arguments)"#,
         1,
     ),
-    (
-        "crates/titles/src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="everyJVMS4.4tagisdecoded;labelparsersreadonlysomepayloads")"#,
-        1,
-    ),
-    (
-        "crates/titles/src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="walkedinfullperJVMS4.1;labelparsersreadthepoolandmethods")"#,
-        1,
-    ),
-    (
-        "crates/titles/src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="walkedinfullperJVMS4.5/4.6;oftheattributesonly`Code`iskept")"#,
-        1,
-    ),
-    (
-        "crates/titles/src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="parsedperJVMS4.7.3;thedecodertracksonlythestack")"#,
-        1,
-    ),
-    (
-        "crates/titles/src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="payloadsarefaultdetailforDebug;callersmatchthevariant")"#,
-        1,
-    ),
     ("src/mux/demux_sink.rs", r#"allow(dead_code)"#, 2),
-    (
-        "crates/mkv/src/muxer.rs",
-        r#"allow(clippy::too_many_arguments)"#,
-        2,
-    ),
     (
         "src/platform/fs_type/linux.rs",
         r#"allow(clippy::unnecessary_cast)"#,
         2,
     ),
+    ("src/image_scan.rs", r#"allow(unsafe_code)"#, 1),
+    ("src/keep_awake.rs", r#"allow(unsafe_code)"#, 1),
+    ("src/keys/rip.rs", r#"allow(clippy::too_many_arguments)"#, 2),
+    ("src/lib.rs", r#"allow(unsafe_code)"#, 2),
     (
-        "crates/drive/src/scsi/linux.rs",
-        r#"allow(non_camel_case_types)"#,
+        "src/multipass.rs",
+        r#"allow(clippy::too_many_arguments)"#,
         1,
     ),
     (
-        "crates/drive/src/scsi/mod.rs",
-        r#"cfg_attr(not(any(target_os="linux",target_os="windows",target_os="freebsd")),allow(dead_code))"#,
+        "src/multipass/single.rs",
+        r#"allow(clippy::too_many_arguments)"#,
+        1,
+    ),
+    ("src/plan.rs", r#"allow(clippy::too_many_arguments)"#, 1),
+    ("src/plan.rs", r#"allow(clippy::type_complexity)"#, 1),
+    (
+        "src/recovery/patch.rs",
+        r#"allow(clippy::too_many_arguments)"#,
+        2,
+    ),
+    (
+        "src/recovery/sweep.rs",
+        r#"cfg_attr(not(test),allow(unused_mut))"#,
         1,
     ),
     (
-        "crates/drive/src/scsi/mod.rs",
-        r#"cfg_attr(not(any(target_os="linux",target_os="freebsd")),allow(dead_code))"#,
+        "src/recovery/sweep_pass.rs",
+        r#"allow(clippy::too_many_arguments)"#,
         1,
-    ),
-    (
-        "crates/drive/src/scsi/mod.rs",
-        r#"cfg_attr(not(target_os="linux"),allow(dead_code))"#,
-        4,
-    ),
-    (
-        "crates/drive/src/scsi/mod.rs",
-        r#"cfg_attr(not(target_os="windows"),allow(dead_code))"#,
-        3,
-    ),
-    (
-        "crates/drive/src/scsi/windows.rs",
-        r#"allow(non_snake_case)"#,
-        3,
     ),
 ];
 
-/// §5.8 "`#[allow]` only in `halt.rs` and tests." `#[expect]` and `cfg_attr(.., allow)`
+/// §5.8 "`#[allow]` only in … tests." `#[expect]` and `cfg_attr(.., allow)`
 /// suppress the same way, so they count too.
 #[test]
-fn allow_attributes_only_in_halt_and_tests() {
+fn allow_attributes_only_in_tests() {
     let srcs = production();
     let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for s in srcs.iter().filter(|s| not_halt(s)) {
+    for s in &srcs {
         for (start, end, _) in attrs(s.code.as_bytes(), &s.raw) {
             let inner: String = s.raw[start..end].split_whitespace().collect();
             let body = inner.trim_start_matches('#').trim_start_matches('!');
@@ -686,7 +617,7 @@ fn allow_attributes_only_in_halt_and_tests() {
         .collect();
     assert!(
         new.is_empty() && gone.is_empty(),
-        "#[allow] outside halt.rs and tests:\n  {}\nfixed (shrink ALLOW_BASELINE):\n  {}",
+        "#[allow] outside tests:\n  {}\nfixed (shrink ALLOW_BASELINE):\n  {}",
         new.join("\n  "),
         gone.join("\n  ")
     );
@@ -719,21 +650,20 @@ fn scanner_sees_production_only() {
     );
     let all = production();
     for must in [
-        "crates/drive/src/drive/mod.rs",
-        "crates/drive/src/scsi/macos.rs",
-        "crates/drive/src/scsi/windows.rs",
-        "crates/drive/src/halt.rs",
-        "crates/css/src/verify.rs",
+        "src/disc/mod.rs",
+        "src/mux/driver.rs",
+        "src/io/pipeline.rs",
+        "src/platform/fs_type/linux.rs",
+        "src/recovery/section_recover.rs",
     ] {
         assert!(all.iter().any(|s| s.path == must), "walk lost {must}");
     }
     for never in [
-        "crates/drive/src/drive/stop_tests.rs",
-        "crates/drive/src/halt/tests.rs",
+        "src/test_fixtures.rs",
+        "src/recovery/mapfile_tests.rs",
         "src/test_util_tests.rs",
         "src/whole_disc_tests.rs",
         "src/test_util.rs",
-        "crates/css/src/test_util.rs",
     ] {
         assert!(!all.iter().any(|s| s.path == never), "walk took {never}");
     }

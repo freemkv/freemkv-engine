@@ -2,8 +2,8 @@
 //! and what error ends a pass.
 
 use crate::engine_halt::EngineHalt;
-use libfreemkv::error::{Error, Result};
-use libfreemkv::extract_scsi_context;
+use crate::error::{Error, Result};
+use crate::extract_scsi_context;
 
 #[cfg(doc)]
 use super::mapfile;
@@ -63,7 +63,7 @@ pub(super) fn classify_pass_abort(err: Error, block_lba: u32) -> Error {
         {
             let (status, sense) = extract_scsi_context(&e);
             Error::ScsiError {
-                opcode: libfreemkv::scsi::SCSI_READ_10,
+                opcode: crate::scsi::SCSI_READ_10,
                 status,
                 sense,
             }
@@ -105,7 +105,7 @@ pub(super) fn require_full_read(
                 lba,
                 transferred = n,
                 expected = requested,
-                code = libfreemkv::error::E_DISC_READ,
+                code = crate::error::E_DISC_READ,
                 "read returned success with a residual underrun; refusing the short transfer"
             );
             Err(Error::DiscRead {

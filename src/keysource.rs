@@ -1,73 +1,21 @@
-//! Key sources — the layer that hands libfreemkv a disc's terminal Unit Keys.
+//! What the engine tells a key source about a disc.
 //!
-//! libfreemkv performs NO key lookup. An application resolves a disc's keys through one or more
-//! [`KeySource`]s, each an adapter over a backing store (a keydb file, a key server) that
-//! returns the disc's terminal **Unit Keys**
-//! ([`crate::aacs::types::UnitKey`]), orchestrating derivation via the [`ResolveCtx`] handed to
-//! it and libfreemkv's own crypto primitives. libfreemkv owns the crypto; a source owns only
-//! PATH ORCHESTRATION.
+//! The engine looks up no key itself. An application gives it one or more [`KeySource`]s, each
+//! over a file or a service, that return the disc's terminal **Unit Keys**. The trait and what
+//! goes with it are those of `freemkv-keysources`, by the same names here.
 
-use crate::aacs::types::HostCert;
-use crate::aacs::types::{UnitKey, Vid};
-use crate::error::Error;
+use crate::aacs::types::Vid;
 use crate::sector::SectorSource;
+use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-/// Minimum encrypted-content unit samples a single online key request must carry.
-///
-/// The key service identifies a key by which of the submitted units it decrypts, so too few
-/// samples can return a key that matches an incidental unit rather than the one asked about (a
-/// false positive); this many make a request unambiguous. Canonical here so both
-/// `freemkv-keysources`'s online source and libfreemkv's own requests, the FMTS forensic one
-/// included ([`KeyRing::acquire`](crate::keys::KeyRing::acquire)), agree on one value.
-pub const MIN_SAMPLE_UNITS: usize = 8;
-
-/// A set of encrypted content-unit samples PROVEN to carry at least
-/// [`MIN_SAMPLE_UNITS`] units — the online key request's proof-of-ownership.
-///
-/// "Parse, don't validate": the only constructor, [`DecodeSampleSet::new`], returns `None` for
-/// an under-sized slice, so an online key request simply *cannot be built* from too few samples
-/// — a compile-time obligation, not a runtime check a caller can forget.
-#[derive(Clone)]
-pub struct DecodeSampleSet(Vec<Vec<u8>>);
-
-impl std::fmt::Debug for DecodeSampleSet {
-    // Prints SHAPE only — a derived Debug dumped multi-MB of ciphertext verbatim into any log
-    // that formats it.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DecodeSampleSet")
-            .field("units", &"<redacted>")
-            .field("units_len", &self.0.len())
-            .finish()
-    }
-}
-
-impl DecodeSampleSet {
-    /// Wrap `units` iff it carries at least [`MIN_SAMPLE_UNITS`] samples; `None`
-    /// otherwise (the caller then skips the online source rather than sending an
-    /// ambiguous request). This is the sole way to obtain a `DecodeSampleSet`.
-    pub fn new(units: Vec<Vec<u8>>) -> Option<Self> {
-        (units.len() >= MIN_SAMPLE_UNITS).then_some(Self(units))
-    }
-
-    /// The proven-sufficient samples. Guaranteed `>= MIN_SAMPLE_UNITS` in length.
-    pub fn units(&self) -> &[Vec<u8>] {
-        &self.0
-    }
-
-    /// Number of samples — always `>= MIN_SAMPLE_UNITS`.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Always `false` (a `DecodeSampleSet` never holds fewer than `MIN_SAMPLE_UNITS`);
-    /// provided so the type satisfies the usual `len`/`is_empty` pairing.
-    pub fn is_empty(&self) -> bool {
-        false
-    }
-}
+pub use freemkv_keysources::Error;
+pub use freemkv_keysources::source::{
+    DiscFile, Halt, KeySource, MIN_SAMPLE_UNITS, MatchedEntry, Miss, Progress, ResolveCtx,
+    UnitKeyResolution,
+};
 
 /// The public AACS inputs a key source needs to look a disc up. Captured at
 /// scan; carries no DERIVED secrets (no media key, VUK or plaintext unit key) —
@@ -119,70 +67,6 @@ impl std::fmt::Debug for DiscInputs {
     }
 }
 
-/// A file of the disc.
-pub struct DiscFile {
-    /// Its name, without the folder.
-    pub name: String,
-    /// Its size.
-    pub bytes: u64,
-    /// Its bytes: all of them, or an error.
-    pub data: Box<dyn std::io::Read + Send>,
-}
-
-/// A lazy view of a disc's AACS material, handed to [`KeySource::get_unit_keys`] so a
-/// source can drive the derivation chain without holding the disc reader.
-///
-/// "Lazy" by contract: each accessor returns only what the source asks for, so a
-/// source that already holds terminal Unit Keys never touches the MKB or
-/// samples. (The backing [`DiscInputsCtx`] is populated from a scan-time [`DiscInputs`];
-/// only [`bdplus_files`](Self::bdplus_files) reads the disc on demand.)
-pub trait ResolveCtx {
-    /// SHA-1 of `Unit_Key_RO.inf`, `0x`-prefixed hex — the per-disc lookup key.
-    fn disc_hash(&self) -> &str;
-    /// Volume ID, or `None` when no authenticated handshake ran (the all-zero
-    /// sentinel) — VID-dependent derivation (`MK → VUK`) is then impossible.
-    fn vid(&self) -> Option<Vid>;
-    /// Raw MKB bytes (may be empty when not captured).
-    fn mkb(&self) -> Result<&[u8], Error>;
-    /// The disc's encrypted title keys, parsed from `Unit_Key_RO.inf` (or an HD DVD
-    /// VTKF) the same way the library's resolver parses them ([`crate::aacs::inf::parse_title_keys`]),
-    /// in on-disc order. Feed straight into [`crate::aacs::derive::decrypt_unit_key`].
-    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error>;
-    /// Up to `n` encrypted on-disc content sample units, for a source that
-    /// validates a candidate server-side against real ciphertext.
-    fn samples(&self, n: usize) -> Result<Vec<Vec<u8>>, Error>;
-    /// Raw `Unit_Key_RO.inf` bytes, verbatim. Most sources derive locally from
-    /// the parsed [`Self::enc_title_keys`]; a source that forwards the on-disc
-    /// structure to a server doing its OWN derivation (an online key service)
-    /// needs the unparsed blob. Empty when not captured. Defaults to empty so
-    /// existing/foreign `ResolveCtx` impls keep compiling unchanged.
-    fn unit_key_ro(&self) -> &[u8] {
-        &[]
-    }
-    /// Every file `*.svm` of the disc's `BDSVM` folder (BD+), name and bytes as they are on the
-    /// disc; not those of `BDSVM/BACKUP`. Empty when the disc has none, or for a ctx without
-    /// a disc.
-    ///
-    /// Call it only for a service that asks for them, and once: they can be 256 MiB. From a
-    /// live drive each call reads all of them into memory, and is an error when one cannot be
-    /// read. Those of an image or a folder are read one by one as their `data` is, which may
-    /// be later and on another thread.
-    fn bdplus_files(&self) -> Result<Vec<DiscFile>, Error> {
-        Ok(Vec::new())
-    }
-    /// The op's Stop token (stop design §2.7): a source waits on it, never past a Stop.
-    /// `None` for a ctx built with no token. Defaulted so foreign impls compile unchanged.
-    fn halt(&self) -> Option<&crate::halt::Halt> {
-        None
-    }
-    /// The op's [`Liveness`](crate::halt::Liveness) (§2.7, T29): a source bumps it per
-    /// byte moved and holds [`busy`](crate::halt::Liveness::busy) while a call is in
-    /// flight. `None` when nothing watches the op. Defaulted like [`Self::halt`].
-    fn progress(&self) -> Option<&crate::halt::Liveness> {
-        None
-    }
-}
-
 /// [`ResolveCtx`] over a scan-time [`DiscInputs`].
 ///
 /// Pre-parses the encrypted title keys at construction (so `enc_title_keys` can
@@ -199,6 +83,8 @@ pub struct DiscInputsCtx<'a> {
     progress: Option<&'a crate::halt::Liveness>,
     // The disc and its capacity in sectors, for what is read only when a source asks for it.
     disc: Option<(RefCell<&'a mut dyn SectorSource>, u32)>,
+    // Why `bdplus_files` failed: a source passes on only the text.
+    fault: RefCell<Option<crate::error::Error>>,
 }
 
 /// The encrypted title keys of `inputs`, in on-disc order (see [`DiscInputsCtx::new`]).
@@ -232,6 +118,7 @@ impl<'a> DiscInputsCtx<'a> {
             halt: None,
             progress: None,
             disc: None,
+            fault: RefCell::new(None),
         }
     }
 
@@ -250,6 +137,7 @@ impl<'a> DiscInputsCtx<'a> {
             halt: None,
             progress: None,
             disc: None,
+            fault: RefCell::new(None),
         }
     }
 
@@ -264,6 +152,14 @@ impl<'a> DiscInputsCtx<'a> {
             halt,
             progress,
             ..self
+        }
+    }
+
+    // The engine's own error of the last failed read, where `e` is a source's word for it.
+    pub(crate) fn error_of(&self, e: Error) -> crate::error::Error {
+        match self.fault.take() {
+            Some(fault) if matches!(e, Error::DiscRead { .. }) => fault,
+            _ => e.into(),
         }
     }
 
@@ -287,155 +183,49 @@ impl ResolveCtx for DiscInputsCtx<'_> {
             Some(Vid(self.inner.volume_id))
         }
     }
-    fn mkb(&self) -> Result<&[u8], Error> {
-        Ok(&self.inner.mkb)
+    fn mkb(&self) -> &[u8] {
+        &self.inner.mkb
     }
-    fn enc_title_keys(&self) -> Result<&[[u8; 16]], Error> {
-        Ok(&self.enc_keys)
+    fn enc_title_keys(&self) -> &[[u8; 16]] {
+        &self.enc_keys
     }
-    fn samples(&self, n: usize) -> Result<Vec<Vec<u8>>, Error> {
-        Ok(self.samples.iter().take(n).cloned().collect())
+    fn samples(&self, n: usize) -> Vec<Vec<u8>> {
+        self.samples.iter().take(n).cloned().collect()
     }
     fn unit_key_ro(&self) -> &[u8] {
         &self.inner.unit_key_ro
     }
     fn bdplus_files(&self) -> Result<Vec<DiscFile>, Error> {
-        match &self.disc {
-            Some((reader, capacity)) => {
-                crate::keys::bdplus::files(&mut **reader.borrow_mut(), *capacity)
+        let Some((reader, capacity)) = &self.disc else {
+            return Ok(Vec::new());
+        };
+        crate::keys::bdplus::files(&mut **reader.borrow_mut(), *capacity).map_err(|e| {
+            if matches!(e, crate::error::Error::Halted) {
+                return Error::Halted;
             }
-            None => Ok(Vec::new()),
-        }
-    }
-    fn halt(&self) -> Option<&crate::halt::Halt> {
-        self.halt
-    }
-    fn progress(&self) -> Option<&crate::halt::Liveness> {
-        self.progress
-    }
-}
-
-/// The de-conflated result of a source's unit-key resolution: the keys it
-/// produced (empty when none) PLUS why it produced them — so a caller can tell
-/// a genuine "no entry for this disc" from a MATCHED disc that yielded no
-/// derivable key. The bare `Vec` of [`KeySource::get_unit_keys`] cannot make
-/// that distinction; [`KeySource::resolve_unit_keys`] carries it.
-#[derive(Debug, Clone, Default)]
-pub struct UnitKeyResolution {
-    /// Terminal Unit Keys produced (empty = this source yielded none).
-    pub keys: Vec<UnitKey>,
-    /// The source matched this disc in its store (by hash / VID), even if it
-    /// then derived no key. `false` = a genuine miss ("no entry").
-    pub matched: bool,
-    /// When `matched` and `keys` is empty: the derivation nodes walked AFTER the
-    /// implicit `MatchedDisc` node — e.g. `[NoVid]` (had a Media Key, no VID) or
-    /// `[NoDerivableKey]` (no material at all). Empty ⇒ the caller supplies a
-    /// bare `NoDerivableKey`. Rendered only when `matched` and `keys` is empty; a `NoVid`
-    /// beside partial keys still tells `KeyRing::acquire` the VID would help (KU J23).
-    pub miss_path: Vec<crate::aacs::trace::KeyNode>,
-    /// When `matched`: a booleans-and-lengths shape of the matched entry (no key
-    /// material), for the application to log. `None` for a miss or a source kind
-    /// with no such shape.
-    pub matched_entry: Option<crate::aacs::trace::MatchedEntry>,
-    /// Number of per-disc entries loaded in this source's store, when known — so
-    /// a true-miss verdict can name the store size. `None` for a source that
-    /// carries no such count.
-    pub store_entries: Option<usize>,
-}
-
-/// A key source: an adapter over a backing store that resolves a disc's terminal
-/// Unit Keys.
-///
-/// Dumb about *policy*, smart about *its own material*: given a [`ResolveCtx`] a source
-/// orchestrates derivation down to Unit Keys using the library's boil-down crypto — never
-/// re-implementing AES. Two explicit resolve ops, one per key kind:
-/// [`get_unit_keys`](Self::get_unit_keys) (base per-CPS-unit),
-/// [`get_fmts_indexes`](Self::get_fmts_indexes) (AACS 2.1 forensic set).
-pub trait KeySource {
-    /// Resolve this disc's base per-CPS-unit Unit Keys from this source. An empty
-    /// `Vec` is a genuine "no key here"; `Err` is a source failure.
-    fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, Error>;
-
-    /// De-conflated counterpart to [`get_unit_keys`](Self::get_unit_keys):
-    /// besides the keys, report whether this disc MATCHED the source's store and
-    /// (on a keyless match) why nothing was derivable — so the trace can render
-    /// `matched disc > no VID > NO KEY` instead of a flat `no entry`.
-    ///
-    /// The default is coarse: forward to [`get_unit_keys`](Self::get_unit_keys)
-    /// and report `matched = false`. A source that keys on a per-disc identity
-    /// (a keydb) overrides this to set `matched`/`miss_path`/`matched_entry`.
-    fn resolve_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<UnitKeyResolution, Error> {
-        Ok(UnitKeyResolution {
-            keys: self.get_unit_keys(ctx)?,
-            ..Default::default()
+            let reason = e.to_string();
+            self.fault.replace(Some(e));
+            Error::DiscRead { reason }
         })
     }
-
-    /// Resolve this disc's AACS 2.1 forensic index keys — the per-index keys the
-    /// base Unit Key cannot open (see [`crate::aacs::segment`]) — ordered by
-    /// forensic index (element `i` carries `UnitKey.idx == i`, forensic index
-    /// `i + 1`). The source hands back the COMPLETE set it holds; the caller
-    /// trusts any non-empty result as all of them and never assumes a fixed count.
-    /// Defaults to empty: a source with no forensic material (a plain keydb) opts
-    /// out, and only an FMTS disc's key acquisition ever calls this.
-    fn get_fmts_indexes(&self, _ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, Error> {
-        Ok(Vec::new())
+    fn halt(&self) -> Option<&Halt> {
+        self.halt.map(crate::halt::Halt::as_arc)
     }
-
-    /// The AACS host certificate(s) this source can supply for the live-drive
-    /// SCSI mutual-auth handshake (the OEM/AACS baseline route), best first.
-    /// libfreemkv passes `None` for `mkb`: the argument is reserved and will be
-    /// removed at the next breaking window. A host cert unlocks the
-    /// authenticated bus so the drive reports the Volume ID and bus key; it is
-    /// **perishable** (revocable on a drive's HRL), so it is served by a source,
-    /// never compiled in. A source holding no cert returns the empty vec.
-    fn host_certs(&self, _mkb: Option<u32>) -> Vec<HostCert> {
-        Vec::new()
+    fn progress(&self) -> Option<Arc<dyn Progress>> {
+        let alive = self.progress?.clone();
+        Some(Arc::new(Alive(alive)))
     }
+}
 
-    /// [`host_certs`](Self::host_certs) under a Stop: what the scan calls. A source that can
-    /// block while reading them (a keydb on a pipe) overrides this and returns
-    /// [`Error::Halted`] once `halt` is cancelled; a composite forwards it. An unreadable store
-    /// is no certificate, not an error. The default calls `host_certs`.
-    fn host_certs_with_halt(
-        &self,
-        mkb: Option<u32>,
-        _halt: Option<&crate::halt::Halt>,
-    ) -> Result<Vec<HostCert>, Error> {
-        Ok(self.host_certs(mkb))
+// The op's [`Liveness`](crate::halt::Liveness) as a source sees it.
+struct Alive(crate::halt::Liveness);
+
+impl Progress for Alive {
+    fn bump(&self) {
+        self.0.bump();
     }
-
-    /// A short, stable identifier for this source kind (`"keydb"`, `"online"`, …). For
-    /// logging which source produced a key, and for composition/ordering. A format string,
-    /// not user-facing English.
-    fn label(&self) -> &'static str {
-        "source"
-    }
-
-    /// Whether this source's answer depends on the content samples it is sent. `true` (the
-    /// default): `KeyRing::acquire` asks it with the main title's samples when the disc declares
-    /// one CPS unit, else with those of a piece no held key opens, piece by piece until it has
-    /// answered twice with no key. It is never asked for base keys with fewer than
-    /// [`MIN_SAMPLE_UNITS`] units, so give a keydb as a source of its own, not combined with one
-    /// that needs samples. `false` (a keydb keyed by disc hash): asked once per acquire (KU §2.3
-    /// step 8).
-    fn answer_depends_on_samples(&self) -> bool {
-        true
-    }
-
-    /// Whether this source's most recent failed request got NO answer at all (DNS, connect or
-    /// idle stall: transport class). Only then does `acquire` retry it, until 60 s pass with no
-    /// answer (KU §2.3 step 8, J13, J15). Default `false`: never retried, so a source that
-    /// answered (a 5xx, 401, 429) is never asked twice.
-    fn last_failure_was_transport(&self) -> bool {
-        false
-    }
-
-    /// Whether this source derives keys from the disc's Volume ID it is sent (an online key
-    /// service: Kvu = AES-G(Km, IDv), KS-16), so a Missing piece might open with the VID in
-    /// hand (KU J23, E7034). Default `false`.
-    fn uses_vid(&self) -> bool {
-        false
+    fn busy(&self) -> Box<dyn Any> {
+        Box::new(self.0.busy())
     }
 }
 

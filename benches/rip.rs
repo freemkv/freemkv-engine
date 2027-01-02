@@ -7,14 +7,14 @@
 //! `-- --exact 'bluray to mkv'` runs one of them.
 //! Each line reports MiB/s, CPU seconds per GiB, the most heap held, and allocations per GiB.
 
-use libfreemkv::css::lfsr::descramble_sector;
-use libfreemkv::disc::{
+use freemkv_engine::css::lfsr::descramble_sector;
+use freemkv_engine::disc::{
     AudioChannels, AudioStream, Codec, ColorSpace, ContentFormat, DiscTitle, Extent, FrameRate,
     HdrFormat, Resolution, SampleRate, Stream, VideoStream,
 };
-use libfreemkv::keys::{AcquireOptions, KeyRing, KeyScope};
-use libfreemkv::mux::__bench::ac3_frame;
-use libfreemkv::{Ctx, MuxOptions, ScannedTitle, Source, mux_with_keys};
+use freemkv_engine::keys::{AcquireOptions, KeyRing, KeyScope};
+
+use freemkv_engine::{Ctx, MuxOptions, ScannedTitle, Source, mux_with_keys};
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 
@@ -26,6 +26,20 @@ mod common;
 static GLOBAL: alloc::Counting = alloc::Counting;
 
 const SECTOR: usize = 2048;
+
+// A valid 48 kHz AC-3 syncframe (`frmsizecod` 0..37) with a correct frame CRC.
+fn ac3_frame(frmsizecod: u8) -> Vec<u8> {
+    use packetizer::codec::{ac3::ac3_frame_size, crc::crc16_ansi};
+    let size = ac3_frame_size(&[0x0B, 0x77, 0, 0, frmsizecod]);
+    let mut frame = vec![0u8; size];
+    frame[0] = 0x0B;
+    frame[1] = 0x77;
+    frame[4] = frmsizecod;
+    frame[5] = 0x08 << 3;
+    let c = crc16_ansi(&frame[2..size - 2]);
+    frame[size - 2..].copy_from_slice(&c.to_be_bytes());
+    frame
+}
 const GOP: u64 = 24;
 // 90 kHz ticks: one picture at 23.976, one AC-3 frame.
 const PICTURE: u64 = 3754;
@@ -69,7 +83,8 @@ fn main() {
         let source = || match name {
             "mpg" => {
                 let url = format!("mpg://{}", image.display());
-                libfreemkv::open_source(&url, Default::default(), &Ctx::default()).expect("open")
+                freemkv_engine::open_source(&url, Default::default(), &Ctx::default())
+                    .expect("open")
             }
             _ => Source::from_image(
                 &image,
@@ -92,7 +107,7 @@ fn rip(name: &str, source: Source, title: &DiscTitle, keys: Option<&KeyRing>, de
             (wall, cpu) = common::measure(|| {
                 // Each version reads as it does in the app.
                 let opts = MuxOptions {
-                    batch_sectors: libfreemkv::mux::resolve::ISO_MUX_BATCH_SECTORS,
+                    batch_sectors: freemkv_engine::mux::resolve::ISO_MUX_BATCH_SECTORS,
                     ..MuxOptions::default()
                 };
                 done = Some(mux_with_keys(source, keys, dest, &opts, &Ctx::default()));
@@ -141,7 +156,7 @@ fn title(format: ContentFormat, sectors: u64, video: (u16, Codec), audio: &[u16]
             language: "eng".into(),
             sample_rate: SampleRate::S48,
             secondary: false,
-            purpose: libfreemkv::LabelPurpose::Normal,
+            purpose: freemkv_engine::LabelPurpose::Normal,
             label: "".into(),
         })
     }));
@@ -255,7 +270,7 @@ fn aacs(path: &Path, len: u64) -> DiscTitle {
         file.read_exact(&mut units[..n]).expect("read");
         for unit in units[..n].chunks_mut(6144) {
             unit.iter_mut().step_by(192).for_each(|b| *b |= 0xC0);
-            assert!(libfreemkv::test_util::encrypt_unit(unit, &UNIT_KEY));
+            assert!(freemkv_engine::test_util::encrypt_unit(unit, &UNIT_KEY));
         }
         file.seek(std::io::SeekFrom::Start(at)).expect("seek");
         file.write_all(&units[..n]).expect("write");
@@ -267,12 +282,12 @@ fn aacs(path: &Path, len: u64) -> DiscTitle {
 // The key source of `aacs`, and its keys as a rip gets them: proven on units of the title.
 struct Held;
 
-impl libfreemkv::KeySource for Held {
+impl freemkv_engine::KeySource for Held {
     fn get_unit_keys(
         &self,
-        _: &dyn libfreemkv::keysource::ResolveCtx,
-    ) -> Result<Vec<libfreemkv::aacs::UnitKey>, libfreemkv::Error> {
-        Ok(vec![libfreemkv::aacs::UnitKey {
+        _: &dyn freemkv_engine::keysource::ResolveCtx,
+    ) -> Result<Vec<freemkv_engine::aacs::UnitKey>, freemkv_engine::keysource::Error> {
+        Ok(vec![freemkv_engine::aacs::UnitKey {
             idx: 0,
             key: UNIT_KEY,
             index_number: 0,
@@ -281,19 +296,19 @@ impl libfreemkv::KeySource for Held {
 }
 
 fn ring(image: &Path, title: &DiscTitle) -> KeyRing {
-    use libfreemkv::aacs::mkb::AacsVersion;
-    use libfreemkv::test_util::{aacs_state, unit_key_ro};
+    use freemkv_engine::aacs::mkb::AacsVersion;
+    use freemkv_engine::test_util::{aacs_state, unit_key_ro};
     let sectors = (title.size_bytes / SECTOR as u64) as u32;
-    let disc = libfreemkv::Disc {
+    let disc = freemkv_engine::Disc {
         volume_id: "BENCH".into(),
         meta_title: None,
-        format: libfreemkv::DiscFormat::BluRay,
+        format: freemkv_engine::DiscFormat::BluRay,
         capacity_sectors: sectors,
         capacity_bytes: title.size_bytes,
         layers: 1,
         layer_map: None,
         titles: vec![title.clone()],
-        region: libfreemkv::disc::DiscRegion::Free,
+        region: freemkv_engine::disc::DiscRegion::Free,
         aacs: Some(
             aacs_state()
                 .uk_ro(unit_key_ro(AacsVersion::V10, &[UNIT_KEY], &[1]))
@@ -305,9 +320,9 @@ fn ring(image: &Path, title: &DiscTitle) -> KeyRing {
         css_error: None,
         content_format: title.content_format,
     };
-    let sources: libfreemkv::KeySourceFactory =
-        std::sync::Arc::new(|| vec![Box::new(Held) as Box<dyn libfreemkv::KeySource>]);
-    let mut reader = libfreemkv::FileSectorSource::open(image).expect("image");
+    let sources: freemkv_engine::KeySourceFactory =
+        std::sync::Arc::new(|| vec![Box::new(Held) as Box<dyn freemkv_engine::KeySource>]);
+    let mut reader = freemkv_engine::FileSectorSource::open(image).expect("image");
     let keys = KeyRing::acquire_for_disc(
         &disc,
         &mut reader,

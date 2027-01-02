@@ -171,7 +171,7 @@ fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         } else if p.extension().is_some_and(|x| x == "rs")
                 // Test code: `*tests*.rs` and the `test-util` fixtures (never in a release).
                 && !p.file_name().unwrap().to_string_lossy().contains("tests")
-                && p.file_name().is_some_and(|n| n != "test_util.rs")
+                && p.file_name().is_some_and(|n| n != "test_util.rs" && n != "test_fixtures.rs")
         {
             out.push(p);
         }

@@ -33,29 +33,6 @@ pub mod derive {
     }
 }
 
-/// The stable error code (the `E71xx` family) of a failed variant derivation.
-pub fn variant_error_code(e: variant::MediaKeyVariantError) -> u16 {
-    use crate::error::*;
-    use variant::MediaKeyVariantError as V;
-    match e {
-        V::NotVariantMkb => E_MKB_VARIANT_NOT_VARIANT,
-        V::MkbIncomplete => E_MKB_VARIANT_INCOMPLETE,
-        V::ProcessingKeyUnavailable => E_MKB_VARIANT_PK_UNAVAILABLE,
-        V::SoftCorrectionRequired => E_MKB_VARIANT_SOFT_CORRECTION,
-        V::OnlineChallengeRequired => E_MKB_VARIANT_ONLINE_CHALLENGE,
-        V::VariantsTableUnavailable => E_MKB_VARIANT_TABLE_UNAVAILABLE,
-        V::VkdIndexOutOfRange => E_MKB_VARIANT_VKD_RANGE,
-        V::MediaKeyVerifyFailed => E_MKB_VARIANT_VERIFY_FAILED,
-    }
-}
-
-/// The stable error code of an MKB whose class has no supported derivation.
-pub fn mkb_class_error_code(e: derive::MkbClassError) -> u16 {
-    match e {
-        derive::MkbClassError::Unsupported(_) => crate::error::E_MKB_CLASS_UNSUPPORTED,
-    }
-}
-
 // On-disc UDF paths to the AACS key-input files; each AacsRole resolves to an ordered
 // candidate list walked by read_first (see role_paths, find_hddvd_aacs_dir).
 /// Primary Unit Key file path.

@@ -1,4 +1,4 @@
-//! Tests for the `libfreemkv::scan_iso` entry point — the file-backed scan seam
+//! Tests for the `freemkv_engine::scan_iso` entry point — the file-backed scan seam
 //! that replaced consumers hand-rolling `FileSectorSource::open` +
 //! `capacity_sectors` + `Disc::scan_image`.
 //!
@@ -6,7 +6,7 @@
 //! `disc_tests.rs` `scan_image` tests build, but materialised to a real file on
 //! disk so the file-backed `FileSectorSource` path is exercised end to end).
 
-use libfreemkv::{Disc, ScanOptions, SectorSource};
+use freemkv_engine::{Disc, ScanOptions, SectorSource};
 use std::io::Write;
 
 mod udf_image;
@@ -22,11 +22,12 @@ fn scan_iso_matches_manual_scan_image_path() {
 
     // The new entry point.
     let (disc, mut reader) =
-        libfreemkv::scan_iso(tmp.path(), ScanOptions::default()).expect("scan_iso succeeds");
+        freemkv_engine::scan_iso(tmp.path(), ScanOptions::default()).expect("scan_iso succeeds");
 
     // Parity with the old hand-rolled triple: open a fresh reader and run the
     // exact composition scan_iso encapsulates. The resulting Disc must match.
-    let mut manual_reader = libfreemkv::FileSectorSource::open(tmp.path()).expect("manual open");
+    let mut manual_reader =
+        freemkv_engine::FileSectorSource::open(tmp.path()).expect("manual open");
     let manual_capacity = manual_reader.capacity_sectors();
     let manual = Disc::scan_image(&mut manual_reader, manual_capacity, &ScanOptions::default())
         .expect("manual scan_image succeeds");
@@ -67,7 +68,7 @@ fn scan_iso_propagates_open_error() {
     // A path that does not exist must surface an Err (not a panic) — kills a
     // mutant that ignores the open failure.
     let missing = std::path::Path::new("/nonexistent/does-not-exist.iso");
-    let result = libfreemkv::scan_iso(missing, ScanOptions::default());
+    let result = freemkv_engine::scan_iso(missing, ScanOptions::default());
     assert!(result.is_err(), "missing file must error");
 }
 
@@ -81,9 +82,9 @@ fn scan_iso_propagates_scan_error() {
         .expect("tempfile create");
     tmp.write_all(&vec![0u8; 300 * SECTOR_SIZE]).expect("write");
     tmp.flush().expect("flush");
-    let result = libfreemkv::scan_iso(tmp.path(), ScanOptions::default());
+    let result = freemkv_engine::scan_iso(tmp.path(), ScanOptions::default());
     assert!(
-        matches!(result, Err(libfreemkv::error::Error::UdfNotFilesystem)),
+        matches!(result, Err(freemkv_engine::error::Error::UdfNotFilesystem)),
         "non-UDF image must surface the not-UDF verdict"
     );
 }

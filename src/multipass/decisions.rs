@@ -49,11 +49,7 @@ pub fn plan_passes(max_retries: u8) -> PassPlan {
 /// For MKV/M2TS only bytes inside the muxed title's extents count — bad ranges
 /// in deleted scenes / menus / trailers are not going into the output and do not
 /// earn retry passes. The abort gate's own scoping (`abort_lost_bytes`).
-pub fn scope_bad_bytes(
-    is_iso: bool,
-    bad_ranges: &[(u64, u64)],
-    title: &libfreemkv::DiscTitle,
-) -> u64 {
+pub fn scope_bad_bytes(is_iso: bool, bad_ranges: &[(u64, u64)], title: &crate::DiscTitle) -> u64 {
     abort_lost_bytes(is_iso, title, bad_ranges)
 }
 

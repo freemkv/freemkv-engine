@@ -1,9 +1,9 @@
 # Using `freemkv-engine`
 
-The engine sits between [libfreemkv](https://github.com/freemkv/libfreemkv) (drives, parsing,
-decryption, muxing) and a front end. You describe a rip as a `Plan`, give it a `Sink` for progress
-and Cancel, and get a `Report` back. The freemkv command line, desktop app and server all work
-this way.
+The engine sits between the format and drive crates of
+[libfreemkv](https://github.com/freemkv/libfreemkv) and a front end. You describe a rip as a
+`Plan`, give it a `Sink` for progress and Cancel, and get a `Report` back. The freemkv command
+line, desktop app and server all work this way.
 
 ```rust
 use freemkv_engine::{KeyParamsData, NoopSink, Plan, Report, run};
@@ -30,16 +30,24 @@ release you use, the same for every entry. Rust 1.88 or later.
 freemkv-engine = "1.9"
 
 [patch.crates-io]
-libfreemkv         = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
 freemkv-engine     = { git = "https://github.com/freemkv/freemkv-engine",     tag = "v1.9.X" }
 freemkv-keysources = { git = "https://github.com/freemkv/freemkv-keysources", tag = "v1.9.X" }
 freemkv-unlock     = { git = "https://github.com/freemkv/freemkv-unlock",     tag = "v1.9.X" }
+libfreemkv         = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-aacs       = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-css        = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-drive      = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-menus      = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-mkv        = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-mp4        = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-mpeg       = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-packetizer = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-titles     = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-udf        = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
 ```
 
-The engine re-exports the library types its own API uses: `Disc`, `DiscTitle` and the streams,
-`DiscSession`, `SectorSource`, `KeyRing`, `Halt`, `Error` and others. Add `libfreemkv = "1.9"` for
-more than that: parsing URLs, listing drives, file locks. Do not leave out the patch block then: an
-abandoned `libfreemkv` 1.1.0 is on crates.io.
+What `libfreemkv` offered, `freemkv_engine` offers under the same names: `Disc`, `DiscTitle`,
+`DiscSession`, `KeyRing`, `mux_url`, `parse_url`, `Halt`, `Error` and the rest.
 
 ## The plan
 
@@ -80,7 +88,7 @@ a Stop it is not. A plan that names several titles is refused; see [Several titl
 | `scope` | The sectors an image run reads, from `mkv_staging_scope` |
 | `locked` | You hold the image's `ArtifactLock` |
 | `halt` | Your own stop token, beside `Sink::should_cancel` |
-| `events` | Your own listener for libfreemkv's events |
+| `events` | Your own listener for the events of reading and converting |
 
 Open and scan once, show the disc, then hand it over:
 

@@ -6,7 +6,7 @@ use crate::aacs::content::{ALIGNED_UNIT_LEN, encrypt_unit};
 use crate::aacs::mkb::AacsVersion;
 use crate::aacs::types::UnitKey;
 use crate::disc::{DiscRegion, DiscTitle, Extent};
-use crate::keysource::{KeySource, ResolveCtx};
+use crate::keysource::{Error as SourceError, KeySource, Miss, ResolveCtx};
 use crate::test_util::parts;
 use crate::test_util::parts::video_stream;
 use crate::test_util::{
@@ -19,6 +19,9 @@ use std::time::Duration;
 
 #[path = "tests/clear_names_tests.rs"]
 mod clear_names;
+
+// What a source gives.
+type Answered<T> = std::result::Result<T, SourceError>;
 
 const K1: [u8; 16] = *b"\xA1KU-L2 key one!!";
 const K2: [u8; 16] = *b"\xB2KU-L2 key two!!";
@@ -297,7 +300,7 @@ struct Spec {
     // Transport failures (no answer) while the fake clock is before this.
     down_until: Option<Duration>,
     // Answered with this failure (e.g. a 5xx): not transport class.
-    fails: Option<fn() -> Error>,
+    fails: Option<fn() -> SourceError>,
     cancel: Option<Halt>,
     // A keydb that matched the disc and holds a Media Key but got no VID (J23).
     no_vid: bool,
@@ -339,9 +342,9 @@ struct Fake {
 }
 
 impl Fake {
-    fn record(&self, ctx: &dyn ResolveCtx, forensic: bool) -> Result<Vec<[u8; 16]>> {
+    fn record(&self, ctx: &dyn ResolveCtx, forensic: bool) -> Answered<Vec<[u8; 16]>> {
         let at = self.spec.clock.as_ref().map_or(Duration::ZERO, |c| c.now());
-        let samples = ctx.samples(usize::MAX).unwrap_or_default();
+        let samples = ctx.samples(usize::MAX);
         self.spec.calls.0.lock().unwrap().push(Call {
             who: self.spec.who,
             samples: samples.len(),
@@ -356,7 +359,7 @@ impl Fake {
         self.transport.set(false);
         if self.spec.down_until.is_some_and(|d| at < d) {
             self.transport.set(true);
-            return Err(Error::KeyServiceUnavailable);
+            return Err(SourceError::KeyServiceUnavailable);
         }
         if let Some(f) = self.spec.fails {
             return Err(f());
@@ -401,7 +404,7 @@ fn opens(unit: &[u8], key: &[u8; 16]) -> bool {
 }
 
 impl KeySource for Fake {
-    fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>> {
+    fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Answered<Vec<UnitKey>> {
         let keys = self.record(ctx, false)?;
         Ok(keys
             .iter()
@@ -409,7 +412,7 @@ impl KeySource for Fake {
             .map(|(i, k)| UnitKey::new(i as u32, *k))
             .collect())
     }
-    fn get_fmts_indexes(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>> {
+    fn get_fmts_indexes(&self, ctx: &dyn ResolveCtx) -> Answered<Vec<UnitKey>> {
         let keys = self.record(ctx, true)?;
         Ok(keys
             .iter()
@@ -420,16 +423,12 @@ impl KeySource for Fake {
     fn resolve_unit_keys(
         &self,
         ctx: &dyn ResolveCtx,
-    ) -> Result<crate::keysource::UnitKeyResolution> {
+    ) -> Answered<crate::keysource::UnitKeyResolution> {
         let keys = self.get_unit_keys(ctx)?;
-        let (matched, miss_path) = match self.spec.no_vid {
-            true => (true, vec![crate::aacs::trace::KeyNode::NoVid]),
-            false => (false, Vec::new()),
-        };
         Ok(crate::keysource::UnitKeyResolution {
             keys,
-            matched,
-            miss_path,
+            matched: self.spec.no_vid,
+            miss: self.spec.no_vid.then_some(Miss::NoVid),
             ..Default::default()
         })
     }
@@ -940,7 +939,7 @@ fn transient_source_gives_up_after_60s_without_an_answer() {
 
     let calls = Calls::default();
     let mut five_xx = Spec::online(&[K1], &calls);
-    five_xx.fails = Some(|| Error::KeyServiceUnavailable);
+    five_xx.fails = Some(|| SourceError::KeyServiceUnavailable);
     assert_eq!(code(run(&[five_xx], &FakeClock::default(), None)), E7028);
     assert_eq!(calls.len(), 1, "an answered failure is never asked twice");
 
@@ -2994,7 +2993,7 @@ fn vid_would_help_only_with_a_km_path_or_a_vid_consuming_source() {
     assert!(!help, "the VID was in hand: it did not help");
 }
 
-/// J23: `resolve` keeps a source's `miss_path` in the trace instead of flattening a matched
+/// J23: `resolve` keeps a source's `miss` in the trace instead of flattening a matched
 /// miss to `NoDerivableKey`, so "matched disc > no VID" reaches the front end.
 #[test]
 fn a_matched_miss_keeps_its_reason_in_the_trace() {
@@ -3057,7 +3056,7 @@ fn an_unreachable_service_is_never_coded_missing() {
     fx.disc.aacs.as_mut().unwrap().volume_id = [0u8; 16];
     let calls = Calls::default();
     let mut down = Spec::online(&[K1, K2], &calls);
-    down.fails = Some(|| Error::KeyServiceUnavailable);
+    down.fails = Some(|| SourceError::KeyServiceUnavailable);
     down.uses_vid = true;
     let r = resolve_with(
         &fx,
@@ -3258,7 +3257,7 @@ fn a_dead_sources_failure_outlives_its_piece() {
     let calls = Calls::default();
     let mut a = Spec::online(&[K1, K2], &calls);
     a.who = "a";
-    a.fails = Some(|| Error::KeyServiceUnavailable);
+    a.fails = Some(|| SourceError::KeyServiceUnavailable);
     let mut b = Spec::online(&[K1], &calls);
     b.who = "b";
     let r = resolve(&fx, KeyScope::Titles(vec![0, 1]), &[a, b]);
@@ -3274,7 +3273,7 @@ fn a_dead_sources_failure_outlives_it_at_the_fmts_anchor() {
     let calls = Calls::default();
     let mut a = Spec::online(&[K2], &calls);
     a.who = "a";
-    a.fails = Some(|| Error::KeyServiceUnavailable);
+    a.fails = Some(|| SourceError::KeyServiceUnavailable);
     let mut b = Spec::online(&[K2], &calls);
     b.who = "b";
     let r = resolve(
@@ -3297,7 +3296,7 @@ fn a_source_halted_mid_request_keeps_the_asked_step() {
     let fx = fixture(&[stream(1, 10, Some(K1))], 1, &[&[0]]);
     let calls = Calls::default();
     let mut stopped = Spec::online(&[K1], &calls);
-    stopped.fails = Some(|| Error::Halted);
+    stopped.fails = Some(|| SourceError::Halted);
     let out = Mutex::new(crate::aacs::trace::ResolutionTrace::new());
     let opts = AcquireOptions {
         trace: Some(&out),
@@ -3669,7 +3668,7 @@ fn a_dead_bus_ends_an_hddvd_acquisition_with_the_drive_error() {
 fn evidence_without_a_hash_is_looked_up_by_its_title_key_file() {
     struct HashSpy(Arc<Mutex<Vec<String>>>);
     impl KeySource for HashSpy {
-        fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>> {
+        fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Answered<Vec<UnitKey>> {
             self.0.lock().unwrap().push(ctx.disc_hash().to_string());
             Ok(vec![UnitKey::new(1, K1), UnitKey::new(2, K2)])
         }
@@ -4146,7 +4145,7 @@ fn keydb_dead_ends(calls: &Calls) -> [(&'static str, Spec); 4] {
         (
             "an unreadable file",
             Spec {
-                fails: Some(|| Error::KeydbLoad { path: "k".into() }),
+                fails: Some(|| SourceError::KeydbLoad { path: "k".into() }),
                 ..Spec::keydb(&[], calls)
             },
         ),
@@ -4216,7 +4215,7 @@ fn a_failed_online_fallback_is_what_the_refusal_names() {
     for held in [Vec::new(), vec![WRONG]] {
         let calls = Calls::default();
         let online = Spec {
-            fails: Some(|| Error::KeyServiceTokenInvalid),
+            fails: Some(|| SourceError::KeyServiceTokenInvalid),
             ..Spec::online(&[K1], &calls)
         };
         let specs = [Spec::keydb(&held, &calls), online];
@@ -5104,7 +5103,7 @@ fn a_dead_sources_failure_outlives_an_unusable_forensic_set() {
         let calls = Calls::default();
         let mut a = Spec::online(&[K2], &calls);
         a.who = "a";
-        a.fails = Some(|| Error::KeyServiceUnavailable);
+        a.fails = Some(|| SourceError::KeyServiceUnavailable);
         let mut b = Spec::online(&[K2], &calls);
         b.who = "b";
         b.fmts = fmts;

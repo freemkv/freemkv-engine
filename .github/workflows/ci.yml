@@ -31,18 +31,17 @@ permissions:
 
 # WHY THE SIBLING CHECKOUTS — this is NOT a monorepo.
 #
-# The committed Cargo.toml resolves libfreemkv and freemkv-keysources from git
-# TAGS (both are off crates.io), so CI would otherwise build this branch against
-# the LAST RELEASE of both. For this crate that is not theoretical: the 1.6.0
-# recovery layer MOVED here out of libfreemkv, so the dev tip imports symbols the
-# last tag does not export. No arrangement of tags could fix it — the tag that
+# The committed Cargo.toml resolves the crates of libfreemkv and freemkv-keysources
+# from git TAGS (all are off crates.io), so CI would otherwise build this branch
+# against the LAST RELEASE of both. No arrangement of tags could fix it — the tag that
 # satisfies this branch does not exist until release-orchestrate.yml creates it.
 #
 # The shared `checkout-siblings` composite (freemkv/.github) reproduces the
 # developer's local layout: every repo is cloned into a subdirectory of
 # $GITHUB_WORKSPACE and a generated .cargo/config.toml redirects the git-tag
-# patches at those paths. It resolves siblings 3-way from the caller branch —
-# qa->qa, main->main, else dev: here dev, as this workflow runs on dev pushes and PRs.
+# patches at those paths, each crate in libfreemkv's `crates/` included. It resolves
+# siblings 3-way from the caller branch — qa->qa, main->main, else dev. In a PR, a sibling
+# with a branch of the PR's name is taken from that branch: such PRs merge together.
 #
 # `--locked` is deliberately absent: the sibling path-patch layout resolves the
 # freemkv crates as path packages, which `--locked` can't satisfy — the same
@@ -106,14 +105,14 @@ jobs:
 
   lint:
     needs: resolve-msrv
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',lint,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 20
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',lint,') && '["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           path: freemkv-engine
-      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
         with:
           self: freemkv-engine
           checkout: libfreemkv freemkv-keysources freemkv-unlock
@@ -146,17 +145,58 @@ jobs:
       # The library alone, without the `test-util` feature the tests turn on: as users build it.
       - run: cargo +stable clippy --lib -- -D warnings
         working-directory: freemkv-engine
+      - run: cargo +stable clippy --all-targets --features keyproof -- -D warnings
+        working-directory: freemkv-engine
+
+  # The file and network code of macOS and Windows: no job above compiles it.
+  lint-macos:
+    needs: resolve-msrv
+    if: github.event.pull_request.draft != true
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',lint-macos,') && '["self-hosted","native","macOS","ARM64"]' || '"macos-latest"') }}
+    timeout-minutes: 30
+    steps: &lint-os
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: freemkv-engine
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
+        with:
+          self: freemkv-engine
+          checkout: libfreemkv freemkv-keysources freemkv-unlock
+          patch: libfreemkv freemkv-keysources freemkv-unlock
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: freemkv-engine
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: freemkv-engine
+
+  lint-windows:
+    needs: resolve-msrv
+    if: github.event.pull_request.draft != true
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps: *lint-os
 
   test:
     needs: resolve-msrv
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',test,') && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 30
+    timeout-minutes: 45
+    # No debug info: linking the test programs with it takes the runner's memory.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           path: freemkv-engine
-      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
         with:
           self: freemkv-engine
           checkout: libfreemkv freemkv-keysources freemkv-unlock
@@ -171,7 +211,19 @@ jobs:
         with:
           workspaces: freemkv-engine
       - run: cargo test --tests --no-fail-fast
-        env: { CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0 } # no debug info: linking with it takes the memory
+        working-directory: freemkv-engine
+      # `--tests` skips doctests; the keys compile_fail doctests enforce spec LK19.
+      - run: cargo test --doc
+        working-directory: freemkv-engine
+      # `keyproof` is off by default, so its oracle compiles and is tested only here.
+      - run: cargo test --lib --features keyproof aacs::content
+        working-directory: freemkv-engine
+      # Version/commit text is metadata, not part of the parity contract. Exercise
+      # a longer label before release rather than discovering drift on the tag.
+      - name: Parity with a long version label
+        env:
+          FREEMKV_BUILD_LABEL: 123.456.789-release-candidate
+        run: cargo test --lib parity_
         working-directory: freemkv-engine
 
   # cargo-deny — gates the RESOLVED dependency graph (RUSTSEC advisories, a
@@ -187,7 +239,7 @@ jobs:
         with:
           persist-credentials: false
           path: freemkv-engine
-      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
         with:
           self: freemkv-engine
           checkout: libfreemkv freemkv-keysources freemkv-unlock
@@ -215,13 +267,13 @@ jobs:
     if: github.event.pull_request.draft != true
     needs: resolve-msrv
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',test-release,') && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           path: freemkv-engine
-      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
         with:
           self: freemkv-engine
           checkout: libfreemkv freemkv-keysources freemkv-unlock
@@ -258,30 +310,20 @@ jobs:
   # which is exactly the failure that went unnoticed.
   consumers:
     if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',consumers,') && '["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 30
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',consumers,') && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 45
+    env: { CARGO_PROFILE_DEV_DEBUG: 0 }
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           path: freemkv-engine
-      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
         with:
           checkout: libfreemkv freemkv-keysources freemkv-unlock freemkv-i18n freemkv
-      - name: Point the consumer at THIS engine commit
-        shell: bash
-        run: |
-          for c in freemkv; do
-            mkdir -p "$c/.cargo"
-            cat > "$c/.cargo/config.toml" <<'EOF'
-          [patch.crates-io]
-          libfreemkv = { path = "../libfreemkv" }
-          freemkv-keysources = { path = "../freemkv-keysources" }
-          freemkv-engine = { path = "../freemkv-engine" }
-          freemkv-i18n = { path = "../freemkv-i18n" }
-          freemkv-unlock = { path = "../freemkv-unlock" }
-          EOF
-          done
+          # The consumer builds against THIS engine commit.
+          self: freemkv
+          patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
       # freemkv's app build (`--features gui`) compiles a GTK4 + libadwaita
       # shell, so checking it needs these pkg-config dev headers.
       - name: Install GTK4 + libadwaita development headers (for freemkv)
@@ -316,14 +358,14 @@ jobs:
   coverage:
     if: github.event.pull_request.draft != true
     needs: resolve-msrv
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',coverage,') && '["self-hosted","linux-arm","dispatch:ram=5G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 40
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',coverage,') && '["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           path: freemkv-engine
-      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
         with:
           self: freemkv-engine
           checkout: libfreemkv freemkv-keysources freemkv-unlock

@@ -16,21 +16,22 @@ struct Seen {
 struct Spy {
     who: &'static str,
     op: Halt,
+    progress: Liveness,
     cancel: bool,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
 impl KeySource for Spy {
-    fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>> {
+    fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Answered<Vec<UnitKey>> {
         if self.cancel {
             self.op.cancel();
         }
         self.seen.lock().unwrap().push(Seen {
-            halt_is_op: ctx
+            halt_is_op: ctx.halt().map(|h| Arc::ptr_eq(h, self.op.as_arc())),
+            cancelled: ctx
                 .halt()
-                .map(|h| Arc::ptr_eq(h.as_arc(), self.op.as_arc())),
-            cancelled: ctx.halt().is_some_and(Halt::is_cancelled),
-            busy: ctx.progress().map(Liveness::is_busy),
+                .is_some_and(|h| h.load(std::sync::atomic::Ordering::SeqCst)),
+            busy: ctx.progress().map(|_| self.progress.is_busy()),
         });
         Ok(Vec::new())
     }
@@ -40,9 +41,13 @@ impl KeySource for Spy {
 }
 
 // Two spies; the second cancels the op token inside its call when `cancel_last`.
-fn spies(op: &Halt, cancel_last: bool) -> (KeySourceFactory, Arc<Mutex<Vec<Seen>>>) {
+fn spies(
+    op: &Halt,
+    progress: &Liveness,
+    cancel_last: bool,
+) -> (KeySourceFactory, Arc<Mutex<Vec<Seen>>>) {
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
-    let (op, log) = (op.clone(), seen.clone());
+    let (op, progress, log) = (op.clone(), progress.clone(), seen.clone());
     let f: KeySourceFactory = Arc::new(move || {
         [("spy-a", false), ("spy-b", cancel_last)]
             .into_iter()
@@ -50,6 +55,7 @@ fn spies(op: &Halt, cancel_last: bool) -> (KeySourceFactory, Arc<Mutex<Vec<Seen>
                 Box::new(Spy {
                     who,
                     op: op.clone(),
+                    progress: progress.clone(),
                     cancel,
                     seen: log.clone(),
                 }) as Box<dyn KeySource>
@@ -66,7 +72,7 @@ fn spies(op: &Halt, cancel_last: bool) -> (KeySourceFactory, Arc<Mutex<Vec<Seen>
 fn resolve_passes_halt_to_every_source_ctx() {
     let fx = two_units();
     let op = Halt::new();
-    let (f, seen) = spies(&op, true);
+    let (f, seen) = spies(&op, &Liveness::new(), true);
     let r = KeyRing::acquire_for_disc(
         &fx.disc,
         &mut fx.source(),
@@ -95,7 +101,7 @@ fn resolve_passes_halt_to_every_source_ctx() {
 fn resolve_holds_busy_around_every_source_call() {
     let fx = two_units();
     let (op, p) = (Halt::new(), Liveness::new());
-    let (f, seen) = spies(&op, false);
+    let (f, seen) = spies(&op, &p, false);
     let opts = AcquireOptions {
         liveness: Some(&p),
         ..Default::default()
@@ -122,7 +128,7 @@ fn resolve_holds_busy_around_every_source_call() {
 #[test]
 fn resolve_without_liveness_hands_out_no_progress() {
     let fx = two_units();
-    let (f, seen) = spies(&Halt::new(), false);
+    let (f, seen) = spies(&Halt::new(), &Liveness::new(), false);
     let r = KeyRing::acquire_for_disc(
         &fx.disc,
         &mut fx.source(),
@@ -144,7 +150,7 @@ fn session_token_wins_over_the_callers_in_resolve() {
     let fx = two_units();
     let reader = fx.source();
     let (session_tok, caller_tok) = (Halt::new(), Halt::new());
-    let (f, seen) = spies(&session_tok, true);
+    let (f, seen) = spies(&session_tok, &Liveness::new(), true);
     let mut s =
         crate::session::DiscSession::from_parts_for_test(Some(fx.disc), Some(Box::new(reader)));
     s.set_halt_for_test(&session_tok);

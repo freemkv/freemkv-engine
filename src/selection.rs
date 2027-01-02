@@ -1,9 +1,9 @@
 //! Selection view of scanned titles shared by scan/UI, planners, and execution.
 
+use crate::DiscTitle;
+use crate::disc::{EpisodeEvidence, Extent, TitleSelectionEvidence};
 use crate::presentation::PresentationIdentity;
 use crate::{Selection, StreamFilter};
-use libfreemkv::DiscTitle;
-use libfreemkv::disc::{EpisodeEvidence, Extent, TitleSelectionEvidence};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -64,9 +64,9 @@ impl SelectionTitle<'_> {
 /// The primary video stream's shape, one half of an episode set's signature.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct VideoSignature {
-    codec: libfreemkv::Codec,
-    resolution: libfreemkv::Resolution,
-    frame_rate: libfreemkv::FrameRate,
+    codec: crate::Codec,
+    resolution: crate::Resolution,
+    frame_rate: crate::FrameRate,
 }
 
 /// How an episode-intended pick resolves. `Run` may proceed; `Confirm` holds for the
@@ -120,9 +120,9 @@ pub struct SelectionReview {
     pub candidates: Vec<usize>,
 }
 
-impl From<SelectionReview> for libfreemkv::Error {
+impl From<SelectionReview> for crate::Error {
     fn from(review: SelectionReview) -> Self {
-        libfreemkv::Error::SelectionReviewRequired {
+        crate::Error::SelectionReviewRequired {
             reason: review.reason.key(),
         }
     }
@@ -146,7 +146,7 @@ impl<'a> SelectionModel<'a> {
                         .map(|audio| Cow::Borrowed(audio.language.as_str()))
                         .collect(),
                     evidence: Cow::Borrowed(&title.selection_evidence),
-                    dvd: title.content_format == libfreemkv::ContentFormat::DvdPs,
+                    dvd: title.content_format == crate::ContentFormat::DvdPs,
                     extents: Cow::Borrowed(&title.extents),
                     video: (title.video_streams())
                         .find(|video| !video.secondary)

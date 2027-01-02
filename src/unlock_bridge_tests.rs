@@ -1,7 +1,7 @@
 use super::*;
 use freemkv_unlock::scsi::ScsiTransport as _; // brings `execute` into scope
 
-/// A fake libfreemkv transport whose `execute` always fails with a
+/// A fake transport whose `execute` always fails with a
 /// freshly-built error (`::drive::Error` isn't `Clone` — `io::Error`).
 struct ErrTransport<F>(F);
 impl<F: FnMut() -> ::drive::Error + Send> crate::scsi::ScsiTransport for ErrTransport<F> {

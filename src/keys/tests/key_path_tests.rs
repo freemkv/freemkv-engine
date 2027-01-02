@@ -1545,7 +1545,7 @@ fn a_clear_disc_with_an_unread_file_says_so() {
     src.kill(d, d + n);
     let calls = Calls::default();
     let mut keydb = Spec::keydb(&[], &calls);
-    keydb.fails = Some(|| Error::KeydbLoad { path: "k".into() });
+    keydb.fails = Some(|| SourceError::KeydbLoad { path: "k".into() });
     let (r, events) =
         crate::testlog::capture(|| resolve_from(&fx, &mut src, KeyScope::WholeDisc, &[keydb]));
     r.expect("what could be read is clear");

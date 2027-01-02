@@ -1,5 +1,6 @@
 use super::*;
 use crate::aacs::types::UnitKey;
+use crate::error::Error;
 use crate::test_util::parts::{clip, extent};
 
 // Test helper: the flagged units of bare extents.
@@ -25,61 +26,23 @@ fn encrypted_units_outside(
     encrypted_units_until(reader, &[extents], format, n, skip, None, &flagged)
 }
 
-fn units(n: usize) -> Vec<Vec<u8>> {
-    (0..n).map(|i| vec![i as u8; 4]).collect()
-}
-
-// ── DecodeSampleSet: the online request can't be built under-sized ─────────
-
-/// Fewer than MIN_SAMPLE_UNITS → no set. Mutation: accepting a short slice
-/// resurrects the exact autorip bug (a 4-sample request silently skipped /
-/// read as "service down").
-#[test]
-fn decode_sample_set_rejects_under_min() {
-    for n in 0..MIN_SAMPLE_UNITS {
-        assert!(
-            DecodeSampleSet::new(units(n)).is_none(),
-            "{n} samples (< {MIN_SAMPLE_UNITS}) must not build a DecodeSampleSet"
-        );
-    }
-}
-
-/// Exactly the minimum, and above it, construct — and expose all samples.
-#[test]
-fn decode_sample_set_accepts_min_and_above() {
-    let exact = DecodeSampleSet::new(units(MIN_SAMPLE_UNITS)).expect("min builds");
-    assert_eq!(exact.len(), MIN_SAMPLE_UNITS);
-    assert_eq!(exact.units().len(), MIN_SAMPLE_UNITS);
-    assert!(!exact.is_empty());
-
-    let more = DecodeSampleSet::new(units(MIN_SAMPLE_UNITS + 5)).expect("above min builds");
-    assert_eq!(more.len(), MIN_SAMPLE_UNITS + 5);
-}
-
-/// The wrapped units round-trip byte-for-byte (the request carries exactly what
-/// was gathered — no reordering/truncation).
-#[test]
-fn decode_sample_set_preserves_units() {
-    let raw = units(MIN_SAMPLE_UNITS);
-    let set = DecodeSampleSet::new(raw.clone()).unwrap();
-    assert_eq!(set.units(), raw.as_slice());
-}
-
 // ── KeySource default-method behaviour ────────────────────────────────────
 
-/// KeySource::host_certs() defaults to empty regardless of the MKB argument. Mutation
+/// KeySource::host_certs() defaults to empty. Mutation
 /// guard: a non-empty default would inject phantom certs into the OEM handshake.
 #[test]
 fn key_source_host_certs_defaults_to_empty() {
     struct MinimalSource;
     impl KeySource for MinimalSource {
-        fn get_unit_keys(&self, _ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, Error> {
+        fn get_unit_keys(
+            &self,
+            _ctx: &dyn ResolveCtx,
+        ) -> Result<Vec<UnitKey>, crate::keysource::Error> {
             Ok(Vec::new())
         }
     }
     let s = MinimalSource;
-    assert!(s.host_certs(None).is_empty());
-    assert!(s.host_certs(Some(68)).is_empty());
+    assert_eq!(s.host_certs(None).unwrap().len(), 0);
 }
 
 /// The trait defaults are the contract external sources rely on (retry, per-piece asking,
@@ -88,7 +51,10 @@ fn key_source_host_certs_defaults_to_empty() {
 fn key_source_defaults_are_conservative() {
     struct MinimalSource;
     impl KeySource for MinimalSource {
-        fn get_unit_keys(&self, _ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, Error> {
+        fn get_unit_keys(
+            &self,
+            _ctx: &dyn ResolveCtx,
+        ) -> Result<Vec<UnitKey>, crate::keysource::Error> {
             Ok(Vec::new())
         }
     }
@@ -126,9 +92,9 @@ fn disc_inputs_ctx_maps_fields() {
     let ctx = DiscInputsCtx::new(&inputs);
     assert_eq!(ctx.disc_hash(), "0xABC");
     assert!(ctx.vid().is_none(), "all-zero VID is the no-VID sentinel");
-    assert_eq!(ctx.mkb().unwrap(), &[1, 2, 3]);
-    assert_eq!(ctx.enc_title_keys().unwrap(), &[key_bytes]);
-    assert_eq!(ctx.samples(2).unwrap().len(), 2, "samples truncates to n");
+    assert_eq!(ctx.mkb(), &[1, 2, 3]);
+    assert_eq!(ctx.enc_title_keys(), &[key_bytes]);
+    assert_eq!(ctx.samples(2).len(), 2, "samples truncates to n");
     assert_eq!(ctx.unit_key_ro(), &inputs.unit_key_ro[..]);
 
     // Non-zero VID → Some(vid).
@@ -148,11 +114,11 @@ fn disc_inputs_ctx_maps_fields() {
     let keys = super::parse_enc_title_keys(&inputs);
     let samples = vec![vec![5u8; 4]];
     let b = DiscInputsCtx::borrowed(&inputs, &samples, &keys);
-    assert_eq!(b.enc_title_keys().unwrap(), ctx.enc_title_keys().unwrap());
-    assert_eq!(b.mkb().unwrap(), ctx.mkb().unwrap());
+    assert_eq!(b.enc_title_keys(), ctx.enc_title_keys());
+    assert_eq!(b.mkb(), ctx.mkb());
     assert_eq!(b.unit_key_ro(), ctx.unit_key_ro());
     assert_eq!(b.disc_hash(), ctx.disc_hash());
-    assert_eq!(b.samples(8).unwrap(), samples);
+    assert_eq!(b.samples(8), samples);
 }
 
 // The documented contract: garbage Unit_Key_RO parses to no keys, not an error.
@@ -162,7 +128,7 @@ fn malformed_unit_key_ro_yields_an_empty_key_set() {
         let mut inputs = empty_inputs();
         inputs.unit_key_ro = garbage.into();
         let ctx = DiscInputsCtx::new(&inputs);
-        assert!(ctx.enc_title_keys().unwrap().is_empty());
+        assert!(ctx.enc_title_keys().is_empty());
     }
 }
 
@@ -468,15 +434,12 @@ fn disc_inputs_ctx_parses_unit_keys_at_the_version_stride() {
         unit_key_ro: inf.into(),
         samples: Vec::new(),
     };
-    let k20 = DiscInputsCtx::new(&base).enc_title_keys().unwrap().to_vec();
+    let k20 = DiscInputsCtx::new(&base).enc_title_keys().to_vec();
     let v10_inputs = DiscInputs {
         version: AACS_MAJOR_BD,
         ..base.clone()
     };
-    let k10 = DiscInputsCtx::new(&v10_inputs)
-        .enc_title_keys()
-        .unwrap()
-        .to_vec();
+    let k10 = DiscInputsCtx::new(&v10_inputs).enc_title_keys().to_vec();
 
     assert_eq!(k20.len(), 2);
     assert_eq!(k10.len(), 2);
@@ -514,26 +477,6 @@ fn disc_inputs_debug_is_redacted() {
     assert!(dbg.contains("mkb_len: 64"), "{dbg}");
     assert!(dbg.contains("unit_key_ro_len: 48"), "{dbg}");
     assert!(dbg.contains("samples_len: 1"), "{dbg}");
-}
-
-/// `DecodeSampleSet` wraps the same on-disc ciphertext `DiscInputs` redacts; a derived
-/// `Debug` would dump it verbatim. Sentinel 0xD5 = 213, matching the `DiscInputs` test
-/// above.
-#[test]
-fn decode_sample_set_debug_is_redacted() {
-    let set = DecodeSampleSet::new(vec![vec![0xD5; 6144]; MIN_SAMPLE_UNITS])
-        .expect("MIN_SAMPLE_UNITS units is a valid set");
-    let dbg = format!("{set:?}");
-    assert!(
-        !dbg.contains("213"),
-        "DecodeSampleSet Debug leaked ciphertext (decimal 213): {dbg}"
-    );
-    assert!(
-        dbg.contains("redacted"),
-        "DecodeSampleSet Debug missing redaction marker: {dbg}"
-    );
-    // Non-secret shape stays printable for diagnostics.
-    assert!(dbg.contains("units_len: 8"), "{dbg}");
 }
 
 /// A source whose every unit is CPI-encrypted, for exercising the count cap
@@ -646,7 +589,7 @@ fn disc_inputs_ctx_parses_hddvd_vtkf_title_keys() {
     inputs.version = crate::aacs::mkb::AACS_MAJOR_BD;
     inputs.unit_key_ro = vtkf.into();
     let ctx = DiscInputsCtx::new(&inputs);
-    assert_eq!(ctx.enc_title_keys().unwrap(), &[key]);
+    assert_eq!(ctx.enc_title_keys(), &[key]);
 }
 
 // A small extent's probe windows overlap: each aligned unit must still be
@@ -1007,4 +950,36 @@ fn segments_are_bisected_per_sampled_unit() {
         steps > 0 && steps <= units * 11,
         "{steps} steps, {units} units"
     );
+}
+
+// A source passes on only the text of a failed read; the caller gets the engine's own error.
+#[test]
+fn a_failed_read_for_a_source_keeps_its_own_error() {
+    struct Dead;
+    impl crate::sector::SectorSource for Dead {
+        fn capacity_sectors(&self) -> u32 {
+            1000
+        }
+        fn read_sectors(
+            &mut self,
+            _lba: u32,
+            _count: u16,
+            _buf: &mut [u8],
+            _recovery: bool,
+        ) -> crate::error::Result<usize> {
+            Err(Error::SourceTerminated)
+        }
+    }
+    let want = crate::keys::bdplus::files(&mut Dead, 1000).err().unwrap();
+    assert_ne!(want.code(), crate::error::E_DISC_READ);
+    let inputs = empty_inputs();
+    let mut dead = Dead;
+    let ctx = DiscInputsCtx::new(&inputs).with_disc(&mut dead, 1000);
+    let told = ctx.bdplus_files().err().unwrap();
+    assert!(matches!(told, super::Error::DiscRead { .. }), "{told}");
+    assert_eq!(ctx.error_of(told).code(), want.code());
+    // What the source says itself is not replaced by an older fault.
+    let _ = ctx.bdplus_files();
+    let own = ctx.error_of(super::Error::KeydbParse);
+    assert_eq!(own.code(), crate::error::E_KEYDB_PARSE);
 }

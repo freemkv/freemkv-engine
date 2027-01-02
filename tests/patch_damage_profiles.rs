@@ -12,11 +12,11 @@ mod ticks;
 
 use disc::blank_disc;
 use fn_reader::fn_reader;
+use freemkv_engine::ScsiSense;
+use freemkv_engine::error::Error;
+use freemkv_engine::progress::PassKind;
 use freemkv_engine::test_api::{CopyOptions, PatchOptions, patch_with};
 use freemkv_engine::{Mapfile, SectorStatus};
-use libfreemkv::ScsiSense;
-use libfreemkv::error::Error;
-use libfreemkv::progress::PassKind;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
@@ -27,7 +27,7 @@ const SECTOR: u64 = 2048;
 /// Never reads, however often it is tried.
 const ALWAYS: usize = usize::MAX;
 
-const MEDIUM: (u8, u8, u8) = (libfreemkv::scsi::SENSE_KEY_MEDIUM_ERROR, 0x11, 0x00);
+const MEDIUM: (u8, u8, u8) = (freemkv_engine::scsi::SENSE_KEY_MEDIUM_ERROR, 0x11, 0x00);
 
 /// A disc that is read except for one range.
 struct Profile {
@@ -97,8 +97,8 @@ impl Profile {
                 };
                 *n -= 1;
                 return Err(Error::ScsiError {
-                    opcode: libfreemkv::scsi::SCSI_READ_10,
-                    status: libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION,
+                    opcode: freemkv_engine::scsi::SCSI_READ_10,
+                    status: freemkv_engine::scsi::SCSI_STATUS_CHECK_CONDITION,
                     sense: Some(ScsiSense {
                         sense_key,
                         asc,
@@ -304,7 +304,7 @@ fn patch_block_sectors_zero_does_not_busy_spin() {
     let iso = dir.path().join("disc.iso");
     plant(&iso, sectors, &(100..110));
 
-    let op = libfreemkv::Halt::new();
+    let op = freemkv_engine::Halt::new();
     let mut counts = Vec::new();
     let mut reader = fn_reader(sectors, |_, count, buf| {
         counts.push(count);

@@ -1,8 +1,8 @@
 //! Integration tests for the PES stream pipeline.
 
-use libfreemkv::mux::meta::M2tsMeta;
-use libfreemkv::pes::PesSink;
-use libfreemkv::*;
+use freemkv_engine::mux::meta::M2tsMeta;
+use freemkv_engine::pes::PesSink;
+use freemkv_engine::*;
 use std::io::{Cursor, Write};
 
 fn sample_disc_title() -> DiscTitle {
@@ -33,7 +33,7 @@ fn sample_disc_title() -> DiscTitle {
                 language: "eng".into(),
                 sample_rate: SampleRate::S48,
                 secondary: false,
-                purpose: libfreemkv::LabelPurpose::Normal,
+                purpose: freemkv_engine::LabelPurpose::Normal,
                 label: "English Atmos".into(),
             }),
             Stream::Audio(AudioStream {
@@ -43,7 +43,7 @@ fn sample_disc_title() -> DiscTitle {
                 language: "fra".into(),
                 sample_rate: SampleRate::S48,
                 secondary: false,
-                purpose: libfreemkv::LabelPurpose::Normal,
+                purpose: freemkv_engine::LabelPurpose::Normal,
                 label: "French".into(),
             }),
             Stream::Subtitle(SubtitleStream {
@@ -51,7 +51,7 @@ fn sample_disc_title() -> DiscTitle {
                 codec: Codec::Pgs,
                 language: "eng".into(),
                 forced: false,
-                qualifier: libfreemkv::LabelQualifier::None,
+                qualifier: freemkv_engine::LabelQualifier::None,
                 codec_data: None,
             }),
         ],
@@ -121,10 +121,10 @@ fn parse_url_m2ts_relative() {
 
 #[test]
 fn open_input_bare_path_errors() {
-    let result = libfreemkv::input(
+    let result = freemkv_engine::input(
         "Movie.mkv",
-        &libfreemkv::InputOptions::default(),
-        &libfreemkv::Ctx::default(),
+        &freemkv_engine::InputOptions::default(),
+        &freemkv_engine::Ctx::default(),
     );
     assert!(result.is_err());
     let msg = match result {
@@ -137,7 +137,7 @@ fn open_input_bare_path_errors() {
 #[test]
 fn open_output_bare_path_errors() {
     let dt = sample_disc_title();
-    let result = libfreemkv::output("Movie.mkv", &dt, None);
+    let result = freemkv_engine::output("Movie.mkv", &dt, None);
     assert!(result.is_err());
     let msg = match result {
         Err(e) => e.to_string(),
@@ -148,10 +148,10 @@ fn open_output_bare_path_errors() {
 
 #[test]
 fn open_input_m2ts_empty_path_errors() {
-    let result = libfreemkv::input(
+    let result = freemkv_engine::input(
         "m2ts://",
-        &libfreemkv::InputOptions::default(),
-        &libfreemkv::Ctx::default(),
+        &freemkv_engine::InputOptions::default(),
+        &freemkv_engine::Ctx::default(),
     );
     assert!(result.is_err());
     let msg = match result {
@@ -163,10 +163,10 @@ fn open_input_m2ts_empty_path_errors() {
 
 #[test]
 fn input_null_is_write_only() {
-    let result = libfreemkv::input(
+    let result = freemkv_engine::input(
         "null://",
-        &libfreemkv::InputOptions::default(),
-        &libfreemkv::Ctx::default(),
+        &freemkv_engine::InputOptions::default(),
+        &freemkv_engine::Ctx::default(),
     );
     assert!(result.is_err());
     let msg = match result {
@@ -179,7 +179,7 @@ fn input_null_is_write_only() {
 #[test]
 fn open_output_disc_errors() {
     let dt = sample_disc_title();
-    let result = libfreemkv::output("disc://", &dt, None);
+    let result = freemkv_engine::output("disc://", &dt, None);
     assert!(result.is_err());
     let msg = match result {
         Err(e) => e.to_string(),
@@ -190,10 +190,10 @@ fn open_output_disc_errors() {
 
 #[test]
 fn open_input_network_no_port_errors() {
-    let result = libfreemkv::input(
+    let result = freemkv_engine::input(
         "network://192.0.2.1",
-        &libfreemkv::InputOptions::default(),
-        &libfreemkv::Ctx::default(),
+        &freemkv_engine::InputOptions::default(),
+        &freemkv_engine::Ctx::default(),
     );
     assert!(result.is_err());
     let msg = match result {
@@ -258,7 +258,7 @@ fn m2ts_header_write_read() {
 
     // Write header to buffer
     let mut buf = Vec::new();
-    libfreemkv::mux::meta::write_header(&mut buf, &meta).unwrap();
+    freemkv_engine::mux::meta::write_header(&mut buf, &meta).unwrap();
 
     // Verify magic
     assert_eq!(&buf[..4], b"FMKV");
@@ -268,7 +268,7 @@ fn m2ts_header_write_read() {
 
     // Read it back
     let mut cursor = Cursor::new(&buf);
-    let read_back = libfreemkv::mux::meta::read_header(&mut cursor)
+    let read_back = freemkv_engine::mux::meta::read_header(&mut cursor)
         .unwrap()
         .unwrap();
     assert_eq!(read_back.title, "Test Movie");
@@ -303,7 +303,7 @@ fn m2ts_stream_write_read() {
 
     // Track 2 is the AC-3 audio.
     for i in 0..5u8 {
-        let frame = libfreemkv::pes::PesFrame {
+        let frame = freemkv_engine::pes::PesFrame {
             discard_padding_ns: 0,
             coding: None,
             source: None,
@@ -320,7 +320,7 @@ fn m2ts_stream_write_read() {
     // After the metadata header: BD source packets carrying every payload.
     let bytes = output.0.lock().unwrap().clone();
     let mut cursor = Cursor::new(bytes.as_slice());
-    libfreemkv::mux::meta::read_header(&mut cursor)
+    freemkv_engine::mux::meta::read_header(&mut cursor)
         .unwrap()
         .expect("metadata header");
     let ts = &bytes[cursor.position() as usize..];
@@ -343,7 +343,7 @@ fn m2ts_stream_write_read() {
 #[test]
 fn m2ts_pes_frame_roundtrip() {
     // PesFrame serialize/deserialize roundtrip
-    let frame = libfreemkv::pes::PesFrame {
+    let frame = freemkv_engine::pes::PesFrame {
         discard_padding_ns: 0,
         coding: None,
         source: None,
@@ -355,10 +355,12 @@ fn m2ts_pes_frame_roundtrip() {
     };
 
     let mut buf = Vec::new();
-    libfreemkv::pes::serialize(&frame, &mut buf).unwrap();
+    freemkv_engine::pes::serialize(&frame, &mut buf).unwrap();
 
     let mut cursor = Cursor::new(&buf);
-    let restored = libfreemkv::pes::deserialize(&mut cursor).unwrap().unwrap();
+    let restored = freemkv_engine::pes::deserialize(&mut cursor)
+        .unwrap()
+        .unwrap();
 
     assert_eq!(restored.track, frame.track);
     assert_eq!(restored.pts, frame.pts);
@@ -430,7 +432,7 @@ fn meta_codec_roundtrip() {
             language: "eng".into(),
             sample_rate: SampleRate::S48,
             secondary: false,
-            purpose: libfreemkv::LabelPurpose::Normal,
+            purpose: freemkv_engine::LabelPurpose::Normal,
             label: Default::default(),
         }));
     }
@@ -440,7 +442,7 @@ fn meta_codec_roundtrip() {
             codec,
             language: "eng".into(),
             forced: false,
-            qualifier: libfreemkv::LabelQualifier::None,
+            qualifier: freemkv_engine::LabelQualifier::None,
             codec_data: None,
         }));
     }
@@ -534,7 +536,7 @@ fn meta_all_stream_types() {
                 language: "eng".into(),
                 sample_rate: SampleRate::S48,
                 secondary: false,
-                purpose: libfreemkv::LabelPurpose::Normal,
+                purpose: freemkv_engine::LabelPurpose::Normal,
                 label: "Primary Audio".into(),
             }),
             Stream::Subtitle(SubtitleStream {
@@ -542,7 +544,7 @@ fn meta_all_stream_types() {
                 codec: Codec::Pgs,
                 language: "fra".into(),
                 forced: true,
-                qualifier: libfreemkv::LabelQualifier::None,
+                qualifier: freemkv_engine::LabelQualifier::None,
                 codec_data: None,
             }),
             Stream::Audio(AudioStream {
@@ -552,7 +554,7 @@ fn meta_all_stream_types() {
                 language: "eng".into(),
                 sample_rate: SampleRate::S48,
                 secondary: true,
-                purpose: libfreemkv::LabelPurpose::Normal,
+                purpose: freemkv_engine::LabelPurpose::Normal,
                 label: "Commentary".into(),
             }),
         ],
@@ -606,13 +608,13 @@ fn meta_all_stream_types() {
 #[test]
 fn mkvstream_write_finish() {
     let dt = sample_disc_title();
-    let writer: Box<dyn libfreemkv::mux::WriteSeek + Send> = Box::new(Cursor::new(Vec::new()));
+    let writer: Box<dyn freemkv_engine::mux::WriteSeek + Send> = Box::new(Cursor::new(Vec::new()));
     let mut stream = MkvStream::create(writer, &dt, None).unwrap();
 
     // Write some fake PES frames (they won't produce valid MKV content
     // since there is no real codec data, but it should not panic)
     for i in 0..20u8 {
-        let frame = libfreemkv::pes::PesFrame {
+        let frame = freemkv_engine::pes::PesFrame {
             discard_padding_ns: 0,
             coding: None,
             source: None,
@@ -651,7 +653,7 @@ fn mkvstream_roundtrip_bdts() {
             language: "eng".into(),
             sample_rate: SampleRate::S48,
             secondary: false,
-            purpose: libfreemkv::LabelPurpose::Normal,
+            purpose: freemkv_engine::LabelPurpose::Normal,
             label: "English".into(),
         })],
         chapters: Vec::new(),
@@ -660,12 +662,12 @@ fn mkvstream_roundtrip_bdts() {
         codec_privates: Vec::new(),
     };
 
-    let writer: Box<dyn libfreemkv::mux::WriteSeek + Send> = Box::new(Cursor::new(Vec::new()));
+    let writer: Box<dyn freemkv_engine::mux::WriteSeek + Send> = Box::new(Cursor::new(Vec::new()));
     let mut stream = MkvStream::create(writer, &dt, None).unwrap();
 
     // Write PES frames targeting the audio track
     for i in 0..10u8 {
-        let frame = libfreemkv::pes::PesFrame {
+        let frame = freemkv_engine::pes::PesFrame {
             discard_padding_ns: 0,
             coding: None,
             source: None,
@@ -758,12 +760,12 @@ fn mkvstream_e2e_h264_produces_valid_mkv() {
         }
     }
 
-    let writer: Box<dyn libfreemkv::mux::WriteSeek + Send> =
+    let writer: Box<dyn freemkv_engine::mux::WriteSeek + Send> =
         Box::new(SharedWriter(output2.clone()));
     let mut stream2 = MkvStream::create(writer, &dt, None).unwrap();
 
     // Write the ES data (SPS+PPS+IDR) as a keyframe PES frame.
-    let frame1 = libfreemkv::pes::PesFrame {
+    let frame1 = freemkv_engine::pes::PesFrame {
         discard_padding_ns: 0,
         coding: None,
         source: None,
@@ -776,7 +778,7 @@ fn mkvstream_e2e_h264_produces_valid_mkv() {
     PesSink::write(&mut stream2, &frame1).unwrap();
 
     // Write a second non-IDR frame
-    let frame2 = libfreemkv::pes::PesFrame {
+    let frame2 = freemkv_engine::pes::PesFrame {
         discard_padding_ns: 0,
         coding: None,
         source: None,

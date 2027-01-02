@@ -3,16 +3,16 @@
 //! front, into the rip's in-memory key set (keys-upfront design, KU §3.2, §4.2); no mux
 //! of it ever asks a key source.
 
+use crate::aacs::trace::ResolutionTrace;
 use crate::image_scan::ImageScan;
 use crate::keys::{
     Acquire, KeyParams, Traced, acquire, covers_scope, key_source_factory, log_status, scope_keyed,
 };
+use crate::keys::{KeyRing, KeyScope};
 use crate::multipass::SECTOR_BYTES;
 use crate::recovery::is_key_stop;
 use crate::recovery::mapfile::{DiscIdentity, Mapfile, check_identity, vid_fingerprint};
-use libfreemkv::aacs::trace::ResolutionTrace;
-use libfreemkv::keys::{KeyRing, KeyScope};
-use libfreemkv::{Error, KeySourceFactory};
+use crate::{Error, KeySourceFactory};
 use std::path::{Path, PathBuf};
 
 /// An image-level source: an ISO file or an extracted disc folder.
@@ -35,9 +35,9 @@ impl ImageSource {
 
     /// Parse an `iso://` or `dir://` URL; `None` for any other scheme.
     pub fn from_url(url: &str) -> Option<Self> {
-        match libfreemkv::parse_url(url) {
-            libfreemkv::StreamUrl::Iso { path } => Some(Self::Iso(path)),
-            libfreemkv::StreamUrl::Dir { path } => Some(Self::Dir(path)),
+        match crate::parse_url(url) {
+            crate::StreamUrl::Iso { path } => Some(Self::Iso(path)),
+            crate::StreamUrl::Dir { path } => Some(Self::Dir(path)),
             _ => None,
         }
     }
@@ -89,7 +89,7 @@ pub struct OpenImageOptions {
     /// An already-scanned disc (the drive scan) for an `iso://` image: it is NOT scanned
     /// (J14); a raw reader is opened and checked for capacity and disc hash. A `dir://`
     /// folder is always scanned, so a disc given with one is refused (E7013, caller bug).
-    pub disc: Option<libfreemkv::Disc>,
+    pub disc: Option<crate::Disc>,
     /// What the rip decrypts. `None`: with [`KeyInput::Known`], all the set was resolved over;
     /// else `Titles([0])` (the MainMovie pick with every audio kept, which is always title 0;
     /// nothing on a disc with no titles). A caller that picks another title (e.g. by audio
@@ -99,7 +99,7 @@ pub struct OpenImageOptions {
     pub vid: Option<[u8; 16]>,
     /// Stops the open (`Halted`): raised before it, no work is done (a given disc or a held
     /// set included); raised later, it stops the image scan, the resolve and its retry waits.
-    pub halt: Option<libfreemkv::Halt>,
+    pub halt: Option<crate::Halt>,
 }
 
 impl OpenImageOptions {
@@ -133,9 +133,9 @@ impl OpenImageOptions {
 pub struct OpenedImage {
     pub source: ImageSource,
     /// The disc: the image's scan, or the caller's scan (`prescanned`).
-    pub disc: libfreemkv::Disc,
+    pub disc: crate::Disc,
     /// A raw reader over the image (still open; e.g. for a whole-image copy).
-    pub reader: Box<dyn libfreemkv::SectorSource>,
+    pub reader: Box<dyn crate::SectorSource>,
     /// The rip's up-front key set: memory only, never written (KU §2.1).
     pub keys: KeyRing,
     /// The sources, kept only for the one key top-up before the first output byte, of
@@ -161,9 +161,9 @@ impl OpenedImage {
     pub(crate) fn input_options(
         &self,
         idx: usize,
-        selection: libfreemkv::StreamSelection,
-    ) -> libfreemkv::InputOptions {
-        libfreemkv::InputOptions {
+        selection: crate::StreamSelection,
+    ) -> crate::InputOptions {
+        crate::InputOptions {
             title_index: Some(idx),
             selection,
             keys: Some(self.keys.clone()),
@@ -177,23 +177,21 @@ impl OpenedImage {
 /// loose clip; `halt` stops the open.
 pub fn stream_info(
     url: &str,
-    keys: Option<libfreemkv::keys::KeyRing>,
-    halt: &libfreemkv::Halt,
-) -> crate::Result<libfreemkv::DiscTitle> {
-    let opts = libfreemkv::InputOptions {
+    keys: Option<crate::keys::KeyRing>,
+    halt: &crate::Halt,
+) -> crate::Result<crate::DiscTitle> {
+    let opts = crate::InputOptions {
         keys,
         ..Default::default()
     };
-    let ctx = libfreemkv::Ctx::new(halt.clone());
-    let stream = libfreemkv::input(url, &opts, &ctx)?;
+    let ctx = crate::Ctx::new(halt.clone());
+    let stream = crate::input(url, &opts, &ctx)?;
     Ok(stream.info().clone())
 }
 
 /// Keyless scan of an image. Every front-end scans with the default
-/// [`libfreemkv::ScanOptions`]: an image has no drive to hand credentials to.
-pub fn scan_image(
-    src: &ImageSource,
-) -> crate::Result<(libfreemkv::Disc, Box<dyn libfreemkv::SectorSource>)> {
+/// [`crate::ScanOptions`]: an image has no drive to hand credentials to.
+pub fn scan_image(src: &ImageSource) -> crate::Result<(crate::Disc, Box<dyn crate::SectorSource>)> {
     scan_image_halted(src, None)
 }
 
@@ -201,26 +199,26 @@ pub fn scan_image(
 // ends it `Halted`, whatever error the stopped scan returned (Stop wins).
 pub(crate) fn scan_image_halted(
     src: &ImageSource,
-    halt: Option<&libfreemkv::Halt>,
-) -> crate::Result<(libfreemkv::Disc, Box<dyn libfreemkv::SectorSource>)> {
-    halt.map_or(Ok(()), libfreemkv::Halt::check)?;
+    halt: Option<&crate::Halt>,
+) -> crate::Result<(crate::Disc, Box<dyn crate::SectorSource>)> {
+    halt.map_or(Ok(()), crate::Halt::check)?;
     #[cfg(test)]
     scan_hook::fire(scan_hook::At::Start);
-    let opts = libfreemkv::ScanOptions {
+    let opts = crate::ScanOptions {
         halt: halt.cloned(),
         ..Default::default()
     };
     let scanned = match src {
-        ImageSource::Iso(p) => libfreemkv::scan_iso(p, opts),
-        ImageSource::Dir(p) => libfreemkv::scan_dir(p, opts),
+        ImageSource::Iso(p) => crate::scan_iso(p, opts),
+        ImageSource::Dir(p) => crate::scan_dir(p, opts),
     }
-    .map_err(|e| match halt.is_some_and(libfreemkv::Halt::is_cancelled) {
+    .map_err(|e| match halt.is_some_and(crate::Halt::is_cancelled) {
         true => Error::Halted,
         false => e,
     })?;
     #[cfg(test)]
     scan_hook::fire(scan_hook::At::Done);
-    halt.map_or(Ok(()), libfreemkv::Halt::check)?;
+    halt.map_or(Ok(()), crate::Halt::check)?;
     Ok(scanned)
 }
 
@@ -317,14 +315,14 @@ pub(crate) fn probe_image(src: &ImageSource, opts: OpenImageOptions) -> crate::R
 pub(crate) struct Probed {
     source: ImageSource,
     sidecar: Option<Mapfile>,
-    disc: libfreemkv::Disc,
-    reader: Box<dyn libfreemkv::SectorSource>,
+    disc: crate::Disc,
+    reader: Box<dyn crate::SectorSource>,
     prescanned: bool,
     keys: KeyInput,
     scope: Option<KeyScope>,
     vid: Option<[u8; 16]>,
     vid_in_hand: Option<[u8; 32]>,
-    halt: Option<libfreemkv::Halt>,
+    halt: Option<crate::Halt>,
 }
 
 impl Probed {
@@ -334,7 +332,7 @@ impl Probed {
     }
 
     /// The disc the open scanned (or was given).
-    pub(crate) fn disc(&self) -> &libfreemkv::Disc {
+    pub(crate) fn disc(&self) -> &crate::Disc {
         &self.disc
     }
 
@@ -364,7 +362,7 @@ fn probe(
     // All zeros is no VID, and would hide the one the disc or the seed holds.
     let vid = vid.filter(|v| *v != [0u8; 16]);
     // One rule whether the disc is scanned here or given: a raised halt does no open work.
-    halt.as_ref().map_or(Ok(()), libfreemkv::Halt::check)?;
+    halt.as_ref().map_or(Ok(()), crate::Halt::check)?;
     let sidecar = load_sidecar(src)?;
     let ((disc, reader), prescanned) = match disc {
         Some(_) if matches!(src, ImageSource::Dir(_)) => {
@@ -416,9 +414,9 @@ fn probe(
 
 // A set for an FMTS disc without forensic keys: its segment table may not have read at the
 // drive, and the image may hold it.
-fn forensic_unseen(disc: &libfreemkv::Disc, set: &KeyRing) -> bool {
-    disc.format == libfreemkv::DiscFormat::Fmts
-        && set.status().forensic == libfreemkv::keys::ForensicState::None
+fn forensic_unseen(disc: &crate::Disc, set: &KeyRing) -> bool {
+    disc.format == crate::DiscFormat::Fmts
+        && set.status().forensic == crate::keys::ForensicState::None
 }
 
 fn key(probed: Probed, walk: &std::sync::Mutex<ResolutionTrace>) -> crate::Result<OpenedImage> {
@@ -473,7 +471,7 @@ fn key(probed: Probed, walk: &std::sync::Mutex<ResolutionTrace>) -> crate::Resul
                 Ok(r) => r
                     .keys
                     .forensic_pending()
-                    .then_some(libfreemkv::error::E_FMTS_KEY_MISSING),
+                    .then_some(crate::error::E_FMTS_KEY_MISSING),
                 Err((Error::Halted, _)) => None,
                 Err((e, _)) => Some(e.code()),
             };
@@ -578,7 +576,7 @@ impl Remembered {
     // The refusal again, by code: the key service, E7034, the keydb (E8xxx) and the other
     // key refusals; any other kept as an I/O error carrying its `E<code>: <data>` text.
     fn rebuild(&self) -> Error {
-        use libfreemkv::error as c;
+        use crate::error as c;
         if let Some((kind, errno)) = self.io {
             let os = errno.map_or_else(
                 || std::io::Error::from(kind),
@@ -622,7 +620,7 @@ impl OpenedImage {
     pub(crate) fn keys_for(
         &self,
         titles: &[usize],
-        halt: Option<&libfreemkv::Halt>,
+        halt: Option<&crate::Halt>,
     ) -> crate::Result<KeyRing> {
         let mut held = self.top_up.lock().unwrap_or_else(|e| e.into_inner());
         if scope_keyed(&held.keys, &self.disc, &KeyScope::Titles(titles.to_vec())) {
@@ -692,7 +690,7 @@ impl OpenedImage {
     // states a file image cannot produce, e.g. forensic keys left Pending at the drive).
     pub(crate) fn for_test(
         iso: &Path,
-        disc: libfreemkv::Disc,
+        disc: crate::Disc,
         keys: KeyRing,
         sources: Option<KeySourceFactory>,
         titles: Vec<usize>,
@@ -713,10 +711,10 @@ impl OpenedImage {
 }
 
 // A raw reader over the image, for a caller-scanned disc (no scan).
-pub(crate) fn raw_reader(src: &ImageSource) -> crate::Result<Box<dyn libfreemkv::SectorSource>> {
+pub(crate) fn raw_reader(src: &ImageSource) -> crate::Result<Box<dyn crate::SectorSource>> {
     Ok(match src {
-        ImageSource::Iso(p) => Box::new(libfreemkv::FileSectorSource::open(p)?),
-        ImageSource::Dir(p) => Box::new(libfreemkv::DirImage::open(p)?),
+        ImageSource::Iso(p) => Box::new(crate::FileSectorSource::open(p)?),
+        ImageSource::Dir(p) => Box::new(crate::DirImage::open(p)?),
     })
 }
 
@@ -724,12 +722,12 @@ pub(crate) fn raw_reader(src: &ImageSource) -> crate::Result<Box<dyn libfreemkv:
 // a key file in the image. A key file the sidecar marks unread is left to the §4.4 identity,
 // if the sidecar identifies the disc; else refused.
 fn check_prescanned(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &crate::Disc,
+    reader: &mut dyn crate::SectorSource,
     sidecar: Option<&Mapfile>,
     vid_in_hand: Option<[u8; 32]>,
     proven: &[[u8; 8]],
-    halt: Option<&libfreemkv::Halt>,
+    halt: Option<&crate::Halt>,
 ) -> crate::Result<()> {
     let have = reader.capacity_sectors();
     if have < disc.capacity_sectors {
@@ -738,26 +736,26 @@ fn check_prescanned(
             want: disc.capacity_sectors as u64 * SECTOR_BYTES,
         });
     }
-    let norm = |h: &str| libfreemkv::hex::strip_hex_prefix(h).to_ascii_lowercase();
+    let norm = |h: &str| crate::hex::strip_hex_prefix(h).to_ascii_lowercase();
     // The AACS disc hash: a disc with no AACS state (DVD, clear BD) has none, and is not
     // compared on a key file it does not have.
     let disc_hash = disc.intrinsic_id().map(norm);
     // One UDF parse serves both reads. An OS error reading the image is that error, never
     // "a different disc"; a key file the image does not hold (or zeroed metadata) is.
-    let fs = not_os_error(libfreemkv::read_filesystem(reader))?;
+    let fs = not_os_error(crate::read_filesystem(reader))?;
     let unread = key_file_unread(sidecar, fs.as_ref(), reader)?;
     // Any key file with the scan's hash is this disc's: which one it hashed depends on the
     // disc (an HD DVD's playlist, an unreadable primary).
     let (mut checked, mut named) = (false, false);
     if let (Some(fs), Some(want)) = (&fs, &disc_hash) {
         for path in key_files(fs) {
-            halt.map_or(Ok(()), libfreemkv::Halt::check)?;
+            halt.map_or(Ok(()), crate::Halt::check)?;
             let Some(data) = not_os_error(fs.read_file(reader, &path))? else {
                 continue;
             };
             checked = true;
-            let hash = libfreemkv::aacs::inf::disc_hash(&data);
-            if norm(&libfreemkv::aacs::inf::disc_hash_hex(&hash)) == *want {
+            let hash = crate::aacs::inf::disc_hash(&data);
+            if norm(&crate::aacs::inf::disc_hash_hex(&hash)) == *want {
                 named = true;
                 break;
             }
@@ -792,8 +790,8 @@ fn identifies(map: &Mapfile, vid_in_hand: Option<[u8; 32]>, proven: &[[u8; 8]]) 
 
 // Every file the scan may have hashed: the BD/UHD key file and its copies, in `AACS` or the
 // `SCAA` a decrypted image has instead, then an HD DVD's `VTKF*.AACS` in any root folder.
-fn key_files(fs: &libfreemkv::UdfFs) -> Vec<String> {
-    use libfreemkv::aacs as a;
+fn key_files(fs: &crate::UdfFs) -> Vec<String> {
+    use crate::aacs as a;
     let fixed = [
         a::PATH_UNIT_KEY_RO,
         a::PATH_UNIT_KEY_RO_DECRYPTED,
@@ -830,8 +828,8 @@ fn not_os_error<T>(r: Result<T, impl Into<Error>>) -> crate::Result<Option<T>> {
 // first BD/UHD key file present, or any `VTKF`. If the UDF locates none, any sector so marked.
 fn key_file_unread(
     map: Option<&Mapfile>,
-    fs: Option<&libfreemkv::UdfFs>,
-    reader: &mut dyn libfreemkv::SectorSource,
+    fs: Option<&crate::UdfFs>,
+    reader: &mut dyn crate::SectorSource,
 ) -> crate::Result<bool> {
     use crate::SectorStatus as S;
     let Some(map) = map else {
@@ -881,7 +879,7 @@ pub(crate) fn sidecar_error(e: std::io::Error) -> Error {
 
 // The fingerprint of the VID in hand: the caller's, the scanned disc's, else the seed's.
 fn in_hand_vid_fingerprint(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     vid: Option<[u8; 16]>,
     seed: Option<&KeyRing>,
 ) -> Option<[u8; 32]> {
@@ -900,7 +898,7 @@ fn identity_ok(map: &Mapfile, identity: &DiscIdentity) -> crate::Result<()> {
 // What a `Known` set opens for when the caller names no scope: all it was resolved over, as no
 // request can add to it. One without AACS keys "covers" everything, and one may cover no title:
 // both get the default, which `known` then judges.
-fn held_scope(disc: &libfreemkv::Disc, set: &KeyRing) -> KeyScope {
+fn held_scope(disc: &crate::Disc, set: &KeyRing) -> KeyScope {
     if set.is_aacs() {
         if set.covers(&KeyScope::WholeDisc) {
             return KeyScope::WholeDisc;
@@ -916,21 +914,21 @@ fn held_scope(disc: &libfreemkv::Disc, set: &KeyRing) -> KeyScope {
 }
 
 // KU §3.2 `Known`: the set as-is; what it does not cover refuses, with no request.
-fn known(disc: &libfreemkv::Disc, set: KeyRing, scope: &KeyScope) -> crate::Result<KeyRing> {
+fn known(disc: &crate::Disc, set: KeyRing, scope: &KeyScope) -> crate::Result<KeyRing> {
     if !set.is_for(&disc.media_id()) {
         tracing::error!(target: "freemkv::keys", "a Known key set for another disc (caller bug)");
         return Err(Error::DecryptFailed);
     }
     if !scope_keyed(&set, disc, scope) {
         return Err(Error::NoDiscKey {
-            disc_hash: disc.intrinsic_id().map_or_else(String::new, |h| {
-                libfreemkv::hex::strip_hex_prefix(h).to_string()
-            }),
+            disc_hash: disc
+                .intrinsic_id()
+                .map_or_else(String::new, |h| crate::hex::strip_hex_prefix(h).to_string()),
         });
     }
     // As preflight and the readers judge it: only content in the forensic clip needs those keys.
     if set.forensic_pending() {
-        libfreemkv::keys::check_decryptable(disc, false, Some(&set), scope)?;
+        crate::keys::check_decryptable(disc, false, Some(&set), scope)?;
     }
     Ok(set)
 }
@@ -948,7 +946,7 @@ pub(crate) fn vid_needs_disc(
     if is_key_stop(&e) && vid_in_hand.is_none() && disc_has_vid && vid_would_help {
         tracing::info!(
             target: "freemkv::keys",
-            code = libfreemkv::error::E_AACS_VID_NEEDS_DISC,
+            code = crate::error::E_AACS_VID_NEEDS_DISC,
             "keys need the disc's Volume ID: insert the disc (its scan only)"
         );
         return Error::AacsVidNeedsDisc;
@@ -956,16 +954,9 @@ pub(crate) fn vid_needs_disc(
     e
 }
 
-/// The numeric code of a libfreemkv error that went through `io::Error`, or
-/// `None` when it carries none (an OS error, a front-end's own message).
-/// [`libfreemkv::error_code`], re-exported so a front-end needs only the engine.
-pub fn error_code(e: &std::io::Error) -> Option<u16> {
-    libfreemkv::error_code(e)
-}
-
-/// Split a libfreemkv error's display form, `E<code>` or `E<code>: <data>`,
-/// into the code and its (trimmed) data. The code reads as [`error_code`]
-/// reads it: one wider than `u16` is no libfreemkv code (`None`).
+/// Split an error's display form, `E<code>` or `E<code>: <data>`,
+/// into the code and its (trimmed) data. The code reads as [`error_code`](crate::error_code)
+/// reads it: one wider than `u16` is no error code (`None`).
 pub fn parse_error_code(s: &str) -> Option<(u16, &str)> {
     let rest = s.strip_prefix('E')?;
     let end = rest

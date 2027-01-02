@@ -282,7 +282,7 @@ fn shaped(
 
 // One request; a failure's cause is kept on `client` for [`Client::problem`].
 fn fetch_url_checked(url: &str, query: &str, client: &Client) -> Fetched {
-    let query = crate::mux::log_safe(query);
+    let query = crate::rip_titles::log_safe(query);
     let failed = |problem, failure| {
         client.problem.set(Some(problem));
         Err(failure)

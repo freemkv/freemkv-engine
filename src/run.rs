@@ -1,14 +1,14 @@
 //! What every run shares: the watcher that turns [`Sink::should_cancel`] into a halt, and
-//! [`ProgressBridge`], which adapts libfreemkv's `Event::Pass` progress to the [`Sink`].
+//! [`ProgressBridge`], which adapts the library part's `Event::Pass` progress to the [`Sink`].
 
+use crate::progress::PassKind;
 use crate::recovery::CopyResult;
 use crate::sink::{Progress, Sink};
-use libfreemkv::progress::PassKind;
 
-/// The run context the engine hands every libfreemkv stage: the op's `halt`, no events yet,
+/// The run context the engine hands every stage: the op's `halt`, no events yet,
 /// and the developer diagnostics read once from the environment.
-pub(crate) fn ctx(halt: &libfreemkv::Halt) -> libfreemkv::Ctx {
-    libfreemkv::Ctx::new(halt.clone()).with_diag(libfreemkv::Diag::from_env())
+pub(crate) fn ctx(halt: &crate::Halt) -> crate::Ctx {
+    crate::Ctx::new(halt.clone()).with_diag(crate::Diag::from_env())
 }
 
 /// Stack for the engine's small helper threads (cancel pollers, remux workers): they run a
@@ -102,7 +102,7 @@ pub(crate) fn with_cancel_watcher<T>(
     )
 }
 
-// Bridges libfreemkv's `Event::Pass` progress onto the engine `Sink`, translating each
+// Bridges the library part's `Event::Pass` progress onto the engine `Sink`, translating each
 // tick (a Stop comes through the run's halt, which polls `should_cancel()`). `pub(crate)`
 // so the recovery reuses the same speed/ETA derivation.
 pub(crate) struct ProgressBridge<'a> {
@@ -124,9 +124,9 @@ impl<'a> ProgressBridge<'a> {
     }
 }
 
-impl libfreemkv::Events for ProgressBridge<'_> {
-    fn event(&self, e: &libfreemkv::Event<'_>) {
-        if let libfreemkv::Event::Pass(p) = e {
+impl crate::Events for ProgressBridge<'_> {
+    fn event(&self, e: &crate::event::Event<'_>) {
+        if let crate::event::Event::Pass(p) = e {
             self.sink.event(&crate::sink::Event::Pass(p));
             self.report_at(std::time::Instant::now(), p);
         }
@@ -135,7 +135,7 @@ impl libfreemkv::Events for ProgressBridge<'_> {
 
 impl ProgressBridge<'_> {
     // One pass tick at an injected `now`, so the speed derivation is testable.
-    fn report_at(&self, now: std::time::Instant, p: &libfreemkv::progress::PassProgress) {
+    fn report_at(&self, now: std::time::Instant, p: &crate::progress::PassProgress) {
         // Borrowed, not allocated: this runs on every pass tick (about 4 a second).
         let pass: std::borrow::Cow<'static, str> = std::borrow::Cow::Borrowed(match p.kind {
             PassKind::Sweep => "sweep",
@@ -178,15 +178,15 @@ impl ProgressBridge<'_> {
 // and the sink is borrowed, so a scoped watcher carries the ticks across.
 pub(crate) fn with_pass_events<T>(
     sink: &dyn Sink,
-    events: Option<std::sync::Arc<dyn libfreemkv::Events>>,
-    halt: &libfreemkv::Halt,
-    f: impl FnOnce(&libfreemkv::Ctx) -> T,
+    events: Option<std::sync::Arc<dyn crate::Events>>,
+    halt: &crate::Halt,
+    f: impl FnOnce(&crate::Ctx) -> T,
 ) -> T {
-    use libfreemkv::Events as _;
+    use crate::Events as _;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    let latest = Arc::new(Mutex::new(None::<libfreemkv::progress::PassProgress>));
+    let latest = Arc::new(Mutex::new(None::<crate::progress::PassProgress>));
     let done = AtomicBool::new(false);
     std::thread::scope(|s| {
         let newest = latest.clone();
@@ -199,7 +199,7 @@ pub(crate) fn with_pass_events<T>(
                 let finished = over.load(Ordering::Acquire);
                 let tick = newest.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(p) = tick {
-                    bridge.event(&libfreemkv::Event::Pass(&p));
+                    bridge.event(&crate::event::Event::Pass(&p));
                 }
                 if finished {
                     break;
@@ -209,11 +209,11 @@ pub(crate) fn with_pass_events<T>(
         });
         let _wake = WakeOnDrop(watcher.thread().clone());
         let _signal_done = SignalDone(&done);
-        let ctx = ctx(halt).with_events(Arc::new(move |e: &libfreemkv::Event<'_>| {
+        let ctx = ctx(halt).with_events(Arc::new(move |e: &crate::event::Event<'_>| {
             if let Some(own) = &events {
                 own.event(e);
             }
-            if let libfreemkv::Event::Pass(p) = *e {
+            if let crate::event::Event::Pass(p) = *e {
                 *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
             }
         }));

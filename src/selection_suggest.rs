@@ -29,7 +29,7 @@ pub struct Suggestion {
 // A new cluster starts where the next title runs more than 15% longer than the previous one.
 const CLUSTER_GAP_PERCENT: f64 = 115.0;
 
-// With more candidates than libfreemkv partitions, or more steps than this, no suggestion is
+// With more candidates than the selection partitions, or more steps than this, no suggestion is
 // made, and the operator picks.
 const MAX_CANDIDATES: usize = 4096;
 const MAX_SPAN_STEPS: usize = 1 << 30;

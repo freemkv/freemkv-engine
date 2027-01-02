@@ -1,6 +1,6 @@
 use super::*;
+use crate::error::{Error, Result};
 use crate::test_fixtures::{Answer, Calls, K1, bd_image_sized, dead_bus, fn_reader, resolve};
-use libfreemkv::error::{Error, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -57,10 +57,10 @@ impl FakeDisc {
         if self.wedge.contains(&l) {
             // The BU40N's fast-fail: ILLEGAL REQUEST 0x05/0x24, no bus fault.
             return Err(Error::ScsiError {
-                opcode: libfreemkv::scsi::SCSI_READ_10,
+                opcode: crate::scsi::SCSI_READ_10,
                 status: 0x02,
-                sense: Some(libfreemkv::scsi::ScsiSense {
-                    sense_key: libfreemkv::scsi::SENSE_KEY_ILLEGAL_REQUEST,
+                sense: Some(crate::scsi::ScsiSense {
+                    sense_key: crate::scsi::SENSE_KEY_ILLEGAL_REQUEST,
                     asc: 0x24,
                     ascq: 0x00,
                 }),
@@ -944,7 +944,7 @@ fn on_units(
     dead: &[u32],
 ) -> (u64, Vec<u32>) {
     let fx = bd_image_sized(&[(Some(K1), 40)], 1);
-    let scope = libfreemkv::keys::KeyScope::WholeDisc;
+    let scope = crate::keys::KeyScope::WholeDisc;
     let keys = [(Answer::Keydb, &[K1][..])];
     let keys = resolve(&fx, scope, &keys, &Calls::default()).unwrap();
     let (s, _) = fx.clip(0);

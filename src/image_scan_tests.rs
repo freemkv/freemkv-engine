@@ -1,7 +1,7 @@
 use super::*;
 use crate::image::scan_hook;
+use crate::keys::KeyScope;
 use crate::test_fixtures::{Answer, Calls, Fx, K1, K2, bd_image, clear_folder, factory};
-use libfreemkv::keys::KeyScope;
 use std::path::Path;
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ fn image(fx: &Fx, dir: &Path) -> (std::path::PathBuf, ImageSource) {
     (iso.clone(), ImageSource::Iso(iso))
 }
 
-fn extents(disc: &libfreemkv::Disc) -> Vec<Vec<(u32, u32)>> {
+fn extents(disc: &crate::Disc) -> Vec<Vec<(u32, u32)>> {
     (disc.titles.iter())
         .map(|t| {
             let sectors = t.extents.iter().map(|e| (e.start_lba, e.sector_count));
@@ -127,7 +127,7 @@ fn a_scan_of_a_file_just_written_is_not_used_again() {
 // not.
 #[test]
 fn a_scan_that_met_a_read_error_is_not_used_again() {
-    use libfreemkv::Error;
+    use crate::Error;
     let fx = bd_image(&[Some(K1)], 1);
     let dir = tempfile::tempdir().unwrap();
     let (_, src) = image(&fx, dir.path());

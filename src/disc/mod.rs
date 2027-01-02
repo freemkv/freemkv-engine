@@ -40,8 +40,7 @@ mod locate;
 use locate::{byte_offset_in_title, range_chapter};
 pub use locate::{bytes_bad_in_title, chapter_at_offset, locate_ranges};
 mod mapfile_path;
-#[cfg(test)]
-use mapfile_path::mapfile_path_for;
+pub use mapfile_path::mapfile_path_for;
 mod mount;
 pub(crate) mod pgs_forced_probe;
 mod prefetch;
@@ -263,7 +262,7 @@ pub struct DriveCredentials {
 
 /// Options for disc scanning.
 ///
-/// libfreemkv is lookup-free — it resolves no keys. The caller resolves a key
+/// The scan is lookup-free — it resolves no keys. The caller resolves a key
 /// out-of-band through [`KeyRing::acquire`](crate::keys::KeyRing::acquire). The
 /// only scan input is the optional drive credentials for the live-drive
 /// authenticated handshake.
@@ -276,7 +275,7 @@ pub struct ScanOptions {
     /// Certificates are never compiled into the library.
     pub credentials: Option<DriveCredentials>,
     /// The application's key sources, asked in order for a host certificate (via
-    /// [`crate::KeySource::host_certs_with_halt`]). Each is asked only when the drive needs a
+    /// [`crate::KeySource::host_certs`]). Each is asked only when the drive needs a
     /// certificate and the sources before it did not open it, and each gives one: the best of
     /// its valid ones. Empty by default. The scan resolves no keys from them; that stays with
     /// `KeyRing::acquire`.

@@ -1,4 +1,4 @@
-//! Validate a [`Job`] against a scanned [`libfreemkv::Disc`] WITHOUT executing it.
+//! Validate a [`Job`] against a scanned [`crate::Disc`] WITHOUT executing it.
 //!
 //! The desktop UI asks it on every selection change, to grey out Start and say why; the CLI
 //! before it touches a drive. It has no side effects: no drive open, no file creation, no
@@ -79,7 +79,7 @@ impl Reason {
 /// the selection resolves, every language tag names a language and some selected title carries
 /// each class asked for; and, unless `raw`, the keys cover what the run decrypts. Not checked:
 /// a raw `dir://` job, which the run refuses (`DirRawRejected`).
-pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
+pub fn preflight(disc: &crate::Disc, job: &Job) -> Preflight {
     let mut reasons = Vec::new();
 
     if disc.titles.is_empty() {
@@ -165,16 +165,16 @@ pub fn preflight(disc: &libfreemkv::Disc, job: &Job) -> Preflight {
     // Decrypt gate: the run's own (KU §3.5), over what the rip decrypts: its titles, or the
     // whole disc for an image, a folder or a drive read test.
     let scope = match titles_out {
-        true => libfreemkv::keys::KeyScope::Titles(resolved),
-        false => libfreemkv::keys::KeyScope::WholeDisc,
+        true => crate::keys::KeyScope::Titles(resolved),
+        false => crate::keys::KeyScope::WholeDisc,
     };
     // Coverage is asked first: the gate logs an uncovered scope as a caller bug.
     let covered = job
         .keys
         .as_ref()
         .is_none_or(|set| crate::keys::covers_scope(set, disc, &scope));
-    let keyed = covered
-        && libfreemkv::keys::check_decryptable(disc, job.raw, job.keys.as_ref(), &scope).is_ok();
+    let keyed =
+        covered && crate::keys::check_decryptable(disc, job.raw, job.keys.as_ref(), &scope).is_ok();
     if disc.encrypted && !job.raw && !keyed {
         reasons.push(Reason::new("encrypted-no-key"));
     }

@@ -11,11 +11,11 @@
 mod disc;
 
 use disc::blank_disc;
+use freemkv_engine::Disc;
+use freemkv_engine::error::{E_BUS_STREAM_UNMAPPED, Error, Result};
+use freemkv_engine::sector::bus_removal::UnmappedStreamFile;
 use freemkv_engine::test_api::{CopyOptions, PatchOptions, SweepOptions};
 use freemkv_engine::{Mapfile, SectorStatus};
-use libfreemkv::Disc;
-use libfreemkv::error::{E_BUS_STREAM_UNMAPPED, Error, Result};
-use libfreemkv::sector::bus_removal::UnmappedStreamFile;
 
 const SECTOR: usize = 2048;
 const CAPACITY: u32 = 64;
@@ -27,7 +27,7 @@ struct Reader {
     unmapped: Vec<UnmappedStreamFile>,
 }
 
-impl libfreemkv::sector::SectorSource for Reader {
+impl freemkv_engine::sector::SectorSource for Reader {
     fn capacity_sectors(&self) -> u32 {
         CAPACITY
     }

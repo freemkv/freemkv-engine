@@ -2,7 +2,7 @@
 //!
 //! Architecture rule: ONE progress signal type. Every long-running
 //! pipeline operation (`freemkv_engine::recovery::{copy, patch}`, extract) emits the
-//! same [`PassProgress`] shape as [`Event::Pass`](crate::Event::Pass) through the run's
+//! same [`PassProgress`] shape as [`Event::Pass`](crate::event::Event::Pass) through the run's
 //! [`Ctx`](crate::Ctx). Consumers compute their own single derived view from these fields
 //! and never reach into per-pass internals.
 

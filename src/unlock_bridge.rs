@@ -15,7 +15,7 @@ pub fn init_drive(drive: &mut crate::Drive) -> crate::Result<()> {
     Ok(drive.init(&mut run_features)?)
 }
 
-/// Map libfreemkv's drive identity to the unlock contract's `DriveId`.
+/// Map a drive's identity to the unlock contract's `DriveId`.
 fn to_fu_drive_id(drive_id: &crate::DriveId) -> fu::DriveId {
     fu::DriveId {
         vendor_id: drive_id.vendor_id.clone(),

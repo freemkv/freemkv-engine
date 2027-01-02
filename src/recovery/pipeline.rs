@@ -2,7 +2,7 @@
 //! send and teardown, and the durable image writes.
 
 use crate::engine_halt::EngineHalt;
-use libfreemkv::error::{Error, Result};
+use crate::error::{Error, Result};
 
 #[cfg(test)]
 use super::TEARDOWN_ERROR;
@@ -17,9 +17,9 @@ const SWEEP_QUEUE_BYTES: usize = 8 << 20;
 pub(super) const FILL_ITEM_BYTES: u64 = 64 << 20;
 
 // Sweep queue depth for batches of `batch_bytes`: about `SWEEP_QUEUE_BYTES`, never below
-// libfreemkv's default depth nor above 128 items.
+// the pipeline's default depth nor above 128 items.
 pub(crate) fn sweep_queue_depth(batch_bytes: usize) -> usize {
-    let floor = libfreemkv::io::DEFAULT_PIPELINE_DEPTH;
+    let floor = crate::io::DEFAULT_PIPELINE_DEPTH;
     (SWEEP_QUEUE_BYTES / batch_bytes.max(1)).clamp(floor, 128.max(floor))
 }
 
@@ -76,7 +76,7 @@ impl BufReturn {
 // Deadline for ONE producer→consumer handoff (T9): re-armed per send, so already stall-shaped.
 // Reuses `JOIN_TIMEOUT_SECS`, since ST-L2 `finish_with_halt`'s 600 s no-progress window (T7).
 const SEND_DEADLINE: std::time::Duration =
-    std::time::Duration::from_secs(libfreemkv::io::pipeline::JOIN_TIMEOUT_SECS);
+    std::time::Duration::from_secs(crate::io::pipeline::JOIN_TIMEOUT_SECS);
 
 // Why a send failed: Stop pressed vs. consumer died vs. consumer alive but stalled past
 // `SEND_DEADLINE`. `send_with_halt` collapses all three into `Err(item)`
@@ -120,18 +120,18 @@ impl SendStall {
 // Halt-aware, deadline-bounded `pipe.send(item)`, which alone would block forever on a
 // stalled-but-alive consumer.
 pub(crate) fn send_bounded<I: Send + 'static, R: Send + 'static>(
-    pipe: &libfreemkv::io::pipeline::Pipeline<I, R>,
+    pipe: &crate::io::pipeline::Pipeline<I, R>,
     item: I,
-    halt: &libfreemkv::halt::Halt,
+    halt: &crate::halt::Halt,
 ) -> std::result::Result<(), SendStall> {
     send_bounded_within(pipe, item, halt, SEND_DEADLINE)
 }
 
 /// [`send_bounded`] with the deadline as a parameter, for tests.
 pub(super) fn send_bounded_within<I: Send + 'static, R: Send + 'static>(
-    pipe: &libfreemkv::io::pipeline::Pipeline<I, R>,
+    pipe: &crate::io::pipeline::Pipeline<I, R>,
     item: I,
-    halt: &libfreemkv::halt::Halt,
+    halt: &crate::halt::Halt,
     deadline: std::time::Duration,
 ) -> std::result::Result<(), SendStall> {
     // A failed consumer drains and discards, so the fast path below would accept every item
@@ -157,7 +157,7 @@ pub(super) fn send_bounded_within<I: Send + 'static, R: Send + 'static>(
             }
             // Not halted: item came back for disconnect/deadline/fatal-apply. One probe
             // separates them; `Ok` stays a success even if apply failed (finish() surfaces
-            // the real error). Uses `is_disconnected()`: libfreemkv doesn't re-export the type.
+            // the real error). Uses `is_disconnected()`: the type has no name here.
             match pipe.try_send(item) {
                 Ok(()) => Ok(()),
                 Err(e) if e.is_disconnected() => Err(SendStall::ConsumerGone),
@@ -205,15 +205,15 @@ fn image_write_failed(map: &mapfile::Mapfile, e: std::io::Error) -> Error {
 }
 
 /// The image a sweep or patch consumer writes: positioned writes plus a durable sync.
-/// Production uses [`libfreemkv::io::WritebackFile`]; tests and benches use mocks.
+/// Production uses [`crate::io::WritebackFile`]; tests and benches use mocks.
 pub(crate) trait ImageFile: std::io::Write + std::io::Seek + Send + 'static {
     /// Make every byte written so far durable (drain, then fsync).
     fn sync_all(&mut self) -> std::io::Result<()>;
 }
 
-impl ImageFile for libfreemkv::io::WritebackFile {
+impl ImageFile for crate::io::WritebackFile {
     fn sync_all(&mut self) -> std::io::Result<()> {
-        libfreemkv::io::WritebackFile::sync_all(self)
+        crate::io::WritebackFile::sync_all(self)
     }
 }
 
@@ -322,8 +322,8 @@ impl<F: ImageFile> ImageOut<F> {
 // Halt-aware teardown, join-side sibling of `send_bounded`: a wedged-but-alive consumer gets a
 // grace spin, then is abandoned, instead of blocking `finish` forever.
 pub(crate) fn finish_bounded<I: Send + 'static, R: Send + 'static>(
-    pipe: libfreemkv::io::pipeline::Pipeline<I, R>,
-    halt: &libfreemkv::halt::Halt,
+    pipe: crate::io::pipeline::Pipeline<I, R>,
+    halt: &crate::halt::Halt,
 ) -> Result<R> {
     #[cfg(test)]
     if let Some(e) = TEARDOWN_ERROR.get() {
@@ -338,8 +338,8 @@ pub(crate) fn finish_bounded<I: Send + 'static, R: Send + 'static>(
 // `finish_bounded` for a sink that owns the `Mapfile`: on failed teardown it DISOWNS it, so an
 // abandoned-but-running consumer can't clobber a resumed pass's confirmed progress.
 pub(crate) fn finish_bounded_disowning<I: Send + 'static, R: Send + 'static>(
-    pipe: libfreemkv::io::pipeline::Pipeline<I, R>,
-    halt: &libfreemkv::halt::Halt,
+    pipe: crate::io::pipeline::Pipeline<I, R>,
+    halt: &crate::halt::Halt,
     disown: &mapfile::MapfileDisown,
 ) -> Result<R> {
     let result = finish_bounded(pipe, halt);
@@ -361,7 +361,7 @@ pub(crate) fn finish_bounded_disowning<I: Send + 'static, R: Send + 'static>(
 // from memory, as reading the file back could hang on the same output.
 pub(crate) fn saved_at_stop<R>(
     finished: &Result<R>,
-    halt: &libfreemkv::halt::Halt,
+    halt: &crate::halt::Halt,
     saved: mapfile::MapStats,
 ) -> Option<mapfile::MapStats> {
     let abandoned = matches!(finished, Err(Error::Halted)) && halt.is_cancelled();

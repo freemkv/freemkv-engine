@@ -1,0 +1,139 @@
+name: Benchmarks
+
+# Runs the benches of two versions in turn on one machine, so a change in speed or memory is
+# measured and not guessed. Started by hand, or by a push to a bench/* branch. Never a gate:
+# a shared runner is noisy, so read the spread over the rounds before believing a difference.
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Version to compare with (a tag, branch or commit), 1.9.0 or later
+        default: dev
+      rounds:
+        description: Rounds of each version
+        default: '3'
+      benches:
+        description: The benches to run, by name, separated by spaces
+        default: decrypt iso_read_path rip scan
+      musl:
+        description: Build for musl, as the released CLI is
+        type: boolean
+        default: false
+  push:
+    branches: ['bench/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    # Always GitHub's: our own machines run several jobs at once.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      BASE: ${{ inputs.base || 'dev' }}
+      ROUNDS: ${{ inputs.rounds || '3' }}
+
+      BENCHES: ${{ inputs.benches || 'decrypt iso_read_path rip scan' }}
+      # Function names and inlined calls for the flamegraphs; the code is the same.
+      CARGO_PROFILE_BENCH_DEBUG: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          path: freemkv-engine
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
+        with:
+          checkout: libfreemkv freemkv-keysources freemkv-unlock
+          patch: libfreemkv freemkv-keysources freemkv-unlock
+          self: freemkv-engine
+      - name: Check out the version to compare with
+        run: |
+          set -euo pipefail
+          sha=$(git -C freemkv-engine rev-parse --verify --end-of-options "$BASE^{commit}" 2>/dev/null ||
+            git -C freemkv-engine rev-parse --verify --end-of-options "origin/$BASE^{commit}")
+          # A clone, not a worktree: the version label is made from the folder .git.
+          git clone -q --shared --no-checkout freemkv-engine base
+          git -C base checkout -q --detach "$sha"
+          # A release builds against the releases it names, anything else against dev.
+          if ! git -C freemkv-engine show-ref --verify --quiet "refs/tags/$BASE"; then
+            mkdir -p base/.cargo && cp freemkv-engine/.cargo/config.toml base/.cargo/
+          fi
+          # Both sides run the same benches, or their numbers could not be compared.
+          cp -R freemkv-engine/benches/. base/benches/
+
+          for b in $BENCHES; do
+            grep -q "^name = \"$b\"" base/Cargo.toml ||
+              printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> base/Cargo.toml
+          done
+          # The app's allocator, in the same version on both sides.
+          v=$(grep -A1 '^name = "mimalloc"' freemkv-engine/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          grep -q '^mimalloc = ' base/Cargo.toml ||
+            sed -i "s/^\[dev-dependencies\]\$/&\nmimalloc = \"=$v\"/" base/Cargo.toml
+      - name: Read the crate's MSRV
+        id: msrv
+        working-directory: freemkv-engine
+        run: echo "v=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.v }}
+      - name: Build for musl
+        if: inputs.musl
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          echo CARGO_BUILD_TARGET=x86_64-unknown-linux-musl >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            freemkv-engine
+            base
+      - name: Build both
+        run: |
+          set -euo pipefail
+          args=(); for b in $BENCHES; do args+=(--bench "$b"); done
+          (cd base && cargo bench --no-run "${args[@]}")
+          (cd freemkv-engine && cargo bench --no-run "${args[@]}")
+      - name: Run them in turn
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          lscpu | tee results/machine.txt
+          for round in $(seq "$ROUNDS"); do
+            for b in $BENCHES; do
+              # The order swaps each round, so a machine that slows down favours neither.
+              if [ $((round % 2)) -eq 1 ]; then order="base freemkv-engine"; else order="freemkv-engine base"; fi
+              for side in $order; do
+                name=new; if [ "$side" = base ]; then name=base; fi
+                echo "== $b, round $round, $name"
+                (cd "$side" && cargo bench --bench "$b") 2>&1 | tee "results/$b-$round-$name.txt"
+              done
+            done
+          done
+      # Where the CPU goes, by call stack, old against new. After the measured runs, which perf
+      # must not disturb; a failure here is a warning and loses none of their numbers.
+      - name: Flamegraphs
+        continue-on-error: true
+        timeout-minutes: 120
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          # The C library's symbols name its memcpy and malloc.
+          sudo apt-get -qq install -y linux-tools-common "linux-tools-$(uname -r)" libc6-dbg
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          cargo install --locked inferno --version 0.12.8
+          cargo install --locked addr2line --version 0.27.1 --features bin
+          read -ra benches <<< "$BENCHES"
+          freemkv-engine/.github/scripts/flamegraphs.sh base freemkv-engine results/flamegraphs "${benches[@]}"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: benchmarks-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results
+          if-no-files-found: warn
+          retention-days: 30

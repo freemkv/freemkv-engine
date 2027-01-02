@@ -348,7 +348,7 @@ fn vid_only_no_cert_takes_the_version_from_index_bdmv() {
 }
 
 // No content cert, MKB or index → version defaults to UHD (major 2), matching
-// read_aacs_version (audit #4). bus_encryption false (unreadable → off).
+// stride_version (audit #4). bus_encryption false (unreadable → off).
 #[test]
 fn vid_only_no_cert_defaults_version_uhd() {
     let mut disc = MemDisc::new();
@@ -1005,11 +1005,14 @@ impl crate::KeySource for CertSource {
     fn get_unit_keys(
         &self,
         _ctx: &dyn crate::keysource::ResolveCtx,
-    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+    ) -> std::result::Result<Vec<crate::aacs::types::UnitKey>, crate::keysource::Error> {
         Ok(Vec::new())
     }
-    fn host_certs(&self, _mkb: Option<u32>) -> Vec<aacs::types::HostCert> {
-        self.0.clone()
+    fn host_certs(
+        &self,
+        _halt: Option<&crate::keysource::Halt>,
+    ) -> std::result::Result<Vec<aacs::types::HostCert>, crate::keysource::Error> {
+        Ok(self.0.clone())
     }
 }
 
@@ -1278,12 +1281,15 @@ impl crate::KeySource for StoppedCertSource {
     fn get_unit_keys(
         &self,
         _ctx: &dyn crate::keysource::ResolveCtx,
-    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+    ) -> std::result::Result<Vec<crate::aacs::types::UnitKey>, crate::keysource::Error> {
         Ok(Vec::new())
     }
-    fn host_certs(&self, _mkb: Option<u32>) -> Vec<aacs::types::HostCert> {
+    fn host_certs(
+        &self,
+        _halt: Option<&crate::keysource::Halt>,
+    ) -> std::result::Result<Vec<aacs::types::HostCert>, crate::keysource::Error> {
         self.0.cancel();
-        Vec::new()
+        Ok(Vec::new())
     }
 }
 
@@ -1311,16 +1317,15 @@ impl crate::KeySource for HaltedCertSource {
     fn get_unit_keys(
         &self,
         _ctx: &dyn crate::keysource::ResolveCtx,
-    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+    ) -> std::result::Result<Vec<crate::aacs::types::UnitKey>, crate::keysource::Error> {
         Ok(Vec::new())
     }
-    fn host_certs_with_halt(
+    fn host_certs(
         &self,
-        _mkb: Option<u32>,
-        halt: Option<&crate::halt::Halt>,
-    ) -> Result<Vec<aacs::types::HostCert>> {
+        halt: Option<&crate::keysource::Halt>,
+    ) -> std::result::Result<Vec<aacs::types::HostCert>, crate::keysource::Error> {
         assert!(halt.is_some(), "the scan passes its token");
-        Err(Error::Halted)
+        Err(crate::keysource::Error::Halted)
     }
 }
 
@@ -1417,16 +1422,17 @@ impl crate::KeySource for AskedSource {
     fn get_unit_keys(
         &self,
         _ctx: &dyn crate::keysource::ResolveCtx,
-    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+    ) -> std::result::Result<Vec<crate::aacs::types::UnitKey>, crate::keysource::Error> {
         Ok(Vec::new())
     }
-    fn host_certs_with_halt(
+    fn host_certs(
         &self,
-        _mkb: Option<u32>,
-        _halt: Option<&crate::halt::Halt>,
-    ) -> Result<Vec<aacs::types::HostCert>> {
+        _halt: Option<&crate::keysource::Halt>,
+    ) -> std::result::Result<Vec<aacs::types::HostCert>, crate::keysource::Error> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.1.clone().ok_or(Error::KeyServiceUnavailable)
+        self.1
+            .clone()
+            .ok_or(crate::keysource::Error::KeyServiceUnavailable)
     }
     fn label(&self) -> &'static str {
         "asked-source"

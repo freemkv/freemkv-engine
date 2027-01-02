@@ -10,14 +10,14 @@ struct ZeroReader {
     capacity: u32,
 }
 
-impl libfreemkv::SectorSource for ZeroReader {
+impl crate::SectorSource for ZeroReader {
     fn read_sectors(
         &mut self,
         _lba: u32,
         count: u16,
         buf: &mut [u8],
         _recovery: bool,
-    ) -> libfreemkv::Result<usize> {
+    ) -> crate::Result<usize> {
         let n = ((count as usize) * 2048).min(buf.len());
         buf[..n].fill(0);
         // BYTES, per `SectorSource::read_sectors`' contract — not `count`.
@@ -33,7 +33,7 @@ impl libfreemkv::SectorSource for ZeroReader {
 /// `buf`. This one filled `count * 2048` bytes and returned `count`.
 #[test]
 fn the_zero_reader_returns_a_byte_count_like_the_trait_says() {
-    use libfreemkv::SectorSource as _;
+    use crate::SectorSource as _;
     let mut buf = vec![0u8; 4 * 2048];
     let mut zero = ZeroReader { capacity: 64 };
     assert_eq!(
@@ -55,10 +55,10 @@ impl Sink for CountingSink {
 }
 
 // A minimal unencrypted disc fixture sized to `sectors`.
-fn clean_disc(sectors: u32) -> libfreemkv::Disc {
-    libfreemkv::Disc {
+fn clean_disc(sectors: u32) -> crate::Disc {
+    crate::Disc {
         volume_id: "TESTDISC".into(),
-        format: libfreemkv::DiscFormat::BluRay,
+        format: crate::DiscFormat::BluRay,
         ..crate::test_fixtures::blank_disc(sectors)
     }
 }
@@ -174,8 +174,8 @@ fn a_clean_disc_reports_no_bad_sectors_while_the_sweep_is_still_running() {
     let disc = 25u64 * 1024 * 1024 * 1024;
     bridge.report_at(
         std::time::Instant::now(),
-        &libfreemkv::progress::PassProgress {
-            kind: libfreemkv::progress::PassKind::Sweep,
+        &crate::progress::PassProgress {
+            kind: crate::progress::PassKind::Sweep,
             work_done: 4096,
             work_total: disc,
             bytes_good_total: 4096,
@@ -187,7 +187,7 @@ fn a_clean_disc_reports_no_bad_sectors_while_the_sweep_is_still_running() {
             bytes_bad_in_main_title: 0,
             main_title_duration_secs: None,
             main_title_size_bytes: None,
-            located: libfreemkv::progress::LocatedProgress::default(),
+            located: crate::progress::LocatedProgress::default(),
         },
     );
 
@@ -219,8 +219,8 @@ fn sectors_bad_converts_bad_bytes_into_a_sector_count() {
     // (4 vs 904 vs an overflow-saturated absurdity).
     bridge.report_at(
         std::time::Instant::now(),
-        &libfreemkv::progress::PassProgress {
-            kind: libfreemkv::progress::PassKind::Sweep,
+        &crate::progress::PassProgress {
+            kind: crate::progress::PassKind::Sweep,
             work_done: 1_000_000,
             work_total: 25 * 1024 * 1024 * 1024,
             bytes_good_total: 1_000_000,
@@ -232,7 +232,7 @@ fn sectors_bad_converts_bad_bytes_into_a_sector_count() {
             bytes_bad_in_main_title: 0,
             main_title_duration_secs: None,
             main_title_size_bytes: None,
-            located: libfreemkv::progress::LocatedProgress::default(),
+            located: crate::progress::LocatedProgress::default(),
         },
     );
 
@@ -263,8 +263,8 @@ fn a_finished_call_returns_without_waiting_for_the_next_poll() {
     );
 }
 
-fn tick(kind: libfreemkv::progress::PassKind, done: u64) -> libfreemkv::progress::PassProgress {
-    libfreemkv::progress::PassProgress {
+fn tick(kind: crate::progress::PassKind, done: u64) -> crate::progress::PassProgress {
+    crate::progress::PassProgress {
         kind,
         work_done: done,
         work_total: 1 << 40,
@@ -277,7 +277,7 @@ fn tick(kind: libfreemkv::progress::PassKind, done: u64) -> libfreemkv::progress
         bytes_bad_in_main_title: 0,
         main_title_duration_secs: None,
         main_title_size_bytes: None,
-        located: libfreemkv::progress::LocatedProgress::default(),
+        located: crate::progress::LocatedProgress::default(),
     }
 }
 
@@ -285,7 +285,7 @@ fn tick(kind: libfreemkv::progress::PassKind, done: u64) -> libfreemkv::progress
 // the steady sweep's window has grown (to 20 s at 120 s), diluting the same burst.
 #[test]
 fn patch_passes_show_a_burst_over_the_fixed_window() {
-    use libfreemkv::progress::PassKind;
+    use crate::progress::PassKind;
     #[derive(Default)]
     struct Speeds(std::sync::Mutex<Vec<u64>>);
     impl Sink for Speeds {
@@ -321,7 +321,7 @@ fn patch_passes_show_a_burst_over_the_fixed_window() {
 
 #[test]
 fn every_pass_kind_reports_its_stable_key() {
-    use libfreemkv::progress::PassKind;
+    use crate::progress::PassKind;
     #[derive(Default)]
     struct Keys(std::sync::Mutex<Vec<String>>);
     impl Sink for Keys {
@@ -416,21 +416,21 @@ fn cancel_is_honoured_during_a_damage_cooldown() {
         reads: usize,
         first_read: FirstRead,
     }
-    impl libfreemkv::SectorSource for NotReadyReader {
+    impl crate::SectorSource for NotReadyReader {
         fn read_sectors(
             &mut self,
             _lba: u32,
             _count: u16,
             _buf: &mut [u8],
             _recovery: bool,
-        ) -> libfreemkv::Result<usize> {
+        ) -> crate::Result<usize> {
             self.reads += 1;
             self.first_read.get_or_init(std::time::Instant::now);
-            Err(libfreemkv::error::Error::ScsiError {
-                opcode: libfreemkv::scsi::SCSI_READ_10,
-                status: libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION,
-                sense: Some(libfreemkv::ScsiSense {
-                    sense_key: libfreemkv::scsi::SENSE_KEY_NOT_READY,
+            Err(crate::error::Error::ScsiError {
+                opcode: crate::scsi::SCSI_READ_10,
+                status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
+                sense: Some(crate::ScsiSense {
+                    sense_key: crate::scsi::SENSE_KEY_NOT_READY,
                     asc: 0x04,
                     ascq: 0x3E,
                 }),
@@ -536,7 +536,7 @@ fn a_small_helper_thread_is_named_and_joins_with_its_value() {
 // sweep's stays capped, as a mapfile replay would otherwise show.
 #[test]
 fn a_folder_extraction_faster_than_a_gib_a_second_shows_its_speed() {
-    use libfreemkv::progress::PassKind;
+    use crate::progress::PassKind;
     #[derive(Default)]
     struct Speeds(std::sync::Mutex<Vec<u64>>);
     impl Sink for Speeds {

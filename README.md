@@ -4,15 +4,17 @@
 
 # freemkv-engine
 
-The freemkv rip engine: disc-to-MKV orchestration on top of
-[libfreemkv](https://github.com/freemkv/libfreemkv), shared by every front-end
-(CLI, autorip, desktop UI).
+The freemkv rip engine: everything that happens with a disc, shared by every
+front-end (CLI, autorip, desktop UI).
 
-libfreemkv handles drive access, parsing, decryption, muxing and single-shot
-reads. This crate adds the pieces above that: title selection, preflight,
-sweep and patch retries with mapfiles, and the run itself. A front-end describes
-a rip as a `Plan` and starts it with `run` or `run_with`; log lines, progress and
-Cancel go through its `Sink`.
+It scans discs and images, resolves keys, reads and decrypts, converts titles,
+chooses them, and recovers damaged discs with sweep and patch passes. A front-end
+describes a rip as a `Plan` and starts it with `run` or `run_with`; log lines,
+progress and Cancel go through its `Sink`.
+
+The formats and the drive are crates of their own, in
+[libfreemkv](https://github.com/freemkv/libfreemkv): `drive`, `css`, `aacs`, `udf`,
+`menus`, `titles`, `packetizer`, `mpeg`, `mkv` and `mp4`.
 
 It is not published on crates.io. Depend on it by git tag, like the other
 freemkv crates. Requires Rust 1.88 or later (`rust-version` in `Cargo.toml`).

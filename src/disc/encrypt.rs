@@ -451,15 +451,15 @@ impl HostCertSupply for ScanCertSupply<'_> {
         let Some(source) = self.sources.next() else {
             return Ok(None);
         };
-        let certs = match source.host_certs_with_halt(None, self.halt.as_ref()) {
+        let certs = match source.host_certs(self.halt.as_ref().map(crate::halt::Halt::as_arc)) {
             Ok(certs) => certs,
-            Err(Error::Halted) => return Err(SupplyStopped),
+            Err(crate::keysource::Error::Halted) => return Err(SupplyStopped),
             Err(e) => {
                 tracing::warn!(
                     target: "freemkv::disc",
                     phase = "host_cert_source_failed",
                     source = source.label(),
-                    error_code = e.code(),
+                    error_code = Error::from(e).code(),
                     "a key source could not give its host certificates"
                 );
                 Vec::new()

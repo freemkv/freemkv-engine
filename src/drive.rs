@@ -1,10 +1,37 @@
 //! The drive of the crate `drive`, and what this crate adds to it: it is read like a disc image.
+//!
+//! A front end comes here for the device itself: open it to eject, to show what it is, to probe
+//! it before a scan, or to bring it back after a transport fault. Work that reads a disc (a rip,
+//! a copy, a title mux) goes through [`crate::run()`].
 
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 use crate::sector::bus_removal::UnmappedStreamFile;
+use crate::session::{DeviceTarget, DiscSession, KeySpec};
+use std::path::Path;
 
 pub use ::drive::{Drive, DriveStatus, find_drive};
+
+/// Open the drive at `path` (no bring-up, no scan).
+pub fn open(path: &Path) -> Result<Drive> {
+    Ok(Drive::open(path)?)
+}
+
+/// Open and bring up the drive `target` as a session under `spec`'s credentials, ready to
+/// scan (no scan yet).
+pub fn open_session(target: DeviceTarget, spec: KeySpec) -> Result<DiscSession> {
+    DiscSession::open(target, spec)
+}
+
+/// [`open_session`] under the caller's Stop token: a Stop ends the bring-up, and the drive
+/// checks `halt` on every command from then on.
+pub fn open_session_with(
+    target: DeviceTarget,
+    spec: KeySpec,
+    halt: &crate::Halt,
+) -> Result<DiscSession> {
+    DiscSession::open_with(target, spec, halt)
+}
 
 /// The SCSI status and sense behind `e`. Status 0 means the error carries no SCSI context; an
 /// I/O error or a missing device counts as a transport failure (`FFh`), never as a bad sector.

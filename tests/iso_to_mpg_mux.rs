@@ -5,19 +5,19 @@
 //! Builds a minimal clear DVD-Video ISO (one MPEG-2 video + one MPEG-1 Layer
 //! II audio stream) with real `VIDEO_TS.IFO`/`VTS_01_0.IFO`/`VTS_01_1.VOB`
 //! content over a real directory, synthesized to a UDF image via
-//! `libfreemkv::DirImage` — the same technique
+//! `freemkv_engine::DirImage` — the same technique
 //! `decrypting_iso_clear_sectors.rs`'s `tree()` helper uses for a BD image.
 //! `DirImage`'s DVD-aware placement (`dirimage::layout::place_video_ts`)
 //! reads each IFO's own `VTSTT_VOBS`/menu-VOBS offset and places the
 //! matching VOB there, so choosing that offset up front fully determines the
 //! layout — no second pass to learn real sector numbers is needed.
 
-use libfreemkv::{DirImage, InputOptions, SectorSource, read_filesystem};
+use freemkv_engine::{DirImage, InputOptions, SectorSource, read_filesystem};
 
 const SECTOR: usize = 2048;
 
 // ── IFO byte builders ────────────────────────────────────────────────────
-// Offsets are cited from `libfreemkv::ifo`'s parser (`src/ifo.rs`), which
+// Offsets are cited from `freemkv_engine::ifo`'s parser (`src/ifo.rs`), which
 // documents each against the DVD-Video IFO spec; this is the inverse (write).
 
 /// `VIDEO_TS.IFO` (VMG): magic, one TT_SRPT entry naming VTS 1 / title 1.
@@ -239,7 +239,7 @@ fn iso_dvd_source_muxes_to_mpg_through_the_engine() {
         &sink,
     )
     .unwrap_or_else(|e| panic!("iso:// -> mpg:// mux must succeed, got {e}"));
-    let file = libfreemkv::io::artifact_lock::file_identity(&mpg_path).ok();
+    let file = freemkv_engine::io::artifact_lock::file_identity(&mpg_path).ok();
     assert!(file.is_some());
     assert_eq!(
         *sink.0.lock().unwrap(),
@@ -273,34 +273,34 @@ fn iso_dvd_source_muxes_to_mpg_through_the_engine() {
 
     // Read the muxed output back and confirm its stream shape matches the
     // source title (one video, one audio, same codecs).
-    let mut readback = libfreemkv::input(
+    let mut readback = freemkv_engine::input(
         &dest_url,
         &InputOptions::default(),
-        &libfreemkv::Ctx::default(),
+        &freemkv_engine::Ctx::default(),
     )
     .unwrap_or_else(|e| {
         panic!("the muxed mpg:// output must itself be a readable source, got {e}")
     });
     let streams = readback.info().streams.clone();
     assert_eq!(streams.len(), 2, "readback must see both streams");
-    let codecs: Vec<libfreemkv::Codec> = streams
+    let codecs: Vec<freemkv_engine::Codec> = streams
         .iter()
         .map(|s| match s {
-            libfreemkv::Stream::Video(v) => v.codec,
-            libfreemkv::Stream::Audio(a) => a.codec,
-            libfreemkv::Stream::Subtitle(s) => s.codec,
+            freemkv_engine::Stream::Video(v) => v.codec,
+            freemkv_engine::Stream::Audio(a) => a.codec,
+            freemkv_engine::Stream::Subtitle(s) => s.codec,
         })
         .collect();
-    assert!(codecs.contains(&libfreemkv::Codec::Mpeg2));
-    assert!(codecs.contains(&libfreemkv::Codec::Mp2));
+    assert!(codecs.contains(&freemkv_engine::Codec::Mpeg2));
+    assert!(codecs.contains(&freemkv_engine::Codec::Mp2));
 
     let mut saw_video_frame = false;
     let mut audio: Vec<u8> = Vec::new();
     let mut audio_frames = 0;
     while let Some(frame) = readback.read().unwrap() {
         match streams[frame.track] {
-            libfreemkv::Stream::Video(_) => saw_video_frame = true,
-            libfreemkv::Stream::Audio(_) => {
+            freemkv_engine::Stream::Video(_) => saw_video_frame = true,
+            freemkv_engine::Stream::Audio(_) => {
                 audio_frames += 1;
                 audio.extend_from_slice(&frame.data);
             }

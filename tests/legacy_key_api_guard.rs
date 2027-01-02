@@ -1,15 +1,14 @@
-//! The structural key guard (keys-upfront design v3.4 §2.2, EK9 structural half, KU-X1).
+//! The structural key guard (keys-upfront design v3.4 §2.2, LK20, KU-X2).
 //!
 //! §2.2: "One test per repo; any match outside the allow-path fails." Every Rust file under
-//! `src/` (`#[cfg(test)]` included) and `tests/` is scanned, comments skipped (EK9: "The
-//! structural half skips comments."), for the engine's banned list: the libfreemkv doors
-//! plus `DecryptingSectorSource::new(`, `DiscStream::new(`, `KeyFetch`, `key_fetch(`, the
-//! legacy mapfile key and raw-VID line prefixes, and `set_vid(`.
+//! `src/` (`#[cfg(test)]` included) and `tests/` is scanned, comments skipped. `allowed` has the
+//! files that decrypt or resolve keys, where the `DOORS` are used; `LEGACY` is allowed in no file,
+//! except that the parser of old mapfiles and the tests that prove its lines absent or scrubbed
+//! (EK1, EK2, `the_mapfile_header_*`) name the two line prefixes.
 //!
-//! The allow-path is `recovery/mapfile.rs` fn `parse_legacy_key_lines`, the read-only
-//! legacy-line parser. The tests that prove those mapfile lines absent or scrubbed (EK1,
-//! EK2, `the_mapfile_header_*`) may name the two line prefixes, and nothing else. The
-//! sanctioned test helper `libfreemkv::test_util::decrypt_unit` is not the library door.
+//! The sanctioned test helper `test_util::decrypt_unit` is not the door itself: its definition and
+//! its callers are exempt. So is `KeySource::resolve_unit_keys`'s default, the trait op's own
+//! forward to `get_unit_keys` (§2.2: the "public trait ops ... Stay").
 //! Per spec; do not change without a spec citation proving otherwise.
 
 mod common;
@@ -20,26 +19,55 @@ use std::path::Path;
 const UK: &str = concat!("freemkv", "-uk");
 const VID: &str = concat!("freemkv", "-vid:");
 
-/// §2.2's engine list: "all of the above" (the libfreemkv row) plus the engine additions.
-fn banned() -> Vec<&'static str> {
-    vec![
-        ".get_unit_keys(",
-        ".get_fmts_indexes(",
-        ".resolve_unit_keys(",
-        "decrypt_with(",
-        "AacsKeyMap::from_ranges",
-        "with_key_map(",
-        "set_key_map(",
-        "decrypt_unit(",
-        "DecryptingSectorSource::new(",
-        "DiscStream::new(",
-        "KeyFetch",
-        "key_fetch(",
-        UK,
-        VID,
-        "set_vid(",
-    ]
+/// §2.2: APIs and mapfile lines of the key handling that is gone.
+const LEGACY: &[&str] = &[
+    "DiscStream::new(",
+    "KeyFetch",
+    "key_fetch(",
+    UK,
+    VID,
+    "set_vid(",
+];
+
+/// The modules that stack a decrypting reader.
+const READER_MODULES: &[&str] = &[
+    "src/css/",
+    "src/disc/",
+    "src/keys/mod.rs",
+    "src/mux/resolve.rs",
+    "src/sector/",
+    "src/test_util.rs",
+    "src/whole_disc.rs",
+];
+
+/// §2.2: the calls that resolve keys or decrypt.
+const DOORS: &[&str] = &[
+    "get_unit_keys(",
+    "get_fmts_indexes(",
+    "resolve_unit_keys(",
+    "decrypt_with(",
+    "AacsKeyMap::from_ranges",
+    "with_key_map(",
+    "set_key_map(",
+    "decrypt_unit(",
+    "UnitCipher::new(",
+];
+
+/// §2.2: "`src/keys/**`, `src/decrypt.rs`, `src/sector/decrypting.rs`, `src/aacs/**`".
+fn allowed(rel: &str) -> bool {
+    rel.starts_with("src/keys/") && !rel.starts_with("src/keys/rip")
+        || rel.starts_with("src/aacs/")
+        || rel == "src/decrypt.rs"
+        || rel == "src/sector/decrypting.rs"
+        || TEST_SIDE_FILES.contains(&rel)
 }
+
+/// The `#[cfg(test)]` side files of the allow-path modules above (`#[path]` tests).
+const TEST_SIDE_FILES: [&str; 3] = [
+    "src/decrypt_tests.rs",
+    "src/decrypt_spec_guards_tests.rs",
+    "src/sector/decrypting_tests.rs",
+];
 
 /// `src` with every comment blanked (newlines kept), and a copy with string and char
 /// literal contents blanked too; both keep `src`'s char positions.
@@ -146,7 +174,7 @@ fn fn_spans(bare: &[char], pick: impl Fn(&str) -> bool) -> Vec<(usize, usize)> {
 /// `(line, token)` of every banned match in `src` (file `rel`) outside the allow-path.
 fn hits(rel: &str, src: &str) -> Vec<(usize, &'static str)> {
     let (code, bare) = lex(src);
-    let allow = fn_spans(&bare, |n| {
+    let parser = fn_spans(&bare, |n| {
         rel == "src/recovery/mapfile.rs" && n == "parse_legacy_key_lines"
     });
     let line_tests = fn_spans(&bare, |n| match rel {
@@ -163,22 +191,40 @@ fn hits(rel: &str, src: &str) -> Vec<(usize, &'static str)> {
         "tests/recovery_copy_dispatch.rs" => n.starts_with("the_mapfile_header_"),
         _ => false,
     });
-    let inside = |spans: &[(usize, usize)], k: usize| spans.iter().any(|&(a, b)| a <= k && k < b);
+    let mut exempt = fn_spans(&bare, |n| rel == "src/test_util.rs" && n == "decrypt_unit");
+    exempt.extend(fn_spans(&bare, |n| {
+        rel == "src/keysource.rs" && n == "resolve_unit_keys"
+    }));
+    let within = |spans: &[(usize, usize)], k: usize| spans.iter().any(|&(a, b)| a <= k && k < b);
+    let doors = DOORS.iter().filter(|_| !allowed(rel));
+    let readers = ["DecryptingSectorSource::new("];
+    let readers = readers
+        .iter()
+        .filter(|_| !READER_MODULES.iter().any(|m| rel.starts_with(m)));
+    let helper: Vec<char> = "test_util::".chars().collect();
     let mut out = Vec::new();
-    for tok in banned() {
+    for &tok in LEGACY.iter().chain(doors).chain(readers) {
         let t: Vec<char> = tok.chars().collect();
         for k in 0..code.len().saturating_sub(t.len() - 1) {
-            if code[k..k + t.len()] != t[..] || inside(&allow, k) {
+            if code[k..k + t.len()] != t[..] || within(&exempt, k) || within(&parser, k) {
                 continue;
             }
-            if (tok == UK || tok == VID) && inside(&line_tests, k) {
+            if (tok == UK || tok == VID) && within(&line_tests, k) {
                 continue;
             }
-            let helper: Vec<char> = "test_util::".chars().collect();
-            if tok == "decrypt_unit("
-                && k >= helper.len()
-                && code[k - helper.len()..k] == helper[..]
-            {
+            // The three trait ops are banned as calls (method or UFCS), not as `fn` items.
+            let method = matches!(
+                tok,
+                "get_unit_keys(" | "get_fmts_indexes(" | "resolve_unit_keys("
+            );
+            let before = code[..k].last().copied().unwrap_or(' ');
+            let is_item =
+                code[..k].ends_with(&['f', 'n', ' ']) || before.is_alphanumeric() || before == '_';
+            if method && is_item {
+                continue;
+            }
+            let via_helper = k >= helper.len() && code[k - helper.len()..k] == helper[..];
+            if tok == "decrypt_unit(" && via_helper {
                 continue;
             }
             out.push((code[..k].iter().filter(|&&c| c == '\n').count() + 1, tok));
@@ -188,19 +234,19 @@ fn hits(rel: &str, src: &str) -> Vec<(usize, &'static str)> {
     out
 }
 
-/// EK9 structural half (KU §2.2, KU-X1): no legacy key API in `src/` or `tests/` outside
-/// `recovery/mapfile.rs` fn `parse_legacy_key_lines`.
+/// LK20, EK9 (KU §2.2, KU-X1, KU-X2): no AACS decrypt door and no legacy key API in `src/` or
+/// `tests/` outside the allow-path.
 #[test]
-fn no_legacy_key_api_outside_parse_legacy_key_lines() {
+fn no_legacy_key_api_outside_the_allow_path() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = common::rs_files(&root.join("src"));
     files.extend(common::rs_files(&root.join("tests")));
+    assert!(files.len() > 50, "the walk lost files: {}", files.len());
     let mapfile = std::fs::read_to_string(root.join("src/recovery/mapfile.rs")).unwrap();
-    let (_, bare) = lex(&mapfile);
     assert_eq!(
-        fn_spans(&bare, |n| n == "parse_legacy_key_lines").len(),
+        fn_spans(&lex(&mapfile).1, |n| n == "parse_legacy_key_lines").len(),
         1,
-        "the allow-path fn must exist"
+        "the parser of the old lines must exist"
     );
     let mut found = Vec::new();
     for f in &files {
@@ -224,49 +270,109 @@ fn no_legacy_key_api_outside_parse_legacy_key_lines() {
     );
 }
 
-/// Self-test: comments are skipped, code and string literals are not, and each allowance
-/// holds only where it is granted.
+/// Self-test: comments are skipped, code and strings are not, the allow-path is exactly
+/// `allowed`'s, and only the sanctioned helper is exempt.
 #[test]
 fn the_structural_guard_skips_comments_and_keeps_its_allow_path() {
-    let code = "fn f() { m.set_vid(v); }\n";
-    assert_eq!(hits("src/x.rs", code), [(1, "set_vid(")]);
+    let code = "fn f() { m.set_key_map(v); }\n";
+    assert_eq!(hits("src/mux/x.rs", code), [(1, "set_key_map(")]);
     let commented =
-        "// m.set_vid(v)\n/* KeyFetch /* nested */ key_fetch( */\n/// DiscStream::new(\n";
+        "// m.with_key_map(v)\n/* decrypt_with( /* nested */ */\n/// x.get_unit_keys(\n";
     assert!(
         hits("src/x.rs", commented).is_empty(),
         "comments are skipped"
     );
-    let url = "let u = \"http://x\"; let k: KeyFetch = f;\n";
+    let url = "let u = \"http://x\"; AacsKeyMap::from_ranges_phased(r);\n";
+    assert_eq!(hits("src/x.rs", url), [(1, "AacsKeyMap::from_ranges")]);
+    let ufcs = "fn f() { KeySource::get_unit_keys(&s, c); }\n";
+    assert_eq!(hits("src/mux/x.rs", ufcs), [(1, "get_unit_keys(")], "UFCS");
+    let item = "impl K for S { fn get_unit_keys(&self) {} fn my_resolve_unit_keys(&self) {} }\n";
+    assert!(hits("src/x.rs", item).is_empty(), "fn items are not calls");
+    let raw = "let s = r#\"x.get_fmts_indexes( // \"#; s.resolve_unit_keys(c);\n";
     assert_eq!(
-        hits("src/x.rs", url),
-        [(1, "KeyFetch")],
-        "`//` inside a string is data"
-    );
-    let literal = format!("let s = \"# {UK}: 1:00\";\n");
-    assert_eq!(
-        hits("src/x.rs", &literal),
-        [(1, UK)],
-        "string literals are scanned"
-    );
-    let raw = format!("let s = r#\"{VID} // \"#; x.decrypt_with(k);\n");
-    assert_eq!(
-        hits("src/x.rs", &raw).len(),
+        hits("src/x.rs", raw).len(),
         2,
         "raw strings are data, not comments"
     );
+
+    for rel in [
+        "src/keys/resolve.rs",
+        "src/aacs/content.rs",
+        "src/decrypt.rs",
+        "src/sector/decrypting.rs",
+        "src/decrypt_tests.rs",
+        "src/sector/decrypting_tests.rs",
+    ] {
+        assert!(hits(rel, code).is_empty(), "{rel} is on the allow-path");
+    }
+    for rel in [
+        "src/keysource.rs",
+        "src/keys/rip.rs",
+        "src/sector/mod.rs",
+        "src/decrypt_extra.rs",
+        "tests/x.rs",
+    ] {
+        assert_eq!(hits(rel, code).len(), 1, "{rel} is not on the allow-path");
+    }
+
+    let helper = "test_util::decrypt_unit(&mut u, k); content::decrypt_unit(&mut u, k);";
+    assert_eq!(hits("tests/x.rs", helper).len(), 1, "only the library door");
+    let def = "pub fn decrypt_unit(u: &mut [u8]) { crate::aacs::content::decrypt_unit(u) }\n";
+    assert!(
+        hits("src/test_util.rs", def).is_empty(),
+        "the helper's definition"
+    );
+    assert_eq!(
+        hits("src/other.rs", def).len(),
+        2,
+        "only in src/test_util.rs"
+    );
+
+    let forward = "fn resolve_unit_keys(&self, c: &C) -> R { self.get_unit_keys(c) }\n";
+    assert!(
+        hits("src/keysource.rs", forward).is_empty(),
+        "the trait op's own default"
+    );
+    let other = "fn other(&self, c: &C) -> R { self.get_unit_keys(c) }\n";
+    assert_eq!(hits("src/keysource.rs", other).len(), 1, "only that fn");
+    assert_eq!(
+        hits("src/session.rs", forward).len(),
+        1,
+        "only in src/keysource.rs"
+    );
+}
+
+/// Self-test: the legacy names are banned in every file, the two line prefixes stay with the
+/// parser and its tests, and a decrypting reader is stacked only where readers are built.
+#[test]
+fn the_structural_guard_bans_legacy_names_everywhere() {
+    let code = "fn f() { m.set_vid(v); }\n";
+    for rel in ["src/x.rs", "src/keys/resolve.rs", "src/decrypt.rs"] {
+        assert_eq!(hits(rel, code), [(1, "set_vid(")], "{rel}");
+    }
+    let commented =
+        "// m.set_vid(v)\n/* KeyFetch /* nested */ key_fetch( */\n/// DiscStream::new(\n";
+    assert!(hits("src/x.rs", commented).is_empty());
+    let url = "let u = \"http://x\"; let k: KeyFetch = f;\n";
+    assert_eq!(hits("src/x.rs", url), [(1, "KeyFetch")]);
+    let literal = format!("let s = \"# {UK}: 1:00\";\n");
+    assert_eq!(hits("src/x.rs", &literal), [(1, UK)], "strings are scanned");
+    let raw = format!("let s = r#\"{VID} // \"#; x.decrypt_with(k);\n");
+    assert_eq!(hits("src/x.rs", &raw).len(), 2, "raw strings are data");
 
     let parser = format!(
         "fn parse_legacy_key_lines(c: &str) {{\n    c.strip_prefix(\"{VID}\");\n}}\n\
          fn other() {{ c.strip_prefix(\"{UK}:\"); }}\n"
     );
-    assert!(
-        hits("src/recovery/mapfile.rs", &parser).len() == 1,
+    assert_eq!(
+        hits("src/recovery/mapfile.rs", &parser).len(),
+        1,
         "only the named fn"
     );
     assert_eq!(
         hits("src/other.rs", &parser).len(),
         2,
-        "only in recovery/mapfile.rs"
+        "only in the mapfile"
     );
 
     let scrub = format!("fn the_mapfile_header_x() {{ assert!(!t.contains(\"{VID}\")); }}\n");
@@ -277,10 +383,11 @@ fn the_structural_guard_skips_comments_and_keeps_its_allow_path() {
         1,
         "prefixes only"
     );
-
-    let helper =
-        "libfreemkv::test_util::decrypt_unit(&mut u, k); content::decrypt_unit(&mut u, k);";
-    assert_eq!(hits("src/x.rs", helper).len(), 1, "only the library door");
     let lifetime = "fn g<'a>(x: &'a str) -> char { let c = '\"'; x.set_key_map(m); c }\n";
     assert_eq!(hits("src/x.rs", lifetime), [(1, "set_key_map(")]);
+
+    let reader = "let r = DecryptingSectorSource::new(s, k);\n";
+    assert_eq!(hits("src/recovery/mod.rs", reader).len(), 1);
+    assert!(hits("src/sector/read_stage.rs", reader).is_empty());
+    assert!(hits("src/whole_disc.rs", reader).is_empty());
 }

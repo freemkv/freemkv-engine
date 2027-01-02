@@ -9,9 +9,9 @@ use std::io::Read as _;
 type Files = std::result::Result<Vec<(String, Vec<u8>)>, u16>;
 type Handed = Arc<Mutex<Vec<Files>>>;
 
-fn read_all(files: Result<Vec<DiscFile>>) -> Files {
+fn read_all<E: Into<Error>>(files: std::result::Result<Vec<DiscFile>, E>) -> Files {
     let mut all = Vec::new();
-    for mut file in files.map_err(|e| e.code())? {
+    for mut file in files.map_err(|e| e.into().code())? {
         let mut data = Vec::new();
         file.data.read_to_end(&mut data).map_err(|_| 0u16)?;
         assert_eq!(file.bytes, data.len() as u64, "{}", file.name);
@@ -28,7 +28,7 @@ struct Service {
 }
 
 impl Service {
-    fn request(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>> {
+    fn request(&self, ctx: &dyn ResolveCtx) -> Answered<Vec<UnitKey>> {
         if let Some(halt) = &self.stop {
             halt.cancel();
         }
@@ -41,10 +41,10 @@ impl Service {
 }
 
 impl KeySource for Service {
-    fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>> {
+    fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Answered<Vec<UnitKey>> {
         self.request(ctx)
     }
-    fn get_fmts_indexes(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>> {
+    fn get_fmts_indexes(&self, ctx: &dyn ResolveCtx) -> Answered<Vec<UnitKey>> {
         self.request(ctx)
     }
 }

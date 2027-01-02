@@ -220,7 +220,7 @@ impl crate::keysource::KeySource for NoKeys {
     fn get_unit_keys(
         &self,
         _ctx: &dyn crate::keysource::ResolveCtx,
-    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+    ) -> std::result::Result<Vec<crate::aacs::types::UnitKey>, crate::keysource::Error> {
         Ok(Vec::new())
     }
 }

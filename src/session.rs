@@ -4,7 +4,7 @@
 //!
 //! The session owns the [`Drive`] by value (tray unlock stays guaranteed via
 //! `Drive::drop`) and, after [`DiscSession::scan`], the resulting [`Disc`].
-//! libfreemkv resolves no keys and reads no keydb: the consumer supplies its
+//! A session resolves no keys and reads no keydb: the consumer supplies its
 //! own key material via [`KeySpec`], forwarded to [`ScanOptions`] at scan time.
 
 use crate::disc::{Disc, DiscId, DriveCredentials, ScanOptions};
@@ -18,9 +18,8 @@ use std::sync::Arc;
 
 /// A consumer-supplied factory for the ordered AACS key-source layer.
 ///
-/// libfreemkv builds no key sources itself (the `freemkv_keysources` crate that
-/// implements [`KeySource`] depends on libfreemkv, not the other way round), so
-/// the consumer hands in a way to build its sources.
+/// A session builds no key sources itself: the consumer hands in a way to build them,
+/// as [`crate::keys::key_source_factory`] does from its settings.
 /// [`KeyRing::acquire`](crate::keys::KeyRing::acquire) calls it once and keeps
 /// nothing; it stays `Send + Sync` without requiring `KeySource: Send`.
 pub type KeySourceFactory = Arc<dyn Fn() -> Vec<Box<dyn KeySource>> + Send + Sync>;
@@ -48,9 +47,8 @@ pub enum Finish {
 
 /// Consumer-supplied key material for the live-drive AACS handshake.
 ///
-/// libfreemkv does NOT read `keydb.cfg`, build a `KeydbSource`, or extract host
-/// certs — that layer lives in the application (`freemkv_keysources`), which
-/// depends on libfreemkv, not the other way round. The consumer builds the
+/// A session does NOT read `keydb.cfg`, build a `KeydbSource`, or extract host
+/// certs. The consumer builds the
 /// credentials / key-source layer and passes them in here; [`DiscSession::scan`]
 /// forwards them into [`ScanOptions`]. The `keydb_path` / `key_url` / `key_auth`
 /// fields are carried purely for the CONSUMER's own bookkeeping — the library
@@ -382,8 +380,8 @@ impl DiscSession {
         self.disc.as_ref()
     }
 
-    /// Mutable access to the scanned disc, if [`Self::scan`] has run.
-    pub fn disc_mut(&mut self) -> Option<&mut Disc> {
+    #[cfg(test)]
+    pub(crate) fn disc_mut(&mut self) -> Option<&mut Disc> {
         self.disc.as_mut()
     }
 

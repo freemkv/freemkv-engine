@@ -43,7 +43,8 @@ pub fn lock_path(final_path: &Path) -> PathBuf {
     with_suffix(final_path, ".lock")
 }
 
-fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+// `p` with `suffix` after its whole name, extension included.
+pub(crate) fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
     let mut name = p.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)

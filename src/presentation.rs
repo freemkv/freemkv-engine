@@ -1,7 +1,7 @@
 //! Conservative identities for alternate presentations within one scanned disc.
 
-use libfreemkv::DiscTitle;
-use libfreemkv::disc::ContentSegment;
+use crate::DiscTitle;
+use crate::disc::ContentSegment;
 use std::borrow::Cow;
 use std::collections::HashSet;
 

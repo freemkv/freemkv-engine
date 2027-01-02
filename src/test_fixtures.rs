@@ -1,15 +1,15 @@
 //! Test fixtures for the keys-up-front (KU) engine tests: a scannable AACS-encrypted BD
 //! image (one playlist per stream file) and counting fake key sources.
 //!
-//! The MPLS/CLPI builders follow libfreemkv's crate-private test builders. Each clip is
+//! The MPLS/CLPI builders follow those of the format tests. Each clip is
 //! BD LPCM audio in real TS/PES, so a title muxes to a verifiable MKV.
 
-use libfreemkv::aacs::mkb::AacsVersion;
-use libfreemkv::aacs::types::UnitKey;
-use libfreemkv::disc::ContentSegment;
-use libfreemkv::keysource::ResolveCtx;
-use libfreemkv::test_util::{BdFile, EncryptedBdImage, MemSource, encrypted_bd_image};
-use libfreemkv::{Disc, KeySource, KeySourceFactory, SectorSource};
+use crate::aacs::mkb::AacsVersion;
+use crate::aacs::types::UnitKey;
+use crate::disc::ContentSegment;
+use crate::keysource::{Error as SourceError, Miss, ResolveCtx, UnitKeyResolution};
+use crate::test_util::{BdFile, EncryptedBdImage, MemSource, encrypted_bd_image};
+use crate::{Disc, KeySource, KeySourceFactory, SectorSource};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -181,12 +181,12 @@ pub(crate) fn bd_image(clips: &[Option<[u8; 16]>], declared: usize) -> Fx {
 pub(crate) fn mirrored_bd_image(
     clips: &[Option<[u8; 16]>],
     declared: usize,
-) -> (Fx, libfreemkv::test_util::MetadataMirrorLayout) {
+) -> (Fx, crate::test_util::MetadataMirrorLayout) {
     let mut fx = bd_image(clips, declared);
-    let layout = libfreemkv::test_util::add_metadata_mirror(&mut fx.img);
+    let layout = crate::test_util::add_metadata_mirror(&mut fx.img);
     let mut src = fx.source();
     let cap = src.capacity_sectors();
-    fx.disc = Disc::scan_image(&mut src, cap, &libfreemkv::ScanOptions::default()).unwrap();
+    fx.disc = Disc::scan_image(&mut src, cap, &crate::ScanOptions::default()).unwrap();
     (fx, layout)
 }
 
@@ -224,7 +224,7 @@ fn bd_image_playlists(
     playlists: Vec<Vec<u8>>,
 ) -> Fx {
     let clips: Vec<Option<[u8; 16]>> = sized.iter().map(|c| c.0).collect();
-    let uk_ro = libfreemkv::test_util::unit_key_ro(
+    let uk_ro = crate::test_util::unit_key_ro(
         AacsVersion::V10,
         &vec![[0xEE; 16]; declared],
         &vec![1u16; clips.len()],
@@ -255,7 +255,7 @@ fn bd_image_playlists(
             let at = (start + u * 3) as usize * 2048;
             img.plain[at..at + unit.len()].copy_from_slice(&unit);
             if let Some(k) = key {
-                assert!(libfreemkv::aacs::content::encrypt_unit(&mut unit, k));
+                assert!(crate::aacs::content::encrypt_unit(&mut unit, k));
             }
             img.image[at..at + unit.len()].copy_from_slice(&unit);
         }
@@ -274,7 +274,7 @@ fn bd_image_playlists(
     }
     let mut src = MemSource::new(img.image.clone());
     let cap = src.capacity_sectors();
-    let disc = Disc::scan_image(&mut src, cap, &libfreemkv::ScanOptions::default()).unwrap();
+    let disc = Disc::scan_image(&mut src, cap, &crate::ScanOptions::default()).unwrap();
     assert_eq!(
         disc.titles.len(),
         p,
@@ -292,7 +292,7 @@ fn bd_image_playlists(
 // The one extent of `/AACS/Unit_Key_RO.inf` in the image.
 fn uk_ro_extent(img: &EncryptedBdImage) -> (u32, u32) {
     let mut src = MemSource::new(img.image.clone());
-    let fs = libfreemkv::read_filesystem(&mut src).unwrap();
+    let fs = crate::read_filesystem(&mut src).unwrap();
     fs.file_extents(&mut src, "/AACS/Unit_Key_RO.inf").unwrap()[0]
 }
 
@@ -367,13 +367,13 @@ struct Fake {
 // Whether `key` opens `unit`: every decrypted source packet has TS sync (KS-2).
 fn opens(unit: &[u8], key: &[u8; 16]) -> bool {
     let mut u = unit.to_vec();
-    libfreemkv::test_util::decrypt_unit(&mut u, key);
+    crate::test_util::decrypt_unit(&mut u, key);
     u.chunks(192).all(|p| p[4] == 0x47)
 }
 
 impl Fake {
     // The fake's one answer, shared by both of its lookups.
-    fn answer_for(&self, ctx: &dyn ResolveCtx) -> libfreemkv::Result<Vec<UnitKey>> {
+    fn answer_for(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, SourceError> {
         let vid = ctx.vid().map(|v| v.0);
         self.calls.0.lock().unwrap().push(Call {
             who: self.who,
@@ -381,11 +381,11 @@ impl Fake {
             forensic: false,
         });
         if matches!(self.answer, Answer::Unavailable | Answer::Down) {
-            return Err(libfreemkv::Error::KeyServiceUnavailable);
+            return Err(SourceError::KeyServiceUnavailable);
         }
         let asked_before = self.asked.fetch_add(1, Ordering::SeqCst) > 0;
         if self.answer == Answer::KeydbThenUnreadable && asked_before {
-            return Err(libfreemkv::Error::KeydbInvalid);
+            return Err(SourceError::KeydbInvalid);
         }
         let keys: Vec<[u8; 16]> = match self.answer {
             Answer::Keydb | Answer::Unavailable | Answer::Down | Answer::KeydbThenUnreadable => {
@@ -394,7 +394,7 @@ impl Fake {
             Answer::KeydbKmNoVid => Vec::new(),
             Answer::OnlineNeedsVid if vid.is_none() => Vec::new(),
             Answer::Online | Answer::OnlineNeedsVid => {
-                let samples = ctx.samples(usize::MAX).unwrap_or_default();
+                let samples = ctx.samples(usize::MAX);
                 let first = samples.first().cloned().unwrap_or_default();
                 self.keys
                     .iter()
@@ -412,10 +412,10 @@ impl Fake {
 }
 
 impl KeySource for Fake {
-    fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> libfreemkv::Result<Vec<UnitKey>> {
+    fn get_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, SourceError> {
         self.answer_for(ctx)
     }
-    fn get_fmts_indexes(&self, ctx: &dyn ResolveCtx) -> libfreemkv::Result<Vec<UnitKey>> {
+    fn get_fmts_indexes(&self, ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, SourceError> {
         let call = Call {
             who: self.who,
             vid: ctx.vid().map(|v| v.0),
@@ -432,20 +432,13 @@ impl KeySource for Fake {
     fn label(&self) -> &'static str {
         self.who
     }
-    fn resolve_unit_keys(
-        &self,
-        ctx: &dyn ResolveCtx,
-    ) -> libfreemkv::Result<libfreemkv::keysource::UnitKeyResolution> {
+    fn resolve_unit_keys(&self, ctx: &dyn ResolveCtx) -> Result<UnitKeyResolution, SourceError> {
         let keys = self.answer_for(ctx)?;
         let km_no_vid = self.answer == Answer::KeydbKmNoVid;
-        Ok(libfreemkv::keysource::UnitKeyResolution {
+        Ok(UnitKeyResolution {
             keys,
             matched: km_no_vid,
-            miss_path: if km_no_vid {
-                vec![libfreemkv::aacs::trace::KeyNode::NoVid]
-            } else {
-                Vec::new()
-            },
+            miss: km_no_vid.then_some(Miss::NoVid),
             ..Default::default()
         })
     }
@@ -501,10 +494,10 @@ pub(crate) fn fmts_factory(
 /// Resolve `scope` over `fx` from `specs`, the way a rip's up-front resolve does.
 pub(crate) fn resolve(
     fx: &Fx,
-    scope: libfreemkv::keys::KeyScope,
+    scope: crate::keys::KeyScope,
     specs: &[(Answer, &[[u8; 16]])],
     calls: &Calls,
-) -> libfreemkv::Result<libfreemkv::keys::KeyRing> {
+) -> crate::Result<crate::keys::KeyRing> {
     acquire(fx, &mut fx.source(), scope, &factory(specs, calls))
 }
 
@@ -512,16 +505,16 @@ pub(crate) fn resolve(
 pub(crate) fn acquire(
     fx: &Fx,
     drive: &mut dyn SectorSource,
-    scope: libfreemkv::keys::KeyScope,
+    scope: crate::keys::KeyScope,
     sources: &KeySourceFactory,
-) -> libfreemkv::Result<libfreemkv::keys::KeyRing> {
-    libfreemkv::keys::KeyRing::acquire_for_disc(
+) -> crate::Result<crate::keys::KeyRing> {
+    crate::keys::KeyRing::acquire_for_disc(
         &fx.disc,
         drive,
         scope,
         sources,
-        libfreemkv::keys::AcquireOptions::default(),
-        &libfreemkv::Ctx::default(),
+        crate::keys::AcquireOptions::default(),
+        &crate::Ctx::default(),
     )
     .map(|r| r.keys)
 }
@@ -613,7 +606,7 @@ impl SectorSource for Drive {
         count: u16,
         buf: &mut [u8],
         r: bool,
-    ) -> libfreemkv::Result<usize> {
+    ) -> crate::Result<usize> {
         let end = lba + count as u32;
         let touches = |s: u32, e: u32| s < end && lba < e;
         let dead = match *self.damage.lock().unwrap() {
@@ -623,9 +616,9 @@ impl SectorSource for Drive {
             Damage::LongReads(s, e) => count >= 9 && touches(s, e),
             Damage::Transport(s, e) => {
                 if touches(s, e) {
-                    return Err(libfreemkv::Error::DiscRead {
+                    return Err(crate::Error::DiscRead {
                         sector: lba as u64,
-                        status: Some(libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
+                        status: Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
                         sense: None,
                     });
                 }
@@ -633,7 +626,7 @@ impl SectorSource for Drive {
             }
         };
         if dead {
-            return Err(libfreemkv::Error::DiscRead {
+            return Err(crate::Error::DiscRead {
                 sector: lba as u64,
                 status: None,
                 sense: None,
@@ -647,7 +640,7 @@ pub(crate) const F1: [u8; 16] = *b"\xE5KU-E1 forensic1";
 pub(crate) const F2: [u8; 16] = *b"\xF6KU-E1 forensic2";
 const ALT: [u8; 16] = *b"\x07KU-E1 alternate";
 
-/// An AACS 2.1 FMTS disc (KS-25, KS-26: evidence, no public spec), after libfreemkv's
+/// An AACS 2.1 FMTS disc (KS-25, KS-26: evidence, no public spec), after the
 /// KU-L2 fixture: clip 0 (K1, 10 units), forensic clip 1 (base K2, 60 units) with an
 /// index-1 segment over units 0..16 and an index-2 one over 20..36. Our phase is Even
 /// (F1 / F2); odd segment units are the alternate variant, except that with `verify` index
@@ -670,7 +663,7 @@ fn fmts_image_of(segs: &[(u16, u32, u32)], verify: bool) -> Fx {
         BdFile::new("BDMV/STREAM/00002.fmts", 180, Some(K2)),
         BdFile::new("AACS/IndividualSegment.tbl", 1, None),
     ];
-    let uk_ro = libfreemkv::test_util::unit_key_ro(AacsVersion::V10, &[[0xEE; 16]; 2], &[1; 3]);
+    let uk_ro = crate::test_util::unit_key_ro(AacsVersion::V10, &[[0xEE; 16]; 2], &[1; 3]);
     let mut img = encrypted_bd_image(&files, &uk_ro);
     let mut tbl = Vec::new();
     tbl.extend_from_slice(&0x0100_0000u32.to_be_bytes());
@@ -693,7 +686,7 @@ fn fmts_image_of(segs: &[(u16, u32, u32)], verify: bool) -> Fx {
             let key = if (u - a) % 2 == 0 { ours } else { alt };
             let at = (clip + u * 3) as usize * 2048;
             let mut unit = img.plain[at..at + 6144].to_vec();
-            assert!(libfreemkv::aacs::content::encrypt_unit(&mut unit, &key));
+            assert!(crate::aacs::content::encrypt_unit(&mut unit, &key));
             img.image[at..at + 6144].copy_from_slice(&unit);
         }
     }
@@ -717,30 +710,30 @@ fn manual_disc(img: &EncryptedBdImage, uk_ro: &[u8], titles: &[&[usize]]) -> Dis
         .iter()
         .enumerate()
         .map(|(t, files)| {
-            let extents: Vec<libfreemkv::disc::Extent> = files
+            let extents: Vec<crate::disc::Extent> = files
                 .iter()
-                .map(|&f| libfreemkv::disc::Extent {
+                .map(|&f| crate::disc::Extent {
                     start_lba: img.files[f].0,
                     sector_count: img.files[f].1,
                 })
                 .collect();
-            libfreemkv::DiscTitle {
+            crate::DiscTitle {
                 selection_evidence: Default::default(),
                 playlist: format!("{t:05}.mpls"),
                 size_bytes: extents.iter().map(|e| e.sector_count as u64 * 2048).sum(),
                 extents,
-                ..libfreemkv::DiscTitle::empty()
+                ..crate::DiscTitle::empty()
             }
         })
         .collect();
     let capacity = (img.image.len() / 2048) as u32;
-    let hash = libfreemkv::aacs::inf::disc_hash_hex(&libfreemkv::aacs::inf::disc_hash(uk_ro));
+    let hash = crate::aacs::inf::disc_hash_hex(&crate::aacs::inf::disc_hash(uk_ro));
     Disc {
         volume_id: "KU_E1_FMTS".into(),
-        format: libfreemkv::DiscFormat::Fmts,
+        format: crate::DiscFormat::Fmts,
         titles,
         aacs: Some(
-            libfreemkv::test_util::aacs_state()
+            crate::test_util::aacs_state()
                 .disc_hash(hash)
                 .volume_id(VID)
                 .uk_ro(uk_ro.to_vec())
@@ -773,7 +766,7 @@ pub(crate) fn clear_folder(dir: &Path) {
 #[test]
 fn keydb_then_unreadable_answers_its_first_request() {
     let fx = bd_image(&[Some(K1)], 1);
-    let scope = libfreemkv::keys::KeyScope::Titles(vec![0]);
+    let scope = crate::keys::KeyScope::Titles(vec![0]);
     let specs: &[(Answer, &[[u8; 16]])] =
         &[(Answer::Keydb, &[K2]), (Answer::KeydbThenUnreadable, &[K1])];
     let calls = Calls::default();
@@ -781,7 +774,7 @@ fn keydb_then_unreadable_answers_its_first_request() {
     assert!(set.is_ok(), "{:?} after {:?}", set.err(), calls.all());
 }
 // Synthetic complete roster for selection-policy tests, not a real schema parser.
-pub(crate) fn authored_episodes(titles: &mut [libfreemkv::DiscTitle], members: &[usize]) {
+pub(crate) fn authored_episodes(titles: &mut [crate::DiscTitle], members: &[usize]) {
     let title_count = titles.len();
     let mut identities = std::collections::HashMap::new();
     let mut orders = std::collections::HashMap::new();
@@ -804,7 +797,7 @@ pub(crate) fn authored_episodes(titles: &mut [libfreemkv::DiscTitle], members: &
     }
     for (index, title) in titles.iter_mut().enumerate() {
         title.playlist_id = index as u16;
-        title.selection_evidence.episodes = libfreemkv::disc::EpisodeEvidence::Authored {
+        title.selection_evidence.episodes = crate::disc::EpisodeEvidence::Authored {
             roster: "fixture:complete-menu".into(),
             title_count,
             ordinal: orders.get(&index).copied(),
@@ -813,17 +806,12 @@ pub(crate) fn authored_episodes(titles: &mut [libfreemkv::DiscTitle], members: &
 }
 
 /// One clip-identified title with one audio stream (PID 0x1100) in `language`.
-pub(crate) fn clip_title(
-    id: u16,
-    program: &str,
-    secs: f64,
-    language: &str,
-) -> libfreemkv::DiscTitle {
-    let mut title = libfreemkv::DiscTitle::empty();
+pub(crate) fn clip_title(id: u16, program: &str, secs: f64, language: &str) -> crate::DiscTitle {
+    let mut title = crate::DiscTitle::empty();
     title.playlist_id = id;
     title.playlist = format!("{id:05}.mpls");
     title.duration_secs = secs;
-    title.clips = vec![libfreemkv::Clip {
+    title.clips = vec![crate::Clip {
         marks_on_pes_clock: true,
         clip_id: program.into(),
         in_time: 90,
@@ -833,26 +821,24 @@ pub(crate) fn clip_title(
         feed_span: None,
     }];
     title.selection_evidence.segments = ContentSegment::from_clips(&title.clips);
-    title
-        .streams
-        .push(libfreemkv::Stream::Audio(libfreemkv::AudioStream {
-            pid: 0x1100,
-            codec: libfreemkv::Codec::TrueHd,
-            channels: libfreemkv::AudioChannels::Stereo,
-            language: language.into(),
-            sample_rate: libfreemkv::SampleRate::S48,
-            secondary: false,
-            purpose: libfreemkv::LabelPurpose::Normal,
-            label: Default::default(),
-        }));
+    title.streams.push(crate::Stream::Audio(crate::AudioStream {
+        pid: 0x1100,
+        codec: crate::Codec::TrueHd,
+        channels: crate::AudioChannels::Stereo,
+        language: language.into(),
+        sample_rate: crate::SampleRate::S48,
+        secondary: false,
+        purpose: crate::LabelPurpose::Normal,
+        label: Default::default(),
+    }));
     title
 }
 
 /// A two-hour title whose cells are `extents`, with one audio track.
-pub(crate) fn audio_title(extents: &[(u32, u32)], language: &str) -> libfreemkv::DiscTitle {
+pub(crate) fn audio_title(extents: &[(u32, u32)], language: &str) -> crate::DiscTitle {
     let extents: Vec<_> = extents
         .iter()
-        .map(|&(start_lba, sector_count)| libfreemkv::disc::Extent {
+        .map(|&(start_lba, sector_count)| crate::disc::Extent {
             start_lba,
             sector_count,
         })
@@ -868,24 +854,22 @@ pub(crate) fn audio_title(extents: &[(u32, u32)], language: &str) -> libfreemkv:
 
 /// Tag `title`'s one audio stream English and add a German AC-3 one no packet carries: two
 /// tracks a mux can mark default.
-pub(crate) fn add_german_audio(title: &mut libfreemkv::DiscTitle) {
+pub(crate) fn add_german_audio(title: &mut crate::DiscTitle) {
     for stream in &mut title.streams {
-        if let libfreemkv::Stream::Audio(a) = stream {
+        if let crate::Stream::Audio(a) = stream {
             a.language = "eng".into();
         }
     }
-    title
-        .streams
-        .push(libfreemkv::Stream::Audio(libfreemkv::AudioStream {
-            pid: AUDIO_PID + 1,
-            codec: libfreemkv::Codec::Ac3,
-            channels: libfreemkv::AudioChannels::Stereo,
-            language: "deu".into(),
-            sample_rate: libfreemkv::SampleRate::S48,
-            secondary: false,
-            purpose: libfreemkv::LabelPurpose::Normal,
-            label: Default::default(),
-        }));
+    title.streams.push(crate::Stream::Audio(crate::AudioStream {
+        pid: AUDIO_PID + 1,
+        codec: crate::Codec::Ac3,
+        channels: crate::AudioChannels::Stereo,
+        language: "deu".into(),
+        sample_rate: crate::SampleRate::S48,
+        secondary: false,
+        purpose: crate::LabelPurpose::Normal,
+        label: Default::default(),
+    }));
 }
 
 /// Each track's language in the MKV at `path`, and whether it is a default track: no
@@ -907,7 +891,7 @@ pub(crate) fn default_flags(path: &Path) -> Vec<(String, bool)> {
 
 /// Two cuts of one programme: shared clips "a" and "c" around a per-language "b-<lang>".
 /// MainMovie is title 0 (eng) unless German is wanted, then title 1 (deu).
-pub(crate) fn branch_titles() -> Vec<libfreemkv::DiscTitle> {
+pub(crate) fn branch_titles() -> Vec<crate::DiscTitle> {
     ["eng", "deu"]
         .into_iter()
         .enumerate()
@@ -915,7 +899,7 @@ pub(crate) fn branch_titles() -> Vec<libfreemkv::DiscTitle> {
             let mut title = clip_title(id as u16, "a", 300.0, language);
             title.clips = ["a", &format!("b-{language}"), "c"]
                 .into_iter()
-                .map(|clip| libfreemkv::Clip {
+                .map(|clip| crate::Clip {
                     marks_on_pes_clock: true,
                     clip_id: clip.into(),
                     ..title.clips[0].clone()
@@ -944,8 +928,8 @@ pub(crate) use assert_err;
 pub(crate) fn marked(
     sectors: u32,
     marker: u8,
-    mut fail: impl FnMut(u32, u16) -> Option<libfreemkv::Error> + Send,
-) -> FnReader<impl FnMut(u32, u16, &mut [u8]) -> libfreemkv::Result<()> + Send> {
+    mut fail: impl FnMut(u32, u16) -> Option<crate::Error> + Send,
+) -> FnReader<impl FnMut(u32, u16, &mut [u8]) -> crate::Result<()> + Send> {
     fn_reader(sectors, move |lba, count, buf: &mut [u8]| {
         if let Some(e) = fail(lba, count) {
             return Err(e);
@@ -966,12 +950,12 @@ pub(crate) fn clean(sectors: u32) -> impl SectorSource {
 }
 
 /// A marginal (RECOVERED) read error at `lba`: a sweep skips it without its damage cooldown.
-pub(crate) fn marginal(lba: u32) -> libfreemkv::Error {
-    libfreemkv::Error::DiscRead {
+pub(crate) fn marginal(lba: u32) -> crate::Error {
+    crate::Error::DiscRead {
         sector: lba.into(),
-        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
-        sense: Some(libfreemkv::scsi::ScsiSense {
-            sense_key: libfreemkv::scsi::SENSE_KEY_RECOVERED_ERROR,
+        status: Some(crate::scsi::SCSI_STATUS_CHECK_CONDITION),
+        sense: Some(crate::scsi::ScsiSense {
+            sense_key: crate::scsi::SENSE_KEY_RECOVERED_ERROR,
             asc: 0x17,
             ascq: 0x01,
         }),
@@ -982,7 +966,7 @@ pub(crate) fn marginal(lba: u32) -> libfreemkv::Error {
 pub(crate) fn heals_after(
     bad: u32,
     mut times: u32,
-) -> impl FnMut(u32, u16) -> Option<libfreemkv::Error> + Send {
+) -> impl FnMut(u32, u16) -> Option<crate::Error> + Send {
     move |lba, count| {
         let hit = lba <= bad && bad < lba + u32::from(count) && times > 0;
         times -= u32::from(hit);
@@ -991,10 +975,10 @@ pub(crate) fn heals_after(
 }
 
 /// A read the bus lost.
-pub(crate) fn dead_bus() -> libfreemkv::Error {
-    libfreemkv::Error::ScsiError {
-        opcode: libfreemkv::scsi::SCSI_READ_10,
-        status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+pub(crate) fn dead_bus() -> crate::Error {
+    crate::Error::ScsiError {
+        opcode: crate::scsi::SCSI_READ_10,
+        status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
         sense: None,
     }
 }
@@ -1037,7 +1021,7 @@ pub(crate) fn edit_map(path: &Path, edit: impl FnOnce(&mut crate::Mapfile)) {
 pub(crate) fn filled(
     sectors: u32,
     fill: u8,
-    mut fail: impl FnMut(u32, u16) -> Option<libfreemkv::Error> + Send,
+    mut fail: impl FnMut(u32, u16) -> Option<crate::Error> + Send,
 ) -> impl SectorSource {
     fn_reader(sectors, move |lba, count, buf: &mut [u8]| {
         buf.fill(fill);
@@ -1046,11 +1030,11 @@ pub(crate) fn filled(
 }
 
 /// A failed read at `lba`: CHECK CONDITION with this sense.
-pub(crate) fn sense_error(lba: u32, sense_key: u8, asc: u8) -> libfreemkv::Error {
-    libfreemkv::Error::DiscRead {
+pub(crate) fn sense_error(lba: u32, sense_key: u8, asc: u8) -> crate::Error {
+    crate::Error::DiscRead {
         sector: lba.into(),
-        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
-        sense: Some(libfreemkv::scsi::ScsiSense {
+        status: Some(crate::scsi::SCSI_STATUS_CHECK_CONDITION),
+        sense: Some(crate::scsi::ScsiSense {
             sense_key,
             asc,
             ascq: 0x00,
@@ -1059,12 +1043,12 @@ pub(crate) fn sense_error(lba: u32, sense_key: u8, asc: u8) -> libfreemkv::Error
 }
 
 /// An ordinary bad sector: an unrecovered read error.
-pub(crate) fn medium_error(lba: u32) -> libfreemkv::Error {
+pub(crate) fn medium_error(lba: u32) -> crate::Error {
     sense_error(lba, 0x03, 0x11)
 }
 
 /// Whether a read fails, by its first sector and its count.
-pub(crate) type Before = Box<dyn FnMut(u32, u16) -> Option<libfreemkv::Error> + Send>;
+pub(crate) type Before = Box<dyn FnMut(u32, u16) -> Option<crate::Error> + Send>;
 
 /// An ISO 9660 volume descriptor of the disc labelled `label`.
 pub(crate) fn pvd(label: u8) -> Vec<u8> {
@@ -1081,7 +1065,7 @@ pub(crate) fn pvd(label: u8) -> Vec<u8> {
 pub(crate) fn labelled(
     label: u8,
     sectors: u32,
-    mut fail: impl FnMut(u32, u16) -> Option<libfreemkv::Error> + Send,
+    mut fail: impl FnMut(u32, u16) -> Option<crate::Error> + Send,
 ) -> impl SectorSource {
     fn_reader(sectors, move |lba, count, buf: &mut [u8]| {
         buf.fill(0x5A);
@@ -1129,18 +1113,18 @@ pub(crate) fn image_of_a(disc: usize, len: usize) -> Vec<u8> {
 
 /// Every pass tick reported, in order.
 #[derive(Default)]
-pub(crate) struct PassTicks(Mutex<Vec<libfreemkv::progress::PassProgress>>);
+pub(crate) struct PassTicks(Mutex<Vec<crate::progress::PassProgress>>);
 
-impl libfreemkv::Events for PassTicks {
-    fn event(&self, e: &libfreemkv::Event<'_>) {
-        if let libfreemkv::Event::Pass(p) = e {
+impl crate::Events for PassTicks {
+    fn event(&self, e: &crate::event::Event<'_>) {
+        if let crate::event::Event::Pass(p) = e {
             self.0.lock().unwrap().push((*p).clone());
         }
     }
 }
 
 impl PassTicks {
-    pub(crate) fn all(&self) -> Vec<libfreemkv::progress::PassProgress> {
+    pub(crate) fn all(&self) -> Vec<crate::progress::PassProgress> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -1232,7 +1216,7 @@ impl<R: SectorSource> crate::PassHost for Host<R> {
         (self.on_reader)();
         &mut self.reader
     }
-    fn recover_transport(&mut self, attempt: u32, _e: &libfreemkv::Error) -> bool {
+    fn recover_transport(&mut self, attempt: u32, _e: &crate::Error) -> bool {
         self.lost.push(attempt);
         (self.on_lost)()
     }
@@ -1242,11 +1226,11 @@ impl<R: SectorSource> crate::PassHost for Host<R> {
 }
 
 /// A clear disc of `titles`.
-pub(crate) fn disc_of(titles: Vec<libfreemkv::DiscTitle>) -> Disc {
+pub(crate) fn disc_of(titles: Vec<crate::DiscTitle>) -> Disc {
     Disc {
-        format: libfreemkv::DiscFormat::Dvd,
+        format: crate::DiscFormat::Dvd,
         titles,
-        content_format: libfreemkv::ContentFormat::DvdPs,
+        content_format: crate::ContentFormat::DvdPs,
         ..blank_disc(1)
     }
 }
@@ -1282,8 +1266,8 @@ impl Ticks {
 
 fn run_held(
     plan: &crate::Plan,
-    (disc, reader): (&Disc, &mut dyn libfreemkv::SectorSource),
-    keys: Option<libfreemkv::keys::KeyRing>,
+    (disc, reader): (&Disc, &mut dyn crate::SectorSource),
+    keys: Option<crate::keys::KeyRing>,
     sink: &dyn crate::Sink,
 ) -> crate::Result<crate::Report> {
     let with = crate::RunWith {
@@ -1298,7 +1282,7 @@ fn run_held(
 // One pass of `job` into the image at `iso`, as a front end that holds the disc runs it.
 pub(crate) fn run_image(
     disc: &Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    reader: &mut dyn crate::SectorSource,
     iso: &Path,
     (job, multipass): (&crate::Job, bool),
     sink: &dyn crate::Sink,
@@ -1321,11 +1305,11 @@ pub(crate) fn run_image(
 // The disc's files into the folder at `dest`, as a front end that holds the disc runs it.
 pub(crate) fn run_tree(
     disc: &Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    reader: &mut dyn crate::SectorSource,
     dest: &Path,
-    (force, keys): (bool, Option<&libfreemkv::keys::KeyRing>),
+    (force, keys): (bool, Option<&crate::keys::KeyRing>),
     sink: &dyn crate::Sink,
-) -> crate::Result<libfreemkv::ExtractResult> {
+) -> crate::Result<crate::ExtractResult> {
     let plan = crate::Plan {
         source: "disc://".into(),
         dest: format!("dir://{}", dest.display()),

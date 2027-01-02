@@ -19,7 +19,10 @@ use crate::disc::ScanReads;
 use crate::disc::{ContentFormat, Extent};
 use crate::error::{Error, Result};
 use crate::halt::{Halt, Liveness};
-use crate::keysource::{DiscInputs, DiscInputsCtx, KeySource, MIN_SAMPLE_UNITS, UnitKeyResolution};
+use crate::keysource::{
+    DiscInputs, DiscInputsCtx, Error as SourceError, KeySource, MIN_SAMPLE_UNITS, Miss,
+    UnitKeyResolution,
+};
 use crate::sector::SectorSource;
 use crate::session::KeySourceFactory;
 use std::collections::HashMap;
@@ -372,7 +375,8 @@ impl Run<'_> {
             drop(busy);
             match answer {
                 Ok(answer) => {
-                    let (keys, miss) = (answer.keys, answer.miss_path);
+                    let keys = answer.keys;
+                    let no_vid = answer.miss == Some(Miss::NoVid);
                     tracing::info!(
                         target: "freemkv::keys",
                         who,
@@ -387,23 +391,18 @@ impl Run<'_> {
                     let matched = answer.matched || (forensic && source.gave);
                     source.gave |= !forensic && !keys.is_empty();
                     source.empties += u8::from(!forensic && keys.is_empty());
-                    self.km_needs_vid |= miss.contains(&KeyNode::NoVid);
+                    self.km_needs_vid |= no_vid;
                     let (path, outcome) = match (keys.is_empty(), matched) {
                         (false, _) => (vec![KeyNode::FoundUnitKeys], KeyOutcome::Resolved),
                         // The source's own reason (e.g. `NoVid`: `MissingVid`), else a bare no-key.
-                        (true, true) => {
-                            let outcome = if miss.contains(&KeyNode::NoVid) {
-                                KeyOutcome::MissingVid
-                            } else {
-                                KeyOutcome::NoKey
-                            };
-                            let why = if miss.is_empty() {
-                                vec![KeyNode::NoDerivableKey]
-                            } else {
-                                miss
-                            };
-                            ([vec![KeyNode::MatchedDisc], why].concat(), outcome)
-                        }
+                        (true, true) if no_vid => (
+                            vec![KeyNode::MatchedDisc, KeyNode::NoVid],
+                            KeyOutcome::MissingVid,
+                        ),
+                        (true, true) => (
+                            vec![KeyNode::MatchedDisc, KeyNode::NoDerivableKey],
+                            KeyOutcome::NoKey,
+                        ),
                         (true, false) => (vec![KeyNode::NoEntry], KeyOutcome::NoKey),
                     };
                     self.trace.keys.push(KeyStep {
@@ -422,12 +421,13 @@ impl Run<'_> {
                         )
                     });
                 }
-                Err(Error::Halted) => {
+                Err(SourceError::Halted) => {
                     // A source stopped mid-request: the request went out (minor 1).
                     self.unanswered(i);
                     return Err(Error::Halted);
                 }
                 Err(e) => {
+                    let e = ctx.error_of(e);
                     let waited = self.clock.now().saturating_sub(start);
                     if src.last_failure_was_transport() && waited < NO_ANSWER_WINDOW {
                         tracing::info!(

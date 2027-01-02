@@ -82,8 +82,8 @@ fn ssrf_rejected_url_is_dropped() {
 
 // ── KU-E1: the front door (KU §3.2) ─────────────────────────────────────
 
+use crate::keys::{DecryptStatus, KeyRing, KeyScope};
 use crate::test_fixtures::{Answer, Calls, K1, K2, bd_image, factory, logged};
-use libfreemkv::keys::{DecryptStatus, KeyRing, KeyScope};
 
 /// EK5 (KU §2.5): MKV/M2TS/MP4/… → `Titles(selected)`, a plain rip `Titles([main])`;
 /// decrypted ISO or folder → `WholeDisc`; raw copy → `None` (no key call).
@@ -255,7 +255,7 @@ fn resolve_for_rip_honours_halt() {
     let fx = bd_image(&[Some(K1)], 1);
     let calls = Calls::default();
     let f = factory(&[(Answer::Online, &[K1])], &calls);
-    let halt = libfreemkv::Halt::new();
+    let halt = crate::Halt::new();
     halt.cancel();
     let r = resolve_for_rip(
         &fx.disc,
@@ -265,17 +265,17 @@ fn resolve_for_rip_honours_halt() {
         None,
         Some(&halt),
     );
-    assert!(matches!(r, Err(libfreemkv::Error::Halted)), "{r:?}");
+    assert!(matches!(r, Err(crate::Error::Halted)), "{r:?}");
     assert_eq!(calls.len(), 0);
 }
 
 // A source that reports each chunk it moves on the op's progress (§2.7, T29).
 struct Trickle;
-impl libfreemkv::KeySource for Trickle {
+impl crate::KeySource for Trickle {
     fn get_unit_keys(
         &self,
-        ctx: &dyn libfreemkv::keysource::ResolveCtx,
-    ) -> libfreemkv::Result<Vec<libfreemkv::aacs::UnitKey>> {
+        ctx: &dyn crate::keysource::ResolveCtx,
+    ) -> Result<Vec<crate::aacs::UnitKey>, crate::keysource::Error> {
         if let Some(p) = ctx.progress() {
             p.bump();
         }
@@ -288,9 +288,9 @@ impl libfreemkv::KeySource for Trickle {
 #[test]
 fn resolve_for_rip_observed_hands_the_progress_to_each_source() {
     let fx = bd_image(&[Some(K1)], 1);
-    let f: libfreemkv::KeySourceFactory =
-        std::sync::Arc::new(|| vec![Box::new(Trickle) as Box<dyn libfreemkv::KeySource>]);
-    let progress = libfreemkv::halt::Liveness::new();
+    let f: crate::KeySourceFactory =
+        std::sync::Arc::new(|| vec![Box::new(Trickle) as Box<dyn crate::KeySource>]);
+    let progress = crate::halt::Liveness::new();
     let (_, _) = resolve_for_rip_observed(
         &fx.disc,
         &mut fx.source(),
@@ -367,7 +367,7 @@ fn covers_scope_needs_this_discs_aacs_set_over_the_scope() {
     let other = bd_image(&[Some(K1)], 1);
     assert_ne!(other.disc.media_id(), fx.disc.media_id());
     assert!(!covers_scope(&set, &other.disc, &main));
-    let old = |s: &KeyRing, d: &libfreemkv::Disc, sc: &KeyScope| {
+    let old = |s: &KeyRing, d: &crate::Disc, sc: &KeyScope| {
         let aacs_titles = d.aacs.is_some() && *sc != KeyScope::None;
         s.is_for(&d.media_id()) && s.covers(sc) && (s.is_aacs() || !aacs_titles)
     };
@@ -414,7 +414,7 @@ fn a_stop_ends_the_host_certificate_read_of_a_pipe_keydb() {
     let path = dir.path().join("keydb.cfg");
     let made = std::process::Command::new("mkfifo").arg(&path).status();
     assert!(made.expect("mkfifo").success());
-    let halt = libfreemkv::Halt::new();
+    let halt = crate::Halt::new();
     let (tx, rx) = std::sync::mpsc::channel();
     let (read, under) = (path.clone(), halt.clone());
     std::thread::spawn(move || {
@@ -438,11 +438,11 @@ fn a_loose_clip_scan_honours_the_stop() {
     let scans = std::rc::Rc::new(std::cell::Cell::new(0));
     let seen = scans.clone();
     crate::image::scan_hook::set(move |_| seen.set(seen.get() + 1));
-    let halt = libfreemkv::Halt::new();
+    let halt = crate::Halt::new();
     halt.cancel();
     let (set, _) = resolve_loose_clip(&clip, &f, Some(&halt));
     crate::image::scan_hook::clear();
-    assert!(matches!(set, Err(libfreemkv::Error::Halted)), "{set:?}");
+    assert!(matches!(set, Err(crate::Error::Halted)), "{set:?}");
     assert_eq!(scans.get(), 0, "the stopped scan does no work");
     assert_eq!(calls.len(), 0);
 }
@@ -554,14 +554,14 @@ fn a_loose_clip_surfaces_a_read_error_from_its_disc_folder() {
     let (set, _) = resolve_loose_clip(&clip, &f, None);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
-        readable || matches!(set, Err(libfreemkv::Error::IoError { .. })),
+        readable || matches!(set, Err(crate::Error::IoError { .. })),
         "{set:?}"
     );
 }
 
 #[test]
 fn a_file_changed_under_the_scan_is_not_a_clip_with_no_key() {
-    use libfreemkv::Error as E;
+    use crate::Error as E;
     let changed = E::DirImageFileChanged {
         path: "BDMV/index.bdmv".into(),
     };

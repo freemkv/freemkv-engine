@@ -151,34 +151,34 @@ fn forced_builder_leaves_the_normal_side_alone() {
     assert!(!j.streams.is_all());
 }
 
-fn audio_stream(pid: u16, lang: &str) -> libfreemkv::Stream {
-    libfreemkv::Stream::Audio(libfreemkv::AudioStream {
+fn audio_stream(pid: u16, lang: &str) -> crate::Stream {
+    crate::Stream::Audio(crate::AudioStream {
         pid,
-        codec: libfreemkv::Codec::TrueHd,
-        channels: libfreemkv::AudioChannels::Stereo,
+        codec: crate::Codec::TrueHd,
+        channels: crate::AudioChannels::Stereo,
         language: lang.into(),
-        sample_rate: libfreemkv::SampleRate::S48,
+        sample_rate: crate::SampleRate::S48,
         secondary: false,
-        purpose: libfreemkv::LabelPurpose::Normal,
+        purpose: crate::LabelPurpose::Normal,
         label: Default::default(),
     })
 }
 
-fn sub_stream(pid: u16, lang: &str, forced: bool) -> libfreemkv::Stream {
-    libfreemkv::Stream::Subtitle(libfreemkv::SubtitleStream {
+fn sub_stream(pid: u16, lang: &str, forced: bool) -> crate::Stream {
+    crate::Stream::Subtitle(crate::SubtitleStream {
         pid,
-        codec: libfreemkv::Codec::Pgs,
+        codec: crate::Codec::Pgs,
         language: lang.into(),
         forced,
-        qualifier: libfreemkv::LabelQualifier::None,
+        qualifier: crate::LabelQualifier::None,
         codec_data: None,
     })
 }
 
 /// deu and eng each exist on BOTH sides of the forced flag, so a resolve
 /// that ignored the flag would keep two PIDs where one is correct.
-fn split_title() -> libfreemkv::DiscTitle {
-    let mut t = libfreemkv::DiscTitle::empty();
+fn split_title() -> crate::DiscTitle {
+    let mut t = crate::DiscTitle::empty();
     t.streams = vec![
         audio_stream(0x1100, "deu"),
         sub_stream(0x1200, "deu", false),
@@ -204,7 +204,7 @@ fn resolve_routes_the_two_subtitle_sides_independently() {
     let sel = choice.resolve(&split_title()).unwrap();
     assert_eq!(
         sel.subtitle,
-        libfreemkv::PidFilter::Only(vec![0x1200, 0x1211]),
+        crate::PidFilter::Only(vec![0x1200, 0x1211]),
         "German FULL subtitle union English FORCED subtitle"
     );
 
@@ -219,7 +219,7 @@ fn resolve_routes_the_two_subtitle_sides_independently() {
     };
     assert_eq!(
         swapped.resolve(&split_title()).unwrap().subtitle,
-        libfreemkv::PidFilter::Only(vec![0x1201, 0x1210])
+        crate::PidFilter::Only(vec![0x1201, 0x1210])
     );
 
     // And a single list still ignores forcedness: both German PIDs.
@@ -229,6 +229,6 @@ fn resolve_routes_the_two_subtitle_sides_independently() {
     };
     assert_eq!(
         plain.resolve(&split_title()).unwrap().subtitle,
-        libfreemkv::PidFilter::Only(vec![0x1200, 0x1210])
+        crate::PidFilter::Only(vec![0x1200, 0x1210])
     );
 }

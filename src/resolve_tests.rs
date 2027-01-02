@@ -1,15 +1,15 @@
 use super::*;
 
-fn disc(encrypted: bool) -> libfreemkv::Disc {
-    libfreemkv::Disc {
-        format: libfreemkv::DiscFormat::BluRay,
+fn disc(encrypted: bool) -> crate::Disc {
+    crate::Disc {
+        format: crate::DiscFormat::BluRay,
         encrypted,
         ..crate::test_fixtures::blank_disc(1)
     }
 }
 
-fn aacs() -> libfreemkv::AacsState {
-    libfreemkv::test_util::aacs_state().build()
+fn aacs() -> crate::AacsState {
+    crate::test_util::aacs_state().build()
 }
 
 #[test]
@@ -26,7 +26,7 @@ fn gate_without_a_set_refuses_disc_banked_keys() {
     let mut d = disc(true);
     d.aacs = Some(aacs());
     let e = ensure_decryptable_with(&d, false, None).unwrap_err();
-    assert_eq!(e.code(), libfreemkv::error::E_NO_DISC_KEY, "{e}");
+    assert_eq!(e.code(), crate::error::E_NO_DISC_KEY, "{e}");
 }
 
 #[test]
@@ -35,10 +35,10 @@ fn gate_without_a_set_surfaces_a_key_source_failure() {
     // close. Deleting its body lets this encrypted-but-unresolved disc pass
     // as decryptable; the gate must instead surface the key-service failure.
     let mut d = disc(true);
-    d.aacs_error = Some(libfreemkv::Error::KeyServiceUnavailable);
+    d.aacs_error = Some(crate::Error::KeyServiceUnavailable);
     assert!(matches!(
         ensure_decryptable_with(&d, false, None),
-        Err(libfreemkv::Error::KeyServiceUnavailable)
+        Err(crate::Error::KeyServiceUnavailable)
     ));
 }
 
@@ -49,19 +49,19 @@ fn gate_without_a_set_surfaces_a_key_source_failure() {
 #[test]
 fn gate_without_a_set_surfaces_an_unauthorized_key_service_as_itself() {
     let mut d = disc(true);
-    d.aacs_error = Some(libfreemkv::Error::KeyServiceUnauthorized);
+    d.aacs_error = Some(crate::Error::KeyServiceUnauthorized);
     assert!(matches!(
         ensure_decryptable_with(&d, false, None),
-        Err(libfreemkv::Error::KeyServiceUnauthorized)
+        Err(crate::Error::KeyServiceUnauthorized)
     ));
 }
 
 #[test]
 fn gate_without_a_set_surfaces_a_rate_limited_key_service_as_itself() {
     let mut d = disc(true);
-    d.aacs_error = Some(libfreemkv::Error::KeyServiceRateLimited);
+    d.aacs_error = Some(crate::Error::KeyServiceRateLimited);
     assert!(matches!(
         ensure_decryptable_with(&d, false, None),
-        Err(libfreemkv::Error::KeyServiceRateLimited)
+        Err(crate::Error::KeyServiceRateLimited)
     ));
 }

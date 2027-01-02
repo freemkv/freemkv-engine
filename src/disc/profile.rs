@@ -248,7 +248,7 @@ impl DiscProfile {
     /// Build the normalized profile from a scanned [`Disc`].
     pub fn from_disc(disc: &Disc) -> Self {
         // The scan pre-sorts titles so `titles[0]` is the selected main feature
-        // (`sort_titles_by_main_feature`), so the main title is index 0 whenever
+        // (`titles::sort_main_feature`), so the main title is index 0 whenever
         // any title exists.
         let main_title = 0;
         let titles = disc

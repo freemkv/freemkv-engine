@@ -3,7 +3,7 @@
 //! `Sink` is how the engine talks to the outside world without printing. The
 //! CLI's impl prints; a server's updates its job state; a desktop UI marshals
 //! to its UI thread. It also carries cancellation: the engine polls
-//! [`Sink::should_cancel`] and passes a Stop on to libfreemkv as its `Halt` token.
+//! [`Sink::should_cancel`] and passes a Stop on as a `Halt` token.
 
 use crate::engine_halt::EngineHalt;
 
@@ -67,7 +67,7 @@ pub enum Event<'a> {
     TitleDone {
         idx: usize,
         dest: &'a str,
-        result: Result<&'a libfreemkv::MuxOutcome, &'a std::io::Error>,
+        result: Result<&'a crate::MuxOutcome, &'a std::io::Error>,
     },
     /// [`crate::run_titles`] or [`crate::run_episodes`] skipped title `idx`: an incidental stub in a
     /// multi-title rip (`empty` when it held no streams, else it could not be decrypted).
@@ -89,13 +89,13 @@ pub enum Event<'a> {
     },
     /// A verified file replaced the existing one at `path`.
     Replaced { path: &'a std::path::Path },
-    /// A mux's output `dest` opened for `title` as it will be written (libfreemkv's
+    /// A mux's output `dest` opened for `title` as it will be written (the mux's
     /// `Event::OutputOpened`): where a front end prints the pre-mux notes. `file` is the
     /// opened file's identity (device and inode, or volume serial and file index), read from
     /// the mux's own handle; `None` for a non-file sink or when it could not be read.
     OutputOpened {
         dest: &'a str,
-        title: &'a libfreemkv::DiscTitle,
+        title: &'a crate::DiscTitle,
         file: Option<(u64, u64)>,
     },
     /// [`crate::run()`] opened and scanned its source: the drive's device path (`None` for
@@ -104,17 +104,17 @@ pub enum Event<'a> {
     /// has none.
     SourceOpened {
         device: Option<&'a str>,
-        disc: &'a libfreemkv::Disc,
+        disc: &'a crate::Disc,
     },
     /// [`crate::run()`]'s key acquisition ended: the per-source walk, and the ring (`None`
     /// when it refused; the refusal is the run's error).
     Keys {
-        trace: &'a libfreemkv::aacs::trace::ResolutionTrace,
-        ring: Option<&'a libfreemkv::keys::KeyRing>,
+        trace: &'a crate::aacs::trace::ResolutionTrace,
+        ring: Option<&'a crate::keys::KeyRing>,
     },
     /// A recovery pass's raw progress (damage, retries), beside the derived
     /// [`Progress`] the engine computes from it.
-    Pass(&'a libfreemkv::progress::PassProgress),
+    Pass(&'a crate::progress::PassProgress),
     /// A recovery loop milestone: a pass starting or ending, and why the passes ended.
     Recovery(&'a RecoveryEvent<'a>),
 }
@@ -155,10 +155,7 @@ pub enum RecoveryEvent<'a> {
     Converged { pass: u32 },
     /// Patch pass `pass` failed with `error` under [`crate::OnPatchFailure::Finish`]: the passes
     /// end; the recovery finishes with what was read or, on a dead bus or no disc, wedged.
-    PatchFailed {
-        pass: u32,
-        error: &'a libfreemkv::Error,
-    },
+    PatchFailed { pass: u32, error: &'a crate::Error },
     /// Pass `pass` recovered nothing (`recovered == 0`): the passes end.
     NoProgress { pass: u32, recovered: u64 },
     /// The end-of-recovery promotion was applied to `map` (`intact` is false when part of it failed
@@ -183,7 +180,7 @@ pub trait Sink: Send + Sync {
 
     /// The title a remux is about to mux. No scan calls this: fill a title tree from
     /// `disc.titles`.
-    fn title_opened(&self, _title: &libfreemkv::DiscTitle) {}
+    fn title_opened(&self, _title: &crate::DiscTitle) {}
 
     /// A progress tick. Called frequently; keep the impl cheap.
     fn progress(&self, _p: &Progress) {}
@@ -239,7 +236,7 @@ impl Sink for Tap<'_> {
     fn log(&self, level: Level, msg: &str) {
         self.inner.log(level, msg)
     }
-    fn title_opened(&self, title: &libfreemkv::DiscTitle) {
+    fn title_opened(&self, title: &crate::DiscTitle) {
         self.inner.title_opened(title)
     }
     fn progress(&self, p: &Progress) {

@@ -3,8 +3,8 @@
 use super::output_file;
 use super::rio::RemuxIo;
 use crate::engine_halt::EngineHalt;
+use crate::halt::WAIT_SLICE;
 use crate::sink::{Progress, Sink, Tap};
-use libfreemkv::halt::WAIT_SLICE;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 

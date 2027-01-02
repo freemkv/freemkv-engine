@@ -10,10 +10,10 @@ mod ticks;
 
 use disc::blank_disc;
 use fn_reader::fn_reader;
+use freemkv_engine::error::{Error, Result};
 use freemkv_engine::test_api::{CopyOptions, copy, copy_with};
 use freemkv_engine::{CopyResult, Mapfile, SectorStatus};
-use libfreemkv::error::{Error, Result};
-use libfreemkv::{DiscTitle, Extent, FileSectorSource, SectorSource};
+use freemkv_engine::{DiscTitle, Extent, FileSectorSource, SectorSource};
 use std::io::Write;
 use std::time::{Duration, Instant};
 use ticks::Ticks;
@@ -45,10 +45,10 @@ fn assert_all_nontrimmed(iso: &std::path::Path, r: &CopyResult, sectors: u32) {
 // Not the crate's own `Error::DiscRead`, the signal after classification.
 fn medium_error() -> Error {
     Error::ScsiError {
-        opcode: libfreemkv::scsi::SCSI_READ_10,
-        status: libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION,
-        sense: Some(libfreemkv::ScsiSense {
-            sense_key: libfreemkv::scsi::SENSE_KEY_MEDIUM_ERROR,
+        opcode: freemkv_engine::scsi::SCSI_READ_10,
+        status: freemkv_engine::scsi::SCSI_STATUS_CHECK_CONDITION,
+        sense: Some(freemkv_engine::ScsiSense {
+            sense_key: freemkv_engine::scsi::SENSE_KEY_MEDIUM_ERROR,
             asc: 0x11,
             ascq: 0x05,
         }),
@@ -95,7 +95,7 @@ fn test_halt_aborts_disc_copy_promptly() {
     let sectors: u32 = 60_000; // ~1000 batches at 60 sectors/batch
     let halt_after_reads = 5;
 
-    let op = libfreemkv::Halt::new();
+    let op = freemkv_engine::Halt::new();
     let mut reads = 0;
     let mut reader = fn_reader(sectors, |_, _, buf| {
         reads += 1;
@@ -160,7 +160,7 @@ fn test_file_sector_reader_round_trip() {
 fn test_disc_copy_halts_promptly_on_failing_reader() {
     let sectors: u32 = 1024 * 1024; // 2 GB
 
-    let op = libfreemkv::Halt::new();
+    let op = freemkv_engine::Halt::new();
     let mut reads = 0;
     let mut reader = fn_reader(sectors, |_, _, _| {
         reads += 1;
@@ -292,9 +292,9 @@ fn live_progress_never_reports_zero_filled_damage_as_good_bytes() {
     let mut reader = fn_reader(sectors, |lba, _, _| {
         Err(Error::DiscRead {
             sector: lba.into(),
-            status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
-            sense: Some(libfreemkv::ScsiSense {
-                sense_key: libfreemkv::scsi::SENSE_KEY_RECOVERED_ERROR,
+            status: Some(freemkv_engine::scsi::SCSI_STATUS_CHECK_CONDITION),
+            sense: Some(freemkv_engine::ScsiSense {
+                sense_key: freemkv_engine::scsi::SENSE_KEY_RECOVERED_ERROR,
                 asc: 0x17,
                 ascq: 0x01,
             }),

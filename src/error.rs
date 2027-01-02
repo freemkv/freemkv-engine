@@ -1,4 +1,4 @@
-//! Error types for libfreemkv.
+//! The error type of the engine.
 //!
 //! Every error is a code with structured data. No English text.
 //! Applications map codes to localized messages.
@@ -1691,7 +1691,6 @@ impl Error {
     }
 
     // The report of a reset, the drive's own or that of a reopened one.
-    #[cfg(feature = "rip")]
     pub(crate) fn reports_reset(&self) -> bool {
         self.scsi_sense()
             .is_some_and(crate::scsi::ScsiSense::is_reset)

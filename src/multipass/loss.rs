@@ -23,7 +23,7 @@ const UHD_BYTES_PER_SEC: f64 = 60_000_000.0 / 8.0;
 /// rate for the title's video (UHD, HD or SD, else its container: a program stream is DVD-class,
 /// a transport stream Blu-ray-class). Always finite and positive, so missing metadata never
 /// leaves a loss unmeasured.
-pub fn title_bytes_per_sec(title: &libfreemkv::DiscTitle) -> f64 {
+pub fn title_bytes_per_sec(title: &crate::DiscTitle) -> f64 {
     let size = if title.size_bytes > 0 {
         title.size_bytes
     } else {
@@ -54,17 +54,17 @@ pub fn title_bytes_per_sec(title: &libfreemkv::DiscTitle) -> f64 {
 }
 
 // The typical rate for a title's video class, for a title whose size or duration is missing.
-fn format_bytes_per_sec(title: &libfreemkv::DiscTitle) -> f64 {
-    use libfreemkv::Resolution as R;
+fn format_bytes_per_sec(title: &crate::DiscTitle) -> f64 {
+    use crate::Resolution as R;
     let video = title.streams.iter().find_map(|s| match s {
-        libfreemkv::Stream::Video(v) if !v.secondary => Some(v.resolution),
+        crate::Stream::Video(v) if !v.secondary => Some(v.resolution),
         _ => None,
     });
     match video {
         Some(R::R2160p | R::R4320p) => UHD_BYTES_PER_SEC,
         Some(R::R720p | R::R1080i | R::R1080p) => HD_BYTES_PER_SEC,
         Some(R::R480i | R::R480p | R::R576i | R::R576p) => SD_BYTES_PER_SEC,
-        Some(R::Unknown) | None if title.content_format == libfreemkv::ContentFormat::BdTs => {
+        Some(R::Unknown) | None if title.content_format == crate::ContentFormat::BdTs => {
             HD_BYTES_PER_SEC
         }
         Some(R::Unknown) | None => SD_BYTES_PER_SEC,
@@ -72,7 +72,7 @@ fn format_bytes_per_sec(title: &libfreemkv::DiscTitle) -> f64 {
 }
 
 /// Milliseconds of `title`'s playback that `bad_bytes` of it hold, at [`title_bytes_per_sec`].
-pub(crate) fn lost_ms_in_title(title: &libfreemkv::DiscTitle, bad_bytes: u64) -> f64 {
+pub(crate) fn lost_ms_in_title(title: &crate::DiscTitle, bad_bytes: u64) -> f64 {
     if bad_bytes == 0 {
         return 0.0;
     }
@@ -100,7 +100,7 @@ pub struct LossVerdict {
 /// `abort_on_lost_secs` (already [`effective_abort_secs`] for an ISO).
 pub fn loss_verdict(
     is_iso_output: bool,
-    titles: &[&libfreemkv::DiscTitle],
+    titles: &[&crate::DiscTitle],
     bad_ranges: &[(u64, u64)],
     abort_on_lost_secs: u64,
 ) -> LossVerdict {
@@ -162,13 +162,13 @@ pub fn effective_abort_secs(is_iso_output: bool, configured: u64) -> u64 {
 /// bitrate, no float — so a zero-bitrate title can never hide loss.
 pub fn abort_lost_bytes(
     output_is_iso: bool,
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     bad_ranges: &[(u64, u64)],
 ) -> u64 {
     if output_is_iso {
         range_bytes(bad_ranges)
     } else {
-        libfreemkv::disc::bytes_bad_in_title(title, bad_ranges)
+        crate::disc::bytes_bad_in_title(title, bad_ranges)
     }
 }
 
@@ -183,7 +183,7 @@ pub fn abort_lost_bytes(
 /// [`end_of_recovery_lost_ms`] so they cannot drift.
 pub(crate) fn loss_is_unscopable(
     is_iso: bool,
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     bad_ranges: &[(u64, u64)],
 ) -> bool {
     !is_iso && title.extents.is_empty() && !bad_ranges.is_empty()
@@ -196,7 +196,7 @@ pub(crate) fn loss_is_unscopable(
 /// aborts only the perfect (`0`) gate, through its byte count (`loss_aborts`).
 pub fn abort_lost_ms(
     output_is_iso: bool,
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     bad_ranges: &[(u64, u64)],
     title_bytes_per_sec: f64,
 ) -> f64 {
@@ -309,15 +309,9 @@ pub(super) fn recovery_is_complete(
 /// Playback milliseconds of `title` that `bad_ranges` hold; NaN when the title is
 /// [`loss_is_unscopable`]. Always the title's own, even for an ISO deliverable, whose ABORT GATE
 /// counts the whole disc (`abort_lost_bytes`).
-pub(super) fn end_of_recovery_lost_ms(
-    title: &libfreemkv::DiscTitle,
-    bad_ranges: &[(u64, u64)],
-) -> f64 {
+pub(super) fn end_of_recovery_lost_ms(title: &crate::DiscTitle, bad_ranges: &[(u64, u64)]) -> f64 {
     if loss_is_unscopable(false, title, bad_ranges) {
         return f64::NAN;
     }
-    lost_ms_in_title(
-        title,
-        libfreemkv::disc::bytes_bad_in_title(title, bad_ranges),
-    )
+    lost_ms_in_title(title, crate::disc::bytes_bad_in_title(title, bad_ranges))
 }

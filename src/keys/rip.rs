@@ -1,7 +1,7 @@
 //! AACS key-source orchestration and the rip's up-front key set, shared by every front-end.
 //!
 //! Both the CLI and the desktop UI build the SAME local-first ordered
-//! [`freemkv_keysources::KeySource`] list ([`key_source_factory`]) and resolve a rip's keys
+//! [`crate::KeySource`] list ([`key_source_factory`]) and resolve a rip's keys
 //! through one acquisition ([`resolve_for_rip`] and its `_traced` and `_observed` forms, or
 //! `open_image` for an image) before any output (keys-upfront design, KU §2.1):
 //! the resulting [`KeyRing`] lives in memory only and is handed to every pass and
@@ -9,8 +9,8 @@
 //!
 //! [`KeyParams`] is a thin, already-resolved shape, never re-interpreted here.
 
-use libfreemkv::aacs::trace::ResolutionTrace;
-use libfreemkv::keys::{AcquireOptions, DecryptStatus, KeyRing, KeyScope};
+use crate::aacs::trace::ResolutionTrace;
+use crate::keys::{AcquireOptions, DecryptStatus, KeyRing, KeyScope};
 
 /// A result with the per-source walk of its key resolution.
 pub type Traced<T> = (crate::Result<T>, ResolutionTrace);
@@ -43,14 +43,14 @@ pub struct KeyParams {
 /// first query, on the source's own worker, where the run's Stop (`ctx.halt()`) ends the wait.
 /// A lookup with no answer is retried up front until 60 s pass with no answer (J13); one that
 /// finds a non-public address is refused.
-pub fn key_sources(p: &KeyParams) -> Vec<Box<dyn freemkv_keysources::KeySource>> {
+pub fn key_sources(p: &KeyParams) -> Vec<Box<dyn crate::KeySource>> {
     warn_dropped_url(p);
     sources_quiet(p)
 }
 
 // `key_sources` without the dropped-URL warning (a factory warns once, at build).
-fn sources_quiet(p: &KeyParams) -> Vec<Box<dyn freemkv_keysources::KeySource>> {
-    let mut sources: Vec<Box<dyn freemkv_keysources::KeySource>> = Vec::new();
+fn sources_quiet(p: &KeyParams) -> Vec<Box<dyn crate::KeySource>> {
+    let mut sources: Vec<Box<dyn crate::KeySource>> = Vec::new();
 
     if !p.online_only
         && let Some(path) = &p.keydb_path
@@ -85,10 +85,10 @@ pub fn key_url_rejection(p: &KeyParams) -> Option<freemkv_keysources::KeyserverU
     freemkv_keysources::check_keyserver_url_static(url).err()
 }
 
-/// Build the [`libfreemkv::KeySourceFactory`] a rip's [`resolve_for_rip`] calls to build
+/// Build the [`crate::KeySourceFactory`] a rip's [`resolve_for_rip`] calls to build
 /// the ordered sources from `p`, with the J10 transient-URL rule of [`key_sources`].
 /// A dropped `key_url` is warned once, here, not on every call.
-pub fn key_source_factory(p: &KeyParams) -> libfreemkv::KeySourceFactory {
+pub fn key_source_factory(p: &KeyParams) -> crate::KeySourceFactory {
     warn_dropped_url(p);
     let p = p.clone();
     std::sync::Arc::new(move || sources_quiet(&p))
@@ -110,7 +110,7 @@ pub enum RipOutput {
 /// MainMovie pick with every audio kept (always title 0; `Titles([])` on a disc with no
 /// titles), so a rip that prefers another cut by audio language passes that title in
 /// `titles`; `WholeDisc` for a decrypted image; `None` for a raw copy, which makes no key call.
-pub fn rip_scope(disc: &libfreemkv::Disc, titles: &[usize], output: RipOutput) -> KeyScope {
+pub fn rip_scope(disc: &crate::Disc, titles: &[usize], output: RipOutput) -> KeyScope {
     match output {
         RipOutput::RawImage => KeyScope::None,
         RipOutput::DecryptedImage => KeyScope::WholeDisc,
@@ -121,7 +121,7 @@ pub fn rip_scope(disc: &libfreemkv::Disc, titles: &[usize], output: RipOutput) -
 
 // The titles a key scope covers for the main title with every audio kept: title 0 (none on
 // an empty disc). With no language wanted no cut outranks title 0, so no model is needed.
-pub(crate) fn main_scope(disc: &libfreemkv::Disc) -> Vec<usize> {
+pub(crate) fn main_scope(disc: &crate::Disc) -> Vec<usize> {
     (!disc.titles.is_empty()).then_some(0).into_iter().collect()
 }
 
@@ -134,12 +134,12 @@ pub(crate) fn main_scope(disc: &libfreemkv::Disc) -> Vec<usize> {
 /// `Err` refuses the rip before any output (E7022/E7032 Missing, E7013, E7026, E7028–30 or
 /// E7035–41 the key service, `Halted`).
 pub fn resolve_for_rip(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &crate::Disc,
+    reader: &mut dyn crate::SectorSource,
     scope: KeyScope,
-    sources: &libfreemkv::KeySourceFactory,
+    sources: &crate::KeySourceFactory,
     seed: Option<&KeyRing>,
-    halt: Option<&libfreemkv::Halt>,
+    halt: Option<&crate::Halt>,
 ) -> crate::Result<KeyRing> {
     resolve_for_rip_traced(disc, reader, scope, sources, seed, halt).0
 }
@@ -148,13 +148,13 @@ pub fn resolve_for_rip(
 /// each source call holds it `busy()` and hands it out as `ResolveCtx::progress()`.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_for_rip_observed(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &crate::Disc,
+    reader: &mut dyn crate::SectorSource,
     scope: KeyScope,
-    sources: &libfreemkv::KeySourceFactory,
+    sources: &crate::KeySourceFactory,
     seed: Option<&KeyRing>,
-    halt: Option<&libfreemkv::Halt>,
-    progress: &libfreemkv::halt::Liveness,
+    halt: Option<&crate::Halt>,
+    progress: &crate::halt::Liveness,
 ) -> Traced<KeyRing> {
     resolve_traced(disc, reader, scope, sources, seed, halt, Some(progress))
 }
@@ -163,20 +163,20 @@ pub fn resolve_for_rip_observed(
 /// …") on success AND on a refusal, for the device log and the "why no key" answer. It holds
 /// source labels, node outcomes and counts only, never a key, VID or MKB byte.
 pub fn resolve_for_rip_traced(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &crate::Disc,
+    reader: &mut dyn crate::SectorSource,
     scope: KeyScope,
-    sources: &libfreemkv::KeySourceFactory,
+    sources: &crate::KeySourceFactory,
     seed: Option<&KeyRing>,
-    halt: Option<&libfreemkv::Halt>,
+    halt: Option<&crate::Halt>,
 ) -> Traced<KeyRing> {
     resolve_traced(disc, reader, scope, sources, seed, halt, None)
 }
 
 // A disc-folder scan failure the caller must see (a Stop, a file changed under the read, an
 // OS read error), as opposed to a folder that is not a readable disc.
-fn scan_error_surfaces(e: &libfreemkv::Error) -> bool {
-    use libfreemkv::Error as E;
+fn scan_error_surfaces(e: &crate::Error) -> bool {
+    use crate::Error as E;
     match e {
         E::Halted | E::DirImageFileChanged { .. } => true,
         E::IoError { .. } => !is_not_found(e),
@@ -185,22 +185,22 @@ fn scan_error_surfaces(e: &libfreemkv::Error) -> bool {
 }
 
 // An OS "not found": a folder that is not a disc, never a read failure.
-fn is_not_found(e: &libfreemkv::Error) -> bool {
-    matches!(*e, libfreemkv::Error::IoError { source: ref s } if s.kind() == std::io::ErrorKind::NotFound)
+fn is_not_found(e: &crate::Error) -> bool {
+    matches!(*e, crate::Error::IoError { source: ref s } if s.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The keys for a loose Blu-ray clip (`m2ts://`), looked up the only way a loose file allows:
-/// walk up to its disc folder ([`libfreemkv::disc_root_of`]), scan it, and resolve once over
+/// walk up to its disc folder ([`crate::disc_root_of`]), scan it, and resolve once over
 /// the titles that play the clip (every title when none names it, so an unrelated keyless
 /// title can then refuse it). `Ok(None)`: no readable disc structure, no AACS, or an AACS disc
 /// whose key file cannot be read (an OS read error is logged as a warning). The clip then
 /// reads keyless, and an encrypted one refuses (E7022).
 pub fn resolve_loose_clip(
     clip: &std::path::Path,
-    sources: &libfreemkv::KeySourceFactory,
-    halt: Option<&libfreemkv::Halt>,
+    sources: &crate::KeySourceFactory,
+    halt: Option<&crate::Halt>,
 ) -> Traced<Option<KeyRing>> {
-    let Some(root) = libfreemkv::disc_root_of(clip) else {
+    let Some(root) = crate::disc_root_of(clip) else {
         return (Ok(None), ResolutionTrace::new());
     };
     // A folder that is not a readable disc looks up nothing: a clear clip still opens, an
@@ -235,8 +235,7 @@ pub fn resolve_loose_clip(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    let plays =
-        |t: &libfreemkv::DiscTitle| t.clips.iter().any(|c| c.clip_id.eq_ignore_ascii_case(stem));
+    let plays = |t: &crate::DiscTitle| t.clips.iter().any(|c| c.clip_id.eq_ignore_ascii_case(stem));
     let mut titles: Vec<usize> = (0..disc.titles.len())
         .filter(|&i| plays(&disc.titles[i]))
         .collect();
@@ -250,13 +249,13 @@ pub fn resolve_loose_clip(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_traced(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &crate::Disc,
+    reader: &mut dyn crate::SectorSource,
     scope: KeyScope,
-    sources: &libfreemkv::KeySourceFactory,
+    sources: &crate::KeySourceFactory,
     seed: Option<&KeyRing>,
-    halt: Option<&libfreemkv::Halt>,
-    progress: Option<&libfreemkv::halt::Liveness>,
+    halt: Option<&crate::Halt>,
+    progress: Option<&crate::halt::Liveness>,
 ) -> Traced<KeyRing> {
     let scope_log = format!("{scope:?}");
     let walk = std::sync::Mutex::new(ResolutionTrace::new());
@@ -288,21 +287,21 @@ fn resolve_traced(
 pub(crate) struct Acquire<'a> {
     pub(crate) seed: Option<&'a KeyRing>,
     pub(crate) vid: Option<[u8; 16]>,
-    pub(crate) halt: Option<&'a libfreemkv::Halt>,
-    pub(crate) progress: Option<&'a libfreemkv::halt::Liveness>,
+    pub(crate) halt: Option<&'a crate::Halt>,
+    pub(crate) progress: Option<&'a crate::halt::Liveness>,
 }
 
 // The engine's one key acquisition (drive and image rips alike): evidence from the scanned
 // disc over its raw reader, then `KeyRing::acquire`. `Err` carries whether a VID would
 // have helped (KU J23).
 pub(crate) fn acquire(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &crate::Disc,
+    reader: &mut dyn crate::SectorSource,
     scope: &KeyScope,
-    sources: &libfreemkv::KeySourceFactory,
+    sources: &crate::KeySourceFactory,
     req: Acquire<'_>,
     walk: &std::sync::Mutex<ResolutionTrace>,
-) -> Result<libfreemkv::keys::KeyResolution, (libfreemkv::Error, bool)> {
+) -> Result<crate::keys::KeyResolution, (crate::Error, bool)> {
     let help = std::sync::atomic::AtomicBool::new(false);
     let opts = AcquireOptions {
         seed: req.seed,
@@ -311,7 +310,7 @@ pub(crate) fn acquire(
         trace: Some(walk),
         liveness: req.progress,
     };
-    let ctx = libfreemkv::Ctx::new(req.halt.cloned().unwrap_or_default());
+    let ctx = crate::Ctx::new(req.halt.cloned().unwrap_or_default());
     KeyRing::acquire_for_disc(disc, reader, scope.clone(), sources, opts, &ctx)
         .map_err(|e| (e, help.load(std::sync::atomic::Ordering::SeqCst)))
 }
@@ -334,42 +333,42 @@ pub(crate) fn log_status(keys: &KeyRing, scope: &str) {
 
 /// Whether `disc` can be decrypted from the rip's `set` (KU §12.2: `Ready`, Missing as
 /// `AacsKeysMissing`, `ForensicPending`); CSS and clear discs as the library reads them.
-pub fn key_status(disc: &libfreemkv::Disc, set: &KeyRing) -> DecryptStatus {
-    libfreemkv::keys::decrypt_status(disc, Some(set))
+pub fn key_status(disc: &crate::Disc, set: &KeyRing) -> DecryptStatus {
+    crate::keys::decrypt_status(disc, Some(set))
 }
 
 /// Whether `set` keys `scope` of `disc`: a set for this disc that covers `scope`, and an
 /// AACS set when the scope reads an AACS disc's titles (`covers` alone holds for any
 /// non-AACS set).
-pub fn covers_scope(set: &KeyRing, disc: &libfreemkv::Disc, scope: &KeyScope) -> bool {
+pub fn covers_scope(set: &KeyRing, disc: &crate::Disc, scope: &KeyScope) -> bool {
     set.is_for(&disc.media_id()) && scope_keyed(set, disc, scope)
 }
 
 // `covers_scope` without the identity check, for a set already bound to `disc`.
-pub(crate) fn scope_keyed(set: &KeyRing, disc: &libfreemkv::Disc, scope: &KeyScope) -> bool {
+pub(crate) fn scope_keyed(set: &KeyRing, disc: &crate::Disc, scope: &KeyScope) -> bool {
     let aacs_needed = disc.needs_key_lookup() && *scope != KeyScope::None;
     (set.is_aacs() || !aacs_needed) && set.covers(scope)
 }
 
 /// The drive handshake's host certificates from the keydb at `path`; `None` when it
 /// yields none (missing, unreadable, or certificate-free).
-pub fn drive_credentials(path: &std::path::Path) -> Option<libfreemkv::DriveCredentials> {
-    drive_credentials_with(path, &libfreemkv::Halt::new())
+pub fn drive_credentials(path: &std::path::Path) -> Option<crate::DriveCredentials> {
+    drive_credentials_with(path, &crate::Halt::new())
 }
 
 /// [`drive_credentials`] under a Stop, which ends the wait for a keydb on a pipe. A stopped
 /// read is `None`: the scan the caller starts next, under the same `halt`, ends `Halted`.
 pub fn drive_credentials_with(
     path: &std::path::Path,
-    halt: &libfreemkv::Halt,
-) -> Option<libfreemkv::DriveCredentials> {
-    use freemkv_keysources::KeySource as _;
+    halt: &crate::Halt,
+) -> Option<crate::DriveCredentials> {
+    use crate::KeySource as _;
     let keydb = freemkv_keysources::KeydbSource::shared(path);
     // Only a Stop is an error here; an unusable keydb is an empty list.
-    let host_certs = keydb.host_certs_with_halt(None, Some(halt)).ok()?;
-    (!host_certs.is_empty()).then_some(libfreemkv::DriveCredentials { host_certs })
+    let host_certs = keydb.host_certs(Some(halt.as_arc())).ok()?;
+    (!host_certs.is_empty()).then_some(crate::DriveCredentials { host_certs })
 }
 
 #[cfg(test)]
-#[path = "keys_tests.rs"]
+#[path = "rip_tests.rs"]
 mod tests;

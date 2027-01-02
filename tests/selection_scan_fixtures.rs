@@ -11,12 +11,12 @@
 //! before: b8ba221dbbebd04efa029a923aacaf866860782c1bd5a93917b2d76c38b61af5
 //! after:  e0079280b946db7769fe4bb0a1c023895af4408a5eeb0ef436d1a9b8ae2645d0
 
-use freemkv_engine::{Resolved, Selection, SelectionModel, StreamFilter};
-use libfreemkv::disc::{ContentSegment, EpisodeEvidence};
-use libfreemkv::{
+use freemkv_engine::disc::{ContentSegment, EpisodeEvidence};
+use freemkv_engine::{
     AudioChannels, AudioStream, Codec, ColorSpace, DiscTitle, Extent, FrameRate, HdrFormat,
     LabelPurpose, Resolution, SampleRate, Stream, VideoStream,
 };
+use freemkv_engine::{Resolved, Selection, SelectionModel, StreamFilter};
 use serde::Deserialize;
 
 #[derive(Deserialize)]

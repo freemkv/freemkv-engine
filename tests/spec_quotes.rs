@@ -1,12 +1,12 @@
-//! `spec_quotes_match_registry`: every `libfreemkv::spec` quote (all prefixes)
+//! `spec_quotes_match_registry`: every `freemkv_engine::spec` quote (all prefixes)
 //! against `tests/spec_quotes.txt`. It proves const == registry only; registry ==
 //! source document is a PR-review item (the reviewer opens the PDF page or URL).
 
-use libfreemkv::spec::{self, SpecQuote};
+use freemkv_engine::spec::{self, SpecQuote};
 use std::collections::{HashMap, HashSet};
 
 const REGISTRY: &str = include_str!("spec_quotes.txt");
-const PREFIXES: &[&str] = &["KS-", "SS-", "MS-"];
+const PREFIXES: &[&str] = &["KS-", "SS-"];
 const ELISION: &str = " … ";
 
 // `<id>\t<passage>[\t// comment]` per line; `#` lines are the header. Panics on a
