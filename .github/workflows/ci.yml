@@ -140,6 +140,9 @@ jobs:
       # --all-targets so the test code is linted too, not just the library.
       - run: cargo +stable clippy --all-targets -- -D warnings
         working-directory: freemkv-engine
+      # The library alone, without the `test-util` feature the tests turn on: as users build it.
+      - run: cargo +stable clippy --lib -- -D warnings
+        working-directory: freemkv-engine
 
   test:
     needs: resolve-msrv
