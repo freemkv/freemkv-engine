@@ -975,6 +975,134 @@ pub(crate) fn edit_map(path: &Path, edit: impl FnOnce(&mut crate::Mapfile)) {
     map.flush().unwrap();
 }
 
+/// A disc of `sectors` sectors of `fill`. A read `fail` answers with an error fails.
+pub(crate) fn filled(
+    sectors: u32,
+    fill: u8,
+    mut fail: impl FnMut(u32, u16) -> Option<libfreemkv::Error> + Send,
+) -> impl SectorSource {
+    fn_reader(sectors, move |lba, count, buf: &mut [u8]| {
+        buf.fill(fill);
+        fail(lba, count).map_or(Ok(()), Err)
+    })
+}
+
+/// A failed read at `lba`: CHECK CONDITION with this sense.
+pub(crate) fn sense_error(lba: u32, sense_key: u8, asc: u8) -> libfreemkv::Error {
+    libfreemkv::Error::DiscRead {
+        sector: lba.into(),
+        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+        sense: Some(libfreemkv::scsi::ScsiSense {
+            sense_key,
+            asc,
+            ascq: 0x00,
+        }),
+    }
+}
+
+/// An ordinary bad sector: an unrecovered read error.
+pub(crate) fn medium_error(lba: u32) -> libfreemkv::Error {
+    sense_error(lba, 0x03, 0x11)
+}
+
+/// Whether a read fails, by its first sector and its count.
+pub(crate) type Before = Box<dyn FnMut(u32, u16) -> Option<libfreemkv::Error> + Send>;
+
+/// An ISO 9660 volume descriptor of the disc labelled `label`.
+pub(crate) fn pvd(label: u8) -> Vec<u8> {
+    let mut d = vec![0u8; 2048];
+    d[0] = 1;
+    d[1..6].copy_from_slice(b"CD001");
+    d[6] = 1;
+    d[40..72].fill(label);
+    d
+}
+
+/// The disc labelled `label`, 0x5A outside its descriptor. A read `fail` answers with an error
+/// fails.
+pub(crate) fn labelled(
+    label: u8,
+    sectors: u32,
+    mut fail: impl FnMut(u32, u16) -> Option<libfreemkv::Error> + Send,
+) -> impl SectorSource {
+    fn_reader(sectors, move |lba, count, buf: &mut [u8]| {
+        buf.fill(0x5A);
+        if (lba..lba + u32::from(count)).contains(&16) {
+            let at = (16 - lba) as usize * 2048;
+            buf[at..at + 2048].copy_from_slice(&pvd(label));
+        }
+        fail(lba, count).map_or(Ok(()), Err)
+    })
+}
+
+/// Every pass tick reported, in order.
+#[derive(Default)]
+pub(crate) struct PassTicks(Mutex<Vec<libfreemkv::progress::PassProgress>>);
+
+impl libfreemkv::Events for PassTicks {
+    fn event(&self, e: &libfreemkv::Event<'_>) {
+        if let libfreemkv::Event::Pass(p) = e {
+            self.0.lock().unwrap().push((*p).clone());
+        }
+    }
+}
+
+impl PassTicks {
+    pub(crate) fn all(&self) -> Vec<libfreemkv::progress::PassProgress> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// An image of `disc` and its map, in a directory of their own.
+pub(crate) struct Rip {
+    _dir: tempfile::TempDir,
+    pub(crate) disc: Disc,
+    pub(crate) iso: PathBuf,
+}
+
+impl Rip {
+    /// Nothing ripped yet.
+    pub(crate) fn of(disc: Disc) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        Rip {
+            _dir: dir,
+            disc,
+            iso,
+        }
+    }
+
+    /// An earlier rip left `image` and a map that holds `runs`.
+    pub(crate) fn left(self, image: &[u8], runs: Runs<'_>) -> Self {
+        plant(&self.disc, &self.iso, (0, 0), None, runs);
+        std::fs::write(&self.iso, image).unwrap();
+        self
+    }
+
+    pub(crate) fn edit(self, edit: impl FnOnce(&mut crate::Mapfile)) -> Self {
+        edit_map(&self.map_path(), edit);
+        self
+    }
+
+    pub(crate) fn map_path(&self) -> PathBuf {
+        self.disc.mapfile_for(&self.iso)
+    }
+
+    pub(crate) fn map(&self) -> crate::Mapfile {
+        crate::Mapfile::load(&self.map_path()).unwrap()
+    }
+
+    pub(crate) fn image(&self) -> Vec<u8> {
+        std::fs::read(&self.iso).unwrap()
+    }
+
+    /// The runs of sectors in one of `statuses`, as `(first, count)`.
+    pub(crate) fn runs(&self, statuses: &[crate::SectorStatus]) -> Vec<(u64, u64)> {
+        let runs = self.map().ranges_with(statuses).into_iter();
+        runs.map(|(pos, len)| (pos / 2048, len / 2048)).collect()
+    }
+}
+
 /// A front end around `reader`: what it does before a patch pass, each time the reader is asked
 /// for, and when a transport is lost (`true`: it is back). Keeps the attempts it was asked about.
 pub(crate) struct Host<R> {
