@@ -45,34 +45,34 @@ fn returned_types_are_nameable() {
 #[test]
 fn library_types_of_the_api_are_nameable_through_the_engine() {
     use freemkv_engine as e;
-    fn is<T>(_: &T) {}
+    fn _is<T>(_: &T) {}
     fn _held(held: e::Held<'_>) {
         match held {
-            e::Held::Session(session) => is::<e::DiscSession>(session),
+            e::Held::Session(session) => _is::<e::DiscSession>(session),
             e::Held::Disc { disc, reader } => {
-                is::<e::Disc>(disc);
+                _is::<e::Disc>(disc);
                 let _: &mut dyn e::SectorSource = reader;
             }
-            e::Held::Title { title, .. } => is::<e::ScannedTitle>(&title),
+            e::Held::Title { title, .. } => _is::<e::ScannedTitle>(&title),
             e::Held::Host { .. } => {}
         }
     }
     fn _with(with: e::RunWith<'_>) {
-        is::<Option<e::KeySourceFactory>>(&with.sources);
-        is::<Option<e::KeyRing>>(&with.keys);
-        is::<Option<std::sync::Arc<dyn e::Events>>>(&with.events);
+        _is::<Option<e::KeySourceFactory>>(&with.sources);
+        _is::<Option<e::KeyRing>>(&with.keys);
+        _is::<Option<std::sync::Arc<dyn e::Events>>>(&with.events);
     }
     fn _report(report: e::Report) {
         match report {
-            e::Report::Image { names, .. } => is::<Option<e::DecryptedNames>>(&names),
-            e::Report::Tree { extract } => is::<e::ExtractResult>(&extract),
-            e::Report::Title { outcome } => is::<e::MuxOutcome>(&outcome),
+            e::Report::Image { names, .. } => _is::<Option<e::DecryptedNames>>(&names),
+            e::Report::Tree { extract } => _is::<e::ExtractResult>(&extract),
+            e::Report::Title { outcome } => _is::<e::MuxOutcome>(&outcome),
         }
     }
     fn _event(event: e::Event<'_>) {
         match event {
-            e::Event::Keys { trace, .. } => is::<e::ResolutionTrace>(trace),
-            e::Event::Pass(pass) => is::<e::PassProgress>(pass),
+            e::Event::Keys { trace, .. } => _is::<e::ResolutionTrace>(trace),
+            e::Event::Pass(pass) => _is::<e::PassProgress>(pass),
             _ => {}
         }
     }
