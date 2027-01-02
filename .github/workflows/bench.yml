@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       base:
-        description: Version to compare with (a tag, branch or commit), 1.9.0 or later
-        default: dev
+        description: Version to compare with (a tag, branch or commit); of libfreemkv before 1.9.0
+        default: v1.8.15
       rounds:
         description: Rounds of each version
         default: '3'
@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
-      BASE: ${{ inputs.base || 'dev' }}
+      BASE: ${{ inputs.base || 'v1.8.15' }}
       ROUNDS: ${{ inputs.rounds || '3' }}
 
       BENCHES: ${{ inputs.benches || 'decrypt iso_read_path rip scan' }}
@@ -55,18 +55,33 @@ jobs:
       - name: Check out the version to compare with
         run: |
           set -euo pipefail
-          sha=$(git -C freemkv-engine rev-parse --verify --end-of-options "$BASE^{commit}" 2>/dev/null ||
-            git -C freemkv-engine rev-parse --verify --end-of-options "origin/$BASE^{commit}")
+          commit() {
+            git -C "$1" rev-parse --verify --end-of-options "$BASE^{commit}" 2>/dev/null ||
+              git -C "$1" rev-parse --verify --end-of-options "origin/$BASE^{commit}" 2>/dev/null
+          }
           # A clone, not a worktree: the version label is made from the folder .git.
-          git clone -q --shared --no-checkout freemkv-engine base
+          git clone -q --no-checkout freemkv-engine base
+          git -C base fetch -q origin '+refs/remotes/origin/*:refs/remotes/origin/*'
+          patch=.
+          # Before 1.9.0 the code of these benches was the crate libfreemkv.
+          if ! sha=$(commit base) || ! git -C base cat-file -e "$sha:benches/rip.rs" 2>/dev/null; then
+            rm -rf base
+            git clone -q --no-checkout https://github.com/freemkv/libfreemkv base
+            sha=$(commit base) || { echo "::error::no version $BASE"; exit 1; }
+            patch='^\[|^freemkv-unlock ='
+          fi
           git -C base checkout -q --detach "$sha"
           # A release builds against the releases it names, anything else against dev.
-          if ! git -C freemkv-engine show-ref --verify --quiet "refs/tags/$BASE"; then
-            mkdir -p base/.cargo && cp freemkv-engine/.cargo/config.toml base/.cargo/
+          if ! git -C base show-ref --verify --quiet "refs/tags/$BASE"; then
+            mkdir -p base/.cargo
+            grep -E "$patch" freemkv-engine/.cargo/config.toml > base/.cargo/config.toml
           fi
           # Both sides run the same benches, or their numbers could not be compared.
           cp -R freemkv-engine/benches/. base/benches/
-
+          if grep -q '^name = "libfreemkv"' base/Cargo.toml; then
+            sed -i -e 's/freemkv_engine::keysource::Error/libfreemkv::Error/' \
+              -e 's/\bfreemkv_engine\b/libfreemkv/g' base/benches/*.rs base/benches/common/*.rs
+          fi
           for b in $BENCHES; do
             grep -q "^name = \"$b\"" base/Cargo.toml ||
               printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> base/Cargo.toml
