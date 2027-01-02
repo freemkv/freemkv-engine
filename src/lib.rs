@@ -14,7 +14,7 @@
 pub mod drive;
 pub mod drive_info;
 mod engine_halt;
-mod extract;
+pub(crate) use engine_halt::EngineHalt;
 mod image;
 mod image_scan;
 mod job;
@@ -35,14 +35,10 @@ pub use selection::{
 // The recovery strategy (sweep/patch/mapfile/read_error/section_recover).
 mod recovery;
 
-// Recovery primitives. `multipass_rip` drives
-// sweep/patch for the common case; a consumer that must interleave its own
-// work between passes (staging, resume, a watchdog) drives them directly.
 pub use recovery::mapfile::{MapStats, Mapfile, SectorStatus, mapfile_path_for, vid_fingerprint};
 pub use recovery::{
-    CopyOptions, CopyResult, PatchOptions, PatchOutcome, SweepOptions,
-    bytes_bad_in_title_from_mapfile, copy, copy_with, ensure_titles_staged, ensure_whole_image,
-    patch, patch_with, progress_snapshot_from_mapfile, sweep, sweep_scoped, sweep_with,
+    CopyResult, bytes_bad_in_title_from_mapfile, ensure_titles_staged, ensure_whole_image,
+    progress_snapshot_from_mapfile,
 };
 #[cfg(test)]
 mod ku_image_tests;
@@ -54,40 +50,39 @@ mod run;
 mod sink;
 mod speed;
 mod streams;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_api;
+// The unit tests name them at the root.
+#[cfg(test)]
+use test_api::*;
 #[cfg(test)]
 mod test_fixtures;
 
 pub use drive_info::{CapturedFeature, DriveCapture, capture_drive_data, mask_bytes, mask_string};
-pub use engine_halt::{EngineHalt, EngineOutcome};
-pub use extract::{extract_tree, extract_tree_with};
 pub use image::{
     ImageSource, KeyInput, OpenImageOptions, OpenedImage, error_code, open_image, open_image_with,
     open_image_with_traced, parse_error_code, scan_image, stream_info,
 };
 pub use image_scan::ImageScan;
-pub use job::{Job, RipMode, Selection, StreamChoice, StreamFilter};
+pub use job::{Job, Selection, StreamChoice, StreamFilter};
 pub use keys::{KeyParams, key_source_factory, key_sources, resolve_loose_clip};
 pub use multipass::{
     AfterWedge, LossVerdict, MultipassOpts, MultipassResult, OnPatchFailure, PassHost, PassPlan,
-    PatchDecision, ReaderHost, abort_lost_bytes, abort_lost_ms, bad_sector_statuses,
-    classify_damage, effective_abort_secs, end_of_recovery_promotion, loss_aborts, loss_verdict,
-    mkv_staging_scope, multipass_rip, multipass_rip_staged, multipass_rip_with,
-    patch_made_progress, patch_pass_decision, plan_passes, pre_pass_converged, scope_bad_bytes,
-    scope_converged, should_abort_for_loss, title_bytes_per_sec,
+    PatchDecision, abort_lost_ms, bad_sector_statuses, classify_damage, effective_abort_secs,
+    end_of_recovery_promotion, loss_verdict, mkv_staging_scope, patch_made_progress,
+    patch_pass_decision, plan_passes, pre_pass_converged, scope_bad_bytes, scope_converged,
+    title_bytes_per_sec,
 };
 pub use mux::{
-    RipOutcome, TitleAction, TitleError, TitleResult, classify_title_error, decide_title,
-    mux_title, open_scan, open_scan_from, open_scan_with, resolve_selection, run_episodes,
-    run_titles, run_titles_with,
+    RipOutcome, TitleError, TitleResult, classify_title_error, mux_title, open_scan,
+    open_scan_from, resolve_selection, run_episodes, run_titles, run_titles_with,
 };
 pub use outcome::{DamageSeverity, Outcome, RipFile};
 pub use plan::{Held, KeyParamsData, Output, Plan, Report, RunWith, TitleOptions, run, run_with};
 pub use preflight::{Preflight, Reason, preflight};
 pub use remux::{
-    MuxPlan, RemuxJob, RemuxReport, RemuxUnpublished, mux_image_titles, mux_image_titles_with,
-    mux_options, remux_iso, remux_iso_with, verify_mkv,
+    MuxPlan, RemuxJob, RemuxReport, RemuxUnpublished, mux_image_titles, mux_options, remux_iso,
 };
-pub use run::recover_to_iso;
 pub use sink::{Event, Level, NoopSink, Progress, RecoveryEvent, Sink};
 pub use speed::SpeedEstimator;
 pub use streams::{
@@ -106,22 +101,6 @@ pub use libfreemkv::{
     Error, Events, ExtractResult, Halt, KeySource, KeySourceFactory, MuxOutcome, PidFilter,
     Resolution, ScannedTitle, SectorSource, Stream, StreamSelection, SubtitleStream, VideoStream,
 };
-
-/// The recovery steps and decision rules [`run_with`] is made of, for tests here and in the front
-/// ends. Only with the feature `test-util`, which no release build turns on.
-#[cfg(feature = "test-util")]
-pub mod test_api {
-    pub use crate::multipass::{
-        abort_lost_bytes, loss_aborts, multipass_rip, multipass_rip_staged, multipass_rip_with,
-        should_abort_for_loss,
-    };
-    pub use crate::mux::{TitleAction, decide_title};
-    pub use crate::recovery::{
-        CopyOptions, PatchOptions, PatchOutcome, SweepOptions, copy, copy_with, patch, patch_with,
-        sweep, sweep_scoped, sweep_with,
-    };
-    pub use crate::remux::remux_iso_with;
-}
 
 /// The engine's result type. Errors are [`libfreemkv::Error`] — a typed enum
 /// with a numeric `code()` and no English text — so front-ends map codes to

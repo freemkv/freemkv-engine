@@ -22,22 +22,22 @@ if let Report::Title { outcome } = run(&plan, &NoopSink)? {
 ## Adding it to a project
 
 The freemkv crates are not on crates.io. Depend on them by git tag, in the manifest at the root of
-your own workspace; Cargo ignores a `[patch]` anywhere else. Replace `v1.8.X` with the tag of the
+your own workspace; Cargo ignores a `[patch]` anywhere else. Replace `v1.9.X` with the tag of the
 release you use, the same for every entry. Rust 1.88 or later.
 
 ```toml
 [dependencies]
-freemkv-engine = "1.8"
+freemkv-engine = "1.9"
 
 [patch.crates-io]
-libfreemkv         = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.8.X" }
-freemkv-engine     = { git = "https://github.com/freemkv/freemkv-engine",     tag = "v1.8.X" }
-freemkv-keysources = { git = "https://github.com/freemkv/freemkv-keysources", tag = "v1.8.X" }
-freemkv-unlock     = { git = "https://github.com/freemkv/freemkv-unlock",     tag = "v1.8.X" }
+libfreemkv         = { git = "https://github.com/freemkv/libfreemkv",         tag = "v1.9.X" }
+freemkv-engine     = { git = "https://github.com/freemkv/freemkv-engine",     tag = "v1.9.X" }
+freemkv-keysources = { git = "https://github.com/freemkv/freemkv-keysources", tag = "v1.9.X" }
+freemkv-unlock     = { git = "https://github.com/freemkv/freemkv-unlock",     tag = "v1.9.X" }
 ```
 
 The engine re-exports the library types its own API uses: `Disc`, `DiscTitle` and the streams,
-`DiscSession`, `SectorSource`, `KeyRing`, `Halt`, `Error` and others. Add `libfreemkv = "1.8"` for
+`DiscSession`, `SectorSource`, `KeyRing`, `Halt`, `Error` and others. Add `libfreemkv = "1.9"` for
 more than that: parsing URLs, listing drives, file locks. Do not leave out the patch block then: an
 abandoned `libfreemkv` 1.1.0 is on crates.io.
 

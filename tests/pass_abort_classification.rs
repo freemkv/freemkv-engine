@@ -6,7 +6,8 @@
 mod disc;
 
 use disc::blank_disc;
-use freemkv_engine::{CopyOptions, Mapfile, PatchOptions, SectorStatus, SweepOptions};
+use freemkv_engine::test_api::{CopyOptions, PatchOptions, SweepOptions};
+use freemkv_engine::{Mapfile, SectorStatus};
 use libfreemkv::error::{E_DISC_READ, Error, Result};
 use libfreemkv::{Disc, DiscFormat, ScsiSense};
 
@@ -63,8 +64,9 @@ fn sweep_err(fault: Fault, skip_on_error: bool) -> (Error, std::path::PathBuf, t
     let tmp = tempfile::tempdir().unwrap();
     let iso = tmp.path().join("abort.iso");
     let mut reader = FaultyReader { fault, hits: 0 };
-    let err = freemkv_engine::sweep(&disc(CAPACITY), &mut reader, &iso, &opts(skip_on_error))
-        .expect_err("the failing read must abort the sweep");
+    let err =
+        freemkv_engine::test_api::sweep(&disc(CAPACITY), &mut reader, &iso, &opts(skip_on_error))
+            .expect_err("the failing read must abort the sweep");
     (err, iso, tmp)
 }
 
@@ -185,7 +187,7 @@ fn a_skipping_sweep_aborts_on_a_dead_bus() {
 fn patch_with(
     fault: fn() -> Error,
 ) -> (
-    Result<freemkv_engine::PatchOutcome>,
+    Result<freemkv_engine::test_api::PatchOutcome>,
     std::path::PathBuf,
     tempfile::TempDir,
     usize,
@@ -207,7 +209,7 @@ fn patch_with(
         hits: 0,
     };
     let popts = PatchOptions::for_patch_pass(false, None, None);
-    let r = freemkv_engine::patch(&disc(CAPACITY), &mut reader, &iso, &popts);
+    let r = freemkv_engine::test_api::patch(&disc(CAPACITY), &mut reader, &iso, &popts);
     (r, iso, tmp, reader.hits)
 }
 
@@ -290,13 +292,13 @@ fn copy_and_sweep_refuse_a_zero_capacity_disc() {
         multipass: true,
         ..Default::default()
     };
-    let err = freemkv_engine::copy(&empty, &mut reader, &iso, &copy_opts)
+    let err = freemkv_engine::test_api::copy(&empty, &mut reader, &iso, &copy_opts)
         .expect_err("copy of a zero-capacity disc");
     assert!(matches!(err, Error::EmptyImage), "copy: got {err:?}");
     assert!(!iso.exists(), "copy must not create the image");
 
     let iso = tmp.path().join("sweep.iso");
-    let err = freemkv_engine::sweep(&empty, &mut reader, &iso, &opts(true))
+    let err = freemkv_engine::test_api::sweep(&empty, &mut reader, &iso, &opts(true))
         .expect_err("sweep of a zero-capacity disc");
     assert!(matches!(err, Error::EmptyImage), "sweep: got {err:?}");
     assert!(!iso.exists(), "sweep must not create the image");

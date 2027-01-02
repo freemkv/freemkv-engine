@@ -1,15 +1,8 @@
-//! Driving the recovery strategy for a front end.
-//!
-//! [`recover_to_iso`] is the disc→ISO half of a rip: it runs the multipass
-//! sweep/patch dispatch ([`crate::recovery::copy`]) against a caller-provided
-//! [`libfreemkv::SectorSource`] and reports progress through the engine [`Sink`].
-//! The mux stage lives beside it ([`crate::mux_title`], [`crate::run_titles`],
-//! [`crate::mux_image_titles`], [`crate::remux_iso`]); [`ProgressBridge`] adapts
-//! libfreemkv `Event::Pass` progress to the [`Sink`].
+//! What every run shares: the watcher that turns [`Sink::should_cancel`] into a halt, and
+//! [`ProgressBridge`], which adapts libfreemkv's `Event::Pass` progress to the [`Sink`].
 
-use crate::job::{Job, RipMode};
-use crate::recovery::{self, CopyOptions, CopyResult};
-use crate::sink::{Level, Progress, Sink};
+use crate::recovery::CopyResult;
+use crate::sink::{Progress, Sink};
 use libfreemkv::progress::PassKind;
 
 /// The run context the engine hands every libfreemkv stage: the op's `halt`, no events yet,
@@ -111,7 +104,7 @@ pub(crate) fn with_cancel_watcher<T>(
 
 // Bridges libfreemkv's `Event::Pass` progress onto the engine `Sink`, translating each
 // tick (a Stop comes through the run's halt, which polls `should_cancel()`). `pub(crate)`
-// so `crate::multipass::multipass_rip` reuses the same speed/ETA derivation.
+// so the recovery reuses the same speed/ETA derivation.
 pub(crate) struct ProgressBridge<'a> {
     sink: &'a dyn Sink,
     // The engine's ONE speed/ETA derivation. `event` takes `&self`, and the
@@ -248,51 +241,6 @@ pub(crate) fn report_wedge(sink: &dyn Sink, c: &CopyResult, halt: &crate::Engine
         "the drive stopped answering reads (a fault, or no disc in it; not disc damage): check \
          the disc, power-cycle the drive and run again to resume",
     );
-}
-
-/// Recover `disc` (already scanned) to an ISO image at `iso_path`, reporting through `sink`.
-/// `reader` is the sector source: a live drive session's reader, or an ISO to re-recover.
-/// The [`RipMode`] on `job` selects one pass (it stops at the first read error) or multipass
-/// (a sweep, then a patch pass on each re-run). Decryption is on unless `job.raw`.
-///
-/// Returns the byte counts and completion flags; the caller maps them into an
-/// [`crate::Outcome`] after the mux. A transport fault ends a sweep with its error; a patch
-/// pass it ends returns `Ok` and reports `wedged` in [`crate::RecoveryEvent::PassDone`].
-pub fn recover_to_iso(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
-    iso_path: &std::path::Path,
-    job: &Job,
-    sink: &dyn Sink,
-) -> crate::Result<CopyResult> {
-    let _awake = crate::KeepAwake::acquire();
-    let bridge = ProgressBridge::new(sink);
-
-    sink.log(
-        Level::Info,
-        &format!(
-            "recover_to_iso: mode={:?} raw={} dest={}",
-            job.mode,
-            job.raw,
-            iso_path.display()
-        ),
-    );
-
-    with_cancel_watcher(sink, |halt| {
-        let opts = CopyOptions {
-            decrypt: !job.raw,
-            multipass: matches!(job.mode, RipMode::Multi),
-            progress: Some(&bridge),
-            halt: Some(halt.clone()),
-            keys: job.keys.clone(),
-        };
-        // The Sink probe makes every progress report a `should_cancel()` check.
-        let halt = crate::EngineHalt::legacy(opts.halt.clone()).with_watched_sink(sink);
-        let main_title = crate::multipass::progress_main_title(disc, job);
-        let r = recovery::copy_titled(disc, reader, iso_path, &opts, &halt, main_title)?;
-        report_wedge(sink, &r, &halt);
-        Ok(r)
-    })
 }
 
 #[cfg(test)]

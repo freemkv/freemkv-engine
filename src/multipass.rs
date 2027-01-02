@@ -2,9 +2,9 @@
 //!
 //! The loop runs the sweep and patch passes itself (`recovery::sweep_titled`,
 //! `patch_titled`) until the disc is clean or progress stalls, then applies the
-//! abort-on-loss gate ([`loss_aborts`], hard rule #6): `abort_on_lost_secs == 0`
+//! abort-on-loss gate (`loss_aborts`, hard rule #6): `abort_on_lost_secs == 0`
 //! tolerates no damaged byte, a positive value tolerates that many seconds of loss, and
-//! an untimeable loss never exceeds it. [`crate::recovery::copy`], ONE dispatch step
+//! an untimeable loss never exceeds it. `recovery::copy_titled`, ONE dispatch step
 //! chosen from mapfile state, serves only the single-pass paths.
 
 use crate::job::Job;
@@ -25,13 +25,16 @@ pub use decisions::{
     PassPlan, PatchDecision, end_of_recovery_promotion, patch_made_progress, patch_pass_decision,
     plan_passes, pre_pass_converged, scope_bad_bytes, scope_converged,
 };
+pub use host::PassHost;
+pub(crate) use host::ReaderHost;
 pub(crate) use host::output_hung;
-pub use host::{PassHost, ReaderHost};
 pub(crate) use loss::lost_ms_in_title;
 pub use loss::{
-    LossVerdict, abort_lost_bytes, abort_lost_ms, classify_damage, effective_abort_secs,
-    loss_aborts, loss_verdict, should_abort_for_loss, title_bytes_per_sec,
+    LossVerdict, abort_lost_ms, classify_damage, effective_abort_secs, loss_verdict,
+    title_bytes_per_sec,
 };
+#[cfg(any(test, feature = "test-util"))]
+pub use loss::{abort_lost_bytes, loss_aborts, should_abort_for_loss};
 #[cfg(test)]
 pub(crate) use titles::TITLES_READS;
 pub(crate) use titles::{progress_main_title, titles_missing};
@@ -113,7 +116,7 @@ pub struct MultipassResult {
     pub complete: bool,
 }
 
-/// Options controlling a [`multipass_rip`] run.
+/// Options controlling a recovery over passes ([`crate::RunWith::passes`]).
 #[derive(Clone, Copy, Debug)]
 pub struct MultipassOpts {
     /// Patch-retry pass cap, fed into [`plan_passes`]: values above 253 run 253 patch
@@ -130,7 +133,7 @@ pub struct MultipassOpts {
     pub abort_on_lost_secs: u64,
     /// True when the deliverable is a whole-disc ISO image. Scopes both the
     /// per-pass convergence check ([`scope_bad_bytes`]) and the end-of-
-    /// recovery abort gate's BYTE count ([`abort_lost_bytes`]) to the whole
+    /// recovery abort gate's BYTE count (`abort_lost_bytes`) to the whole
     /// disc instead of just the ripped titles' extents, and forces
     /// `abort_on_lost_secs` to `0` via [`effective_abort_secs`].
     ///
@@ -188,82 +191,6 @@ pub enum AfterWedge {
     /// The pass counts like any other: the no-progress rule decides, what is still bad once a patch
     /// pass has finished is promoted, and [`MultipassResult::wedged`] stays false.
     Continue,
-}
-
-/// Drive the full multipass STRATEGY LOOP: sweep, then patch passes until the
-/// muxable scope is clean, a pass makes no progress, or `opts.max_passes` is
-/// reached, then apply the end-of-recovery promotion and the abort-on-loss
-/// gate. Damage is measured over the titles `job.selection` picks.
-///
-/// `opts.max_passes == 0` is a single pass with no retry loop: one `recovery::copy`
-/// dispatch, or a fresh sweep when `opts.resume_sweep` is `Some(false)`. Otherwise Pass 1
-/// is a `recovery::sweep` (resuming the image's mapfile when one exists), followed by up
-/// to `opts.max_passes` `recovery::patch` passes.
-pub fn multipass_rip(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
-    iso_path: &std::path::Path,
-    job: &Job,
-    opts: &MultipassOpts,
-    sink: &dyn Sink,
-) -> crate::Result<MultipassResult> {
-    multipass_rip_staged(disc, reader, iso_path, job, opts, None, sink)
-}
-
-/// [`multipass_rip`] for an MKV deliverable staged through an image: with `scope`
-/// (from [`mkv_staging_scope`]) the sweep and patch passes read only those sectors.
-pub fn multipass_rip_staged(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
-    iso_path: &std::path::Path,
-    job: &Job,
-    opts: &MultipassOpts,
-    scope: Option<&[(u32, u32)]>,
-    sink: &dyn Sink,
-) -> crate::Result<MultipassResult> {
-    // Every recovery primitive sleeps through damage cooldowns, emitting no
-    // progress ticks, so `should_cancel` can't be polled while waiting. Run the
-    // whole multipass under one halt token so Stop works mid-cooldown too.
-    crate::run::with_cancel_watcher(sink, |halt| {
-        let halt = crate::EngineHalt::legacy(Some(halt.clone())).with_watched_sink(sink);
-        recover(
-            disc,
-            &mut ReaderHost(reader),
-            iso_path,
-            job,
-            opts,
-            scope,
-            sink,
-            &halt,
-        )
-    })
-}
-
-/// [`multipass_rip`] under the op token `op` (stop design v5 §4.2): every pass and the
-/// pass boundaries observe it. A Stop is [`crate::EngineOutcome::Stopped`].
-pub fn multipass_rip_with(
-    op: &libfreemkv::Halt,
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
-    iso_path: &std::path::Path,
-    job: &Job,
-    opts: &MultipassOpts,
-    sink: &dyn Sink,
-) -> crate::EngineOutcome<MultipassResult> {
-    // §4.2: "ST-E1 stops depending on [the watchers], because the op token is observed
-    // directly"; the Sink's `should_cancel` stays a cancel input.
-    let halt = crate::EngineHalt::new(op, None).with_sink(sink);
-    let r = recover(
-        disc,
-        &mut ReaderHost(reader),
-        iso_path,
-        job,
-        opts,
-        None,
-        sink,
-        &halt,
-    );
-    crate::EngineOutcome::from_result(r, &halt, |r| r.halted)
 }
 
 /// What a staged image for an MKV rip of `titles` must cover: `None` = the whole disc,

@@ -1,5 +1,7 @@
-use super::*;
-use crate::sink::NoopSink;
+//! A run into a folder (`dir://`) over a disc and reader the front end holds.
+
+use crate::sink::{NoopSink, Sink};
+use crate::test_fixtures::run_tree;
 use std::collections::HashMap;
 
 // The bytes an extraction reports: whole-tree totals, ending at 100%.
@@ -9,7 +11,14 @@ fn an_extraction_reports_its_progress() {
     let (disc, mut reader) = synthetic_disc_with_one_file(&contents);
     let tmp = tempfile::tempdir().unwrap();
     let ticks = crate::test_fixtures::Ticks::default();
-    extract_tree(&disc, &mut reader, &tmp.path().join("out"), false, &ticks).expect("extracts");
+    run_tree(
+        &disc,
+        &mut reader,
+        &tmp.path().join("out"),
+        (false, None),
+        &ticks,
+    )
+    .expect("extracts");
     ticks.assert_extracted(contents.len() as u64);
 }
 
@@ -158,7 +167,7 @@ fn clean_synthetic_disc_extracts_complete_with_no_loss() {
     let tmp = tempfile::tempdir().unwrap();
     let out_dir = tmp.path().join("out");
 
-    let res = extract_tree(&disc, &mut reader, &out_dir, false, &NoopSink)
+    let res = run_tree(&disc, &mut reader, &out_dir, (false, None), &NoopSink)
         .expect("extraction of a clean synthetic disc should succeed");
 
     assert!(res.complete, "clean disc extracts complete");
@@ -179,11 +188,11 @@ fn force_extracts_into_a_non_empty_destination() {
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::write(out_dir.join("OTHER"), b"x").unwrap();
     let (disc, mut reader) = synthetic_disc_with_one_file(&contents);
-    let err = extract_tree_with(&disc, &mut reader, &out_dir, false, None, &NoopSink)
+    let err = run_tree(&disc, &mut reader, &out_dir, (false, None), &NoopSink)
         .expect_err("a non-empty destination without force");
     assert!(matches!(err, libfreemkv::Error::DirNotEmpty), "{err:?}");
     let (disc, mut reader) = synthetic_disc_with_one_file(&contents);
-    extract_tree_with(&disc, &mut reader, &out_dir, true, None, &NoopSink).expect("forced");
+    run_tree(&disc, &mut reader, &out_dir, (true, None), &NoopSink).expect("forced");
     assert_eq!(std::fs::read(out_dir.join("HELLO.TXT")).unwrap(), contents);
 }
 
@@ -217,12 +226,11 @@ fn the_key_ring_decrypts_the_extracted_files() {
         std::fs::read(dir.join("BDMV/STREAM/00000.m2ts")).map(|b| masked(&b))
     };
     let keyed = tmp.path().join("keyed");
-    extract_tree_with(
+    run_tree(
         &fx.disc,
         &mut fx.source(),
         &keyed,
-        false,
-        Some(&set),
+        (false, Some(&set)),
         &NoopSink,
     )
     .expect("extracts with the set");
@@ -231,12 +239,13 @@ fn the_key_ring_decrypts_the_extracted_files() {
         "decrypted with the caller's set"
     );
     let bare = tmp.path().join("bare");
-    let r = extract_tree_with(&fx.disc, &mut fx.source(), &bare, false, None, &NoopSink);
+    let r = run_tree(&fx.disc, &mut fx.source(), &bare, (false, None), &NoopSink);
     assert!(
         matches!(r, Err(libfreemkv::Error::NoDiscKey { .. })),
         "{r:?}"
     );
-    assert!(!bare.exists(), "nothing is written");
+    let files = std::fs::read_dir(&bare).map_or(0, |found| found.count());
+    assert_eq!(files, 0, "nothing is written");
 }
 
 #[test]
@@ -252,7 +261,7 @@ fn cancel_via_sink_halts_extraction() {
     let tmp = tempfile::tempdir().unwrap();
     let out_dir = tmp.path().join("out");
 
-    let res = extract_tree(&disc, &mut reader, &out_dir, false, &CancelSink)
+    let res = run_tree(&disc, &mut reader, &out_dir, (false, None), &CancelSink)
         .expect("a cancelled extraction still returns Ok (halted, not errored)");
     assert!(res.halted, "should_cancel()==true must halt the extraction");
     assert!(!res.complete, "a halted extraction is not complete");

@@ -1,8 +1,6 @@
 //! Pure pass decisions: the pass plan, convergence, exhaustion and promotion.
 
 use super::loss::abort_lost_bytes;
-#[cfg(doc)]
-use super::multipass_rip;
 use crate::recovery::mapfile::SectorStatus;
 
 /// The pass plan for a rip, derived purely from `max_retries`.
@@ -10,7 +8,7 @@ use crate::recovery::mapfile::SectorStatus;
 /// Pins the loop's pass ordering: multipass (`max_retries > 0`) runs exactly one Pass-1 sweep
 /// (disc → ISO) followed by `max_retries` patch passes, and the UI counts `max_retries + 2` total
 /// passes (sweep + N patch + mux). Single-pass (`max_retries == 0`) plans no sweep or patch passes
-/// and a `total_passes` of 0: [`multipass_rip`] then makes one sweep-or-resume pass into the
+/// and a `total_passes` of 0: the run then makes one sweep-or-resume pass into the
 /// image, with no retries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PassPlan {
@@ -50,7 +48,7 @@ pub fn plan_passes(max_retries: u8) -> PassPlan {
 /// counts (menus / trailers / anything outside a title still has to be clean).
 /// For MKV/M2TS only bytes inside the muxed title's extents count — bad ranges
 /// in deleted scenes / menus / trailers are not going into the output and do not
-/// earn retry passes. The abort gate's own scoping ([`abort_lost_bytes`]).
+/// earn retry passes. The abort gate's own scoping (`abort_lost_bytes`).
 pub fn scope_bad_bytes(
     is_iso: bool,
     bad_ranges: &[(u64, u64)],

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_api::{multipass_rip, multipass_rip_staged, multipass_rip_with};
 
 // Every `MultipassResult` field must be listed in `USING_THE_ENGINE.md`'s §4 (the GUI
 // contract), derived from the SOURCE so a new field can't repeat the omission that once hid
@@ -826,8 +827,7 @@ fn single_pass_reports_loss_as_unquantified_on_a_damaged_disc() {
 
     // This path must not read the disc at all — it is terminal.
     let mut reader = ZeroReader { capacity: sectors };
-    let mut job = raw_job(&iso);
-    job.mode = crate::RipMode::Single;
+    let job = raw_job(&iso);
     let opts = MultipassOpts {
         max_passes: 0,
         abort_on_lost_secs: 0,
@@ -902,8 +902,7 @@ fn single_pass_damage_below_one_sector_is_not_clean() {
     std::fs::write(&iso, vec![0u8; total as usize]).unwrap();
 
     let mut reader = ZeroReader { capacity: sectors };
-    let mut job = raw_job(&iso);
-    job.mode = crate::RipMode::Single;
+    let job = raw_job(&iso);
     let opts = MultipassOpts {
         max_passes: 0,
         abort_on_lost_secs: 0,
@@ -2562,7 +2561,7 @@ fn a_resuming_decrypted_sweep_never_continues_a_raw_partial() {
         skip_on_error: true,
         ..Default::default()
     };
-    crate::recovery::sweep(&disc, &mut r2, &iso, &opts).expect("run 2");
+    crate::sweep(&disc, &mut r2, &iso, &opts).expect("run 2");
     let reads = reads.lock().unwrap();
     assert!(
         finished.iter().all(|l| reads.contains(l)),
@@ -2812,7 +2811,7 @@ fn a_decrypting_multipass_job_runs() {
 // run watcher), so a direct `sink.should_cancel()` only double-polls and bypasses the latch.
 #[test]
 fn recover_reads_cancellation_only_through_the_engine_halt() {
-    let src = include_str!("multipass.rs");
+    let (src, entries) = (include_str!("multipass.rs"), include_str!("test_api.rs"));
     let body = src
         .split_once("pub(crate) fn recover(")
         .expect("recover is defined")
@@ -2830,7 +2829,7 @@ fn recover_reads_cancellation_only_through_the_engine_halt() {
         ("pub fn multipass_rip_with(", ".with_sink(sink)"),
         ("pub fn multipass_rip_staged(", ".with_watched_sink(sink)"),
     ] {
-        let at = src.split_once(entry).expect(entry).1;
+        let at = entries.split_once(entry).expect(entry).1;
         let call = at.split_once("recover(").expect("calls recover").0;
         assert!(call.contains(probe), "{entry} wires the Sink probe");
     }
@@ -3258,8 +3257,8 @@ fn an_empty_selection_has_no_main_title_in_progress() {
 }
 
 // Every single-pass route reports the cut the audio filter picks as its main title: the
-// scoped and unscoped single pass of `recover`, the per-invocation `one_pass` and the public
-// `recover_to_iso`.
+// scoped and unscoped single pass of `recover`, the per-invocation `one_pass` and a run over a
+// held disc.
 #[test]
 fn single_passes_report_the_audio_picked_main_title() {
     let variant_size = Some(150 * 2048);
@@ -3285,7 +3284,7 @@ fn single_passes_report_the_audio_picked_main_title() {
         let (op, log) = (libfreemkv::Halt::new(), EventLog::default());
         let halt = crate::EngineHalt::new(&op, None);
         let mut r = reader();
-        let mut host = crate::ReaderHost(&mut r);
+        let mut host = ReaderHost(&mut r);
         recover(
             &disc,
             &mut host,
@@ -3320,9 +3319,9 @@ fn single_passes_report_the_audio_picked_main_title() {
         sizes(&log)
     );
     assert!(!sizes(&log).is_empty());
-    let (_dir, iso) = scratch_iso("recover-to-iso");
+    let (_dir, iso) = scratch_iso("run");
     let log = EventLog::default();
-    crate::recover_to_iso(&disc, &mut reader(), &iso, &job(&iso), &log).unwrap();
+    crate::test_fixtures::run_image(&disc, &mut reader(), &iso, (&job(&iso), false), &log).unwrap();
     assert!(
         sizes(&log).iter().all(|&z| z == variant_size),
         "{:?}",
@@ -3416,7 +3415,7 @@ fn title_rate_takes_size_from_extents_and_duration_from_clips() {
 fn the_default_host_never_recovers_a_transport() {
     use crate::PassHost as _;
     let mut r = ZeroReader { capacity: 1 };
-    let mut host = crate::ReaderHost(&mut r);
+    let mut host = ReaderHost(&mut r);
     assert!(!host.recover_transport(1, &libfreemkv::Error::Halted));
 }
 

@@ -1,6 +1,5 @@
 use super::*;
 use crate::StreamFilter;
-use crate::job::RipMode;
 
 #[test]
 fn unknown_episode_roster_blocks_every_automatic_route_but_not_explicit_choices() {
@@ -35,19 +34,6 @@ fn unknown_episode_roster_blocks_every_automatic_route_but_not_explicit_choices(
         vec![1, 0]
     );
     assert_eq!(preflight(&disc, &job), Preflight::Ready);
-}
-
-// Multipass implies raw, and the engine must be the place that knows it.
-// Decryption is orthogonal to the read policy (EO6): a decrypting multipass job is not
-// blocked for being multipass.
-#[test]
-fn a_decrypting_multipass_job_is_not_blocked_for_being_multipass() {
-    let disc = disc_with(2, false, false);
-    let mut job = Job::new("disc:///dev/sg0", "iso:///tmp/out.iso");
-    job.mode = RipMode::Multi;
-    job.raw = false;
-    let pf = preflight(&disc, &job);
-    assert!(pf.reasons().is_empty(), "{pf:?}");
 }
 
 // Every reason key this module can emit must be documented where a front-end will look for
@@ -189,10 +175,10 @@ fn a_set_that_does_not_cover_the_selection_is_not_keyed() {
             "{sel:?} reaches a title the set does not key: {pf:?}"
         );
     }
-    // A multipass image is the whole disc, whatever titles are selected.
-    let mut multi = job(Selection::Titles(vec![0]));
-    multi.mode = RipMode::Multi;
-    let pf = preflight(&fx.disc, &multi);
+    // An image is the whole disc, whatever titles are selected.
+    let mut image = job(Selection::Titles(vec![0]));
+    image.dest = "iso:///tmp/out.iso".into();
+    let pf = preflight(&fx.disc, &image);
     assert!(
         pf.reasons().iter().any(|r| r.key == "encrypted-no-key"),
         "{pf:?}"

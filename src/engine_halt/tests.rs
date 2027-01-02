@@ -214,7 +214,7 @@ fn debug_names_the_view() {
 fn op_is_the_callers_token() {
     let op = Halt::new();
     let h = EngineHalt::new(&op, None);
-    h.op().cancel();
+    h.op.cancel();
     assert!(op.is_cancelled());
 }
 

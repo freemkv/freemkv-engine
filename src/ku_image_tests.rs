@@ -110,7 +110,7 @@ fn staged_iso_with_damaged_udf_muxes_from_drive_scanned_title() {
     mux_all(&open(&whole), vec![0, 1], want.path());
     for t in ["t0.mkv", "t1.mkv"] {
         let (g, w) = (got.path().join(t), want.path().join(t));
-        let probe = |p: &Path| crate::verify_mkv(p, &fx.disc.titles[0]).unwrap();
+        let probe = |p: &Path| crate::remux::verify_mkv(p, &fx.disc.titles[0]).unwrap();
         assert_eq!(probe(&g).tracks.len(), 1, "{t}");
         assert_eq!(probe(&g).last_cue_secs, probe(&w).last_cue_secs, "{t}");
         let bytes = |p: &Path| std::fs::read(p).unwrap();
@@ -886,12 +886,11 @@ fn extract_tree_reads_through_the_key_set() {
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("tree");
-    let r = crate::extract_tree_with(
+    let r = crate::test_fixtures::run_tree(
         &fx.disc,
         &mut fx.source(),
         &dest,
-        false,
-        Some(&set),
+        (false, Some(&set)),
         &crate::NoopSink,
     )
     .unwrap();

@@ -12,7 +12,8 @@ mod ticks;
 
 use disc::blank_disc;
 use fn_reader::fn_reader;
-use freemkv_engine::{CopyOptions, Mapfile, PatchOptions, SectorStatus};
+use freemkv_engine::test_api::{CopyOptions, PatchOptions};
+use freemkv_engine::{Mapfile, SectorStatus};
 use libfreemkv::ScsiSense;
 use libfreemkv::error::Error;
 use libfreemkv::progress::PassKind;
@@ -117,7 +118,7 @@ impl Profile {
             multipass: true,
             ..Default::default()
         };
-        let r = freemkv_engine::copy(&blank_disc(self.sectors), &mut reader, &iso, &opts)
+        let r = freemkv_engine::test_api::copy(&blank_disc(self.sectors), &mut reader, &iso, &opts)
             .expect("a failed read does not fail the pass");
         assert!(!r.halted);
 
@@ -323,7 +324,7 @@ fn patch_block_sectors_zero_does_not_busy_spin() {
         halt: Some(halt.clone()),
         ..Default::default()
     };
-    let out = freemkv_engine::patch(&blank_disc(sectors), &mut reader, &iso, &opts)
+    let out = freemkv_engine::test_api::patch(&blank_disc(sectors), &mut reader, &iso, &opts)
         .expect("patch returns Ok");
 
     assert!(!out.halted, "the pass used up its {READ_BUDGET} reads");

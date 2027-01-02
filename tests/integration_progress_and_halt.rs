@@ -10,7 +10,8 @@ mod ticks;
 
 use disc::blank_disc;
 use fn_reader::fn_reader;
-use freemkv_engine::{CopyOptions, CopyResult, Mapfile, SectorStatus, copy};
+use freemkv_engine::test_api::{CopyOptions, copy};
+use freemkv_engine::{CopyResult, Mapfile, SectorStatus};
 use libfreemkv::error::{Error, Result};
 use libfreemkv::{DiscTitle, Extent, FileSectorSource, SectorSource};
 use std::io::Write;

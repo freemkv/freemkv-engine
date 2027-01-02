@@ -107,7 +107,6 @@ fn the_public_guard_acquires_and_releases_without_an_os_lock_in_tests() {
 fn every_long_running_entry_point_holds_a_guard() {
     for (file, src, entry) in [
         ("plan.rs", include_str!("plan.rs"), "pub fn run_with("),
-        ("run.rs", include_str!("run.rs"), "pub fn recover_to_iso("),
         (
             "multipass.rs",
             include_str!("multipass.rs"),
@@ -115,11 +114,6 @@ fn every_long_running_entry_point_holds_a_guard() {
         ),
         ("mux.rs", include_str!("mux.rs"), "fn title_loop<F>("),
         ("mux.rs", include_str!("mux.rs"), "pub fn mux_title("),
-        (
-            "extract.rs",
-            include_str!("extract.rs"),
-            "pub fn extract_tree_with(",
-        ),
         (
             "remux.rs",
             include_str!("remux.rs"),

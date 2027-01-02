@@ -16,17 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const RUNTIME_SLACK_SECS: f64 = 10.0;
 const RUNTIME_SLACK_FRACTION: f64 = 0.02;
 
-/// Check an MKV written for `title`: non-empty, at least one track, and a
-/// runtime within max(10 s, 2 %) of `title.duration_secs` (skipped when the
-/// title declares none). The runtime is the last Cues entry — the writer keeps
-/// a title's declared Duration in the header, so only the Cues reflect what was
-/// muxed; a file without Cues falls back to the header Duration.
-pub fn verify_mkv(path: &Path, title: &libfreemkv::DiscTitle) -> io::Result<libfreemkv::MkvProbe> {
-    nonempty_len(path)?;
-    let file = io::BufReader::new(std::fs::File::open(path)?);
-    check_probe(path, title, libfreemkv::probe_mkv_with_cues(file)?)
-}
-
 // The file's length; an empty file fails verify.
 fn nonempty_len(path: &Path) -> io::Result<u64> {
     match std::fs::metadata(path)?.len() {
@@ -35,6 +24,10 @@ fn nonempty_len(path: &Path) -> io::Result<u64> {
     }
 }
 
+// Check an MKV written for `title`: at least one track, and a runtime within max(10 s, 2 %) of
+// `title.duration_secs` (skipped when the title declares none). The runtime is the last Cues
+// entry: the writer keeps a title's declared Duration in the header, so only the Cues reflect
+// what was muxed; a file without Cues falls back to the header Duration.
 pub(super) fn check_probe(
     path: &Path,
     title: &libfreemkv::DiscTitle,
@@ -105,7 +98,7 @@ impl<R: Seek> Seek for Counting<R> {
     }
 }
 
-// [`verify_mkv`] with its reads on a worker the caller waits on halt-aware: T30 (§4.5),
+// Check the MKV at `path`, with the reads on a worker the caller waits on halt-aware: T30 (§4.5),
 // "60 s with no bytes read → `TimedOut { op: "verify" }` (E9073)"; a cancel leaks the worker.
 pub(super) fn verify_watched(
     path: &Path,
@@ -137,6 +130,17 @@ pub(super) fn verify_watched(
     };
     let probe = watch_worker(&rx, &read, halt, sink, timing, beat, report)?;
     check_probe(path, title, probe?)
+}
+
+// `verify_watched` with the real files and waits, and nobody to stop it.
+#[cfg(test)]
+pub(crate) fn verify_mkv(
+    path: &Path,
+    title: &libfreemkv::DiscTitle,
+) -> io::Result<libfreemkv::MkvProbe> {
+    let halt = EngineHalt::new(&libfreemkv::Halt::new(), None);
+    let (rio, timing) = (super::rio::OsRemuxIo, RemuxTiming::default());
+    verify_watched(path, title, &halt, &crate::NoopSink, &rio, timing)
 }
 
 // Waits halt-aware on the verify worker, whose forward progress is the byte count `moved`,

@@ -9,7 +9,8 @@
 mod disc;
 
 use disc::blank_disc;
-use freemkv_engine::{CopyOptions, Mapfile, PatchOptions, SectorStatus, SweepOptions};
+use freemkv_engine::test_api::{CopyOptions, PatchOptions, SweepOptions};
+use freemkv_engine::{Mapfile, SectorStatus};
 use libfreemkv::error::{Error, Result};
 use libfreemkv::{Disc, DiscFormat};
 use std::sync::Arc;
@@ -94,7 +95,7 @@ fn a_sweep_ends_on_a_key_stop_with_its_code_and_no_hole() {
                 skip_on_error,
                 ..Default::default()
             };
-            let err = freemkv_engine::sweep(&disc(), &mut r, &iso, &opts)
+            let err = freemkv_engine::test_api::sweep(&disc(), &mut r, &iso, &opts)
                 .expect_err("a key stop must end the sweep");
             assert_eq!(err.code(), stop().code(), "skip={skip_on_error}: got {err}");
             assert_eq!(reads.load(Ordering::SeqCst), 1, "never retried or bisected");
@@ -119,7 +120,7 @@ fn a_patch_pass_ends_on_a_key_stop_and_leaves_the_range_pending() {
         }
         let (mut r, reads) = reader(stop);
         let popts = PatchOptions::for_patch_pass(false, None, None);
-        let Err(err) = freemkv_engine::patch(&disc(), &mut r, &iso, &popts) else {
+        let Err(err) = freemkv_engine::test_api::patch(&disc(), &mut r, &iso, &popts) else {
             panic!("a key stop must end the patch pass");
         };
         assert_eq!(err.code(), stop().code(), "got {err}");
@@ -147,7 +148,7 @@ fn a_multipass_copy_ends_on_a_key_stop() {
             multipass: true,
             ..Default::default()
         };
-        let err = freemkv_engine::copy(&disc(), &mut r, &iso, &opts)
+        let err = freemkv_engine::test_api::copy(&disc(), &mut r, &iso, &opts)
             .expect_err("a key stop must end the copy");
         assert_eq!(err.code(), stop().code(), "got {err}");
         assert_eq!(reads.load(Ordering::SeqCst), 1, "no later pass re-reads it");

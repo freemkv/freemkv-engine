@@ -886,3 +886,61 @@ impl Ticks {
         assert_eq!(self.passes.load(Ordering::SeqCst), ticks.len());
     }
 }
+
+fn run_held(
+    plan: &crate::Plan,
+    (disc, reader): (&Disc, &mut dyn libfreemkv::SectorSource),
+    keys: Option<libfreemkv::keys::KeyRing>,
+    sink: &dyn crate::Sink,
+) -> crate::Result<crate::Report> {
+    let with = crate::RunWith {
+        keys,
+        held: Some(crate::Held::Disc { disc, reader }),
+        locked: true,
+        ..crate::RunWith::default()
+    };
+    crate::run_with(plan, with, sink)
+}
+
+// One pass of `job` into the image at `iso`, as a front end that holds the disc runs it.
+pub(crate) fn run_image(
+    disc: &Disc,
+    reader: &mut dyn libfreemkv::SectorSource,
+    iso: &Path,
+    (job, multipass): (&crate::Job, bool),
+    sink: &dyn crate::Sink,
+) -> crate::Result<crate::CopyResult> {
+    let plan = crate::Plan {
+        source: "disc://".into(),
+        dest: format!("iso://{}", iso.display()),
+        titles: job.selection.clone(),
+        streams: job.streams.clone(),
+        raw: job.raw,
+        multipass,
+        ..crate::Plan::default()
+    };
+    match run_held(&plan, (disc, reader), job.keys.clone(), sink)? {
+        crate::Report::Image { copy, .. } => Ok(copy),
+        other => panic!("an image report: {other:?}"),
+    }
+}
+
+// The disc's files into the folder at `dest`, as a front end that holds the disc runs it.
+pub(crate) fn run_tree(
+    disc: &Disc,
+    reader: &mut dyn libfreemkv::SectorSource,
+    dest: &Path,
+    (force, keys): (bool, Option<&libfreemkv::keys::KeyRing>),
+    sink: &dyn crate::Sink,
+) -> crate::Result<libfreemkv::ExtractResult> {
+    let plan = crate::Plan {
+        source: "disc://".into(),
+        dest: format!("dir://{}", dest.display()),
+        force,
+        ..crate::Plan::default()
+    };
+    match run_held(&plan, (disc, reader), keys.cloned(), sink)? {
+        crate::Report::Tree { extract } => Ok(extract),
+        other => panic!("a tree report: {other:?}"),
+    }
+}

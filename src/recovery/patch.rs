@@ -507,40 +507,13 @@ pub fn bytes_bad_in_title_from_mapfile(
     bad_in_title(title, &bad_ranges)
 }
 
-/// [`patch()`] under the op token `op` (stop design v5 §4.2), OR'd with `opts.halt`; the
-/// pass latch stays exempt. A Stop is [`crate::EngineOutcome::Stopped`].
-pub fn patch_with(
-    op: &libfreemkv::Halt,
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &PatchOptions,
-) -> crate::EngineOutcome<PatchOutcome> {
-    let halt = crate::EngineHalt::new(op, opts.halt.clone());
-    let r = patch_titled(disc, reader, path, opts, &halt, None, None);
-    crate::EngineOutcome::from_result(r, &halt, |r| r.halted)
-}
-
-/// Pass 2..N of a multipass rip: re-read the bad ranges recorded in the
-/// sidecar mapfile and try to recover them.
-///
-/// The walk is LARGEST-RANGE-FIRST (ties: lowest LBA first), not
-/// positional: the big `NonTrimmed` regions are usually sweep skip-ahead
-/// overshoot that reads straight back, so taking them first recovers the
-/// bulk of the disc in the first minutes. Returns a [`PatchOutcome`] with
-/// recovered byte counts and wedge-detection signals. Paired with
-/// [`super::sweep()`]; caller drives the retry loop and pass dispatch.
-pub fn patch(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &PatchOptions,
-) -> Result<PatchOutcome> {
-    let halt = EngineHalt::legacy(opts.halt.clone());
-    patch_titled(disc, reader, path, opts, &halt, None, None)
-}
-
-// A patch pass under `halt`, which already holds `opts.halt`, reporting `main_title` (an index
+// Pass 2..N of a multipass rip: re-read the bad ranges the mapfile records.
+//
+// The walk is LARGEST-RANGE-FIRST (ties: lowest LBA first), not positional: the big
+// `NonTrimmed` regions are usually sweep skip-ahead overshoot that reads straight back, so
+// taking them first recovers the bulk of the disc in the first minutes.
+//
+// It runs under `halt`, which already holds `opts.halt`, reporting `main_title` (an index
 // into `disc.titles`; `None`: title 0) as the main title in its progress.
 // `scope` limits it to a staging's sectors when the map records none (see `scope_of_pass`).
 pub(crate) fn patch_titled(
@@ -798,14 +771,7 @@ fn patch_linked(
         let _ = report_patch_progress(title, &state, opts, total_bytes, &shared, halt);
     }
 
-    let outcome = build_outcome(
-        &state,
-        &summary,
-        path,
-        total_bytes,
-        bad_ranges.len(),
-        opts.wedged_threshold,
-    );
+    let outcome = build_outcome(&state, &summary, path, total_bytes, bad_ranges.len());
     if outcome.wedged_exit {
         halt.mark_wedged();
     }

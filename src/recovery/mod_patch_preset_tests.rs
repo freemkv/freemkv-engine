@@ -50,10 +50,10 @@ fn the_preset_reports_a_reverse_trim_pass() {
     );
 }
 
-// `wedged_threshold` is REPORTED, verbatim, in the outcome — it does not, by itself, make
-// the pass look wedged.
+// The preset's `wedged_threshold` does not make a pass look wedged: `wedged_exit` is the pass's
+// own transport-fault flag.
 #[test]
-fn the_wedged_threshold_is_reported_not_enforced() {
+fn only_a_transport_fault_makes_a_pass_wedged() {
     let o = PatchOptions::for_patch_pass(false, None, None);
 
     let mut state = patch::PatchLoopState::new(0, patch::initial_batch_of(&o), 4096);
@@ -67,16 +67,9 @@ fn the_wedged_threshold_is_reported_not_enforced() {
             std::path::Path::new("/nonexistent/for-outcome-only"),
             4096,
             0,
-            o.wedged_threshold,
         )
     };
     let outcome = outcome_of(&state);
-    assert_eq!(
-        outcome.wedged_threshold, 50,
-        "the preset's threshold must reach the caller's outcome verbatim"
-    );
-    // `wedged_exit` is the pass's own transport-fault flag, echoed; the threshold
-    // neither sets nor clears it.
     assert!(!outcome.wedged_exit);
     state.wedged_exit = true;
     let wedged = outcome_of(&state);
@@ -84,5 +77,4 @@ fn the_wedged_threshold_is_reported_not_enforced() {
         wedged.wedged_exit,
         "a transport-fault exit must reach the outcome"
     );
-    assert_eq!(wedged.wedged_threshold, 50);
 }

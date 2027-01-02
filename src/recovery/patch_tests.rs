@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_api::{patch, patch_with};
 
 /// A minimal disc for the image-length gate. Only capacity matters here.
 fn guard_disc(sectors: u32) -> libfreemkv::Disc {
@@ -252,7 +253,7 @@ fn patch_no_work_precancelled_stops_before_source_reads() {
                     ));
                 }
             } else {
-                let result = super::patch_with(&op, &disc, &mut source, &iso, &opts);
+                let result = patch_with(&op, &disc, &mut source, &iso, &opts);
                 if !matches!(result, crate::EngineOutcome::Stopped(None)) {
                     missed.push(format!(
                         "{entry}, decrypt={decrypt}, keys={with_keys}: {result:?}"
@@ -318,7 +319,7 @@ fn patch_no_work_still_refuses_invalid_inputs_before_source_reads() {
         assert_eq!(source.reads, 0, "{gate}: {err:?}");
         let op = libfreemkv::Halt::new();
         op.cancel();
-        match super::patch_with(&op, &disc, &mut source, &iso, &opts) {
+        match patch_with(&op, &disc, &mut source, &iso, &opts) {
             crate::EngineOutcome::Failed(cancelled_err) => assert_eq!(
                 cancelled_err.code(),
                 err.code(),

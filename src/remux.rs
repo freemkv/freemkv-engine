@@ -16,7 +16,8 @@ mod verify;
 pub use landing::RemuxUnpublished;
 pub use mux_titles::MuxPlan;
 pub(crate) use mux_titles::output_file;
-pub use verify::verify_mkv;
+#[cfg(test)]
+pub(crate) use verify::verify_mkv;
 
 use beats::with_mux_beat;
 use landing::{land_verified, refuse_existing, refuse_own_source};
@@ -109,7 +110,7 @@ pub fn mux_image_titles(
 
 /// [`mux_image_titles`] under the op token `halt` (stop design v5 §4.2): the token and
 /// [`Sink::should_cancel`] each stop the rip.
-pub fn mux_image_titles_with(
+pub(crate) fn mux_image_titles_with(
     opened: &OpenedImage,
     plan: &MuxPlan,
     dest: &dyn Fn(usize) -> String,
@@ -185,12 +186,13 @@ pub struct RemuxReport {
 }
 
 /// Remux one title of `job.iso` to `job.target`: take `<target>.lock`, mux into
-/// `<target>.partial`, fsync, [`verify_mkv`], rename over the target and fsync its folder. On
-/// failure or cancel the partial file and the lock are removed and an existing target is left
-/// as it was; a filesystem that cannot publish without replacing keeps the verified output
-/// beside it ([`RemuxUnpublished`]). The chosen title goes to [`Sink::title_opened`]; phases
-/// and the mux are reported as [`Event`]s. If the folder does not answer, the removal goes on
-/// in the background after 5 s, and a process exit then leaves them.
+/// `<target>.partial`, fsync, check it (at least one track, and a runtime within max(10 s, 2 %)
+/// of the title's), rename over the target and fsync its folder. On failure or cancel the partial
+/// file and the lock are removed and an existing target is left as it was; a filesystem that
+/// cannot publish without replacing keeps the verified output beside it ([`RemuxUnpublished`]).
+/// The chosen title goes to [`Sink::title_opened`]; phases and the mux are reported as
+/// [`Event`]s. If the folder does not answer, the removal goes on in the background after 5 s,
+/// and a process exit then leaves them.
 pub fn remux_iso(job: &RemuxJob, keys: &KeyParams, sink: &dyn Sink) -> io::Result<RemuxReport> {
     remux_iso_with(job, keys, sink, &Halt::new())
 }

@@ -254,7 +254,7 @@ fn a_stopped_sweep_that_cannot_save_in_time_reports_the_saved_counts() {
         ..Default::default()
     };
     let disc = crate::recovery::sweep_contract_tests::disc(64);
-    let r = crate::recovery::sweep(&disc, &mut reader, &iso, &opts);
+    let r = crate::sweep(&disc, &mut reader, &iso, &opts);
     let saved = Mapfile::load(&map).unwrap().stats();
     release(go.expect("one read"), &map);
     let r = r.expect("a Stop is not a failure");
@@ -290,7 +290,7 @@ fn a_stopped_patch_that_cannot_save_in_time_reports_the_saved_counts() {
     };
     let opts = crate::PatchOptions::for_patch_pass(false, Some(&events), Some(flag));
     let disc = crate::recovery::sweep_contract_tests::disc(64);
-    let r = crate::recovery::patch(&disc, &mut reader, &iso, &opts);
+    let r = crate::patch(&disc, &mut reader, &iso, &opts);
     let saved = Mapfile::load(&map).unwrap().stats();
     let go = go.lock().unwrap().take();
     release(go.expect("a tick after the first recovery"), &map);

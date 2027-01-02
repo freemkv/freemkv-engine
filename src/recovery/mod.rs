@@ -6,7 +6,7 @@
 //! and its undo) and the private `sweep.rs` consumer. The copy dispatch lives here; the sweep
 //! producer is `sweep_pass.rs`, beside `errors.rs`, `image_file.rs`, `pipeline.rs`, `scope.rs`.
 
-use crate::engine_halt::{EngineHalt, EngineOutcome};
+use crate::engine_halt::EngineHalt;
 use libfreemkv::error::{Error, Result};
 use libfreemkv::sector::SectorSource;
 
@@ -34,45 +34,19 @@ use sweep_pass::SweepBar;
 use sweep_pass::sweep_linked;
 
 pub(crate) use patch::patch_titled;
-pub use patch::{patch, patch_with};
 pub(crate) use read_error::medium_absent;
 
 #[cfg(test)]
 #[path = "mod_pass_abort_tests.rs"]
 mod pass_abort_tests;
 
-/// [`copy()`] under the op token `op` (stop design v5 §4.2): the token is observed at every
-/// read, pause and hand-off, OR'd with `opts.halt`. A Stop is [`EngineOutcome::Stopped`].
-pub fn copy_with(
-    op: &libfreemkv::Halt,
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &CopyOptions,
-) -> EngineOutcome<CopyResult> {
-    let halt = EngineHalt::new(op, opts.halt.clone());
-    let r = copy_titled(disc, reader, path, opts, &halt, None);
-    EngineOutcome::from_result(r, &halt, |r| r.halted)
-}
-
-/// Copy `disc` to the image at `path`, one pass a call, as its mapfile says: with none (or a
-/// damaged one, or one of another size) the disc is read from the start and an image already
-/// there is replaced; otherwise the unread sectors are read. With `opts.multipass` and nothing
-/// left unread, the pass is a [`patch()`] of the damaged sectors. An image with nothing left to
-/// do is kept; bytes past the disc's end are cut once the image was shown to be of the disc in
-/// the drive. One of the other raw/decrypt mode is overwritten; one known to be another disc's
-/// is refused (E6011). [`copy_with`] takes a stop token.
-pub fn copy(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &CopyOptions,
-) -> Result<CopyResult> {
-    let halt = EngineHalt::legacy(opts.halt.clone());
-    copy_titled(disc, reader, path, opts, &halt, None)
-}
-
-// `copy` under `halt` (its `opts.halt` is already in it), reporting `main_title` (an index into
+// Copy `disc` to the image at `path`, one pass a call, as its mapfile says: with none (or a
+// damaged one, or one of another size) the disc is read from the start and an image already
+// there is replaced; otherwise the unread sectors are read. With `opts.multipass` and nothing
+// left unread, the pass is a patch of the damaged sectors. An image with nothing left to do is
+// kept; bytes past the disc's end are cut once the image was shown to be of the disc in the
+// drive. One of the other raw/decrypt mode is overwritten; one known to be another disc's is
+// refused (E6011). `halt` already holds `opts.halt`. Reports `main_title` (an index into
 // `disc.titles`; `None`: title 0) as the main title in its sweep's or patch's progress.
 pub(crate) fn copy_titled(
     disc: &libfreemkv::Disc,
@@ -333,57 +307,6 @@ fn patch_internal(
     Ok(CopyResult::of_patch(&pr, halt))
 }
 
-/// Pass 1 of a multipass rip: walk the disc forward, write every readable
-/// sector into `path`, and record the result in the sidecar mapfile. With
-/// `skip_on_error: true`, a bad sector zero-fills + marks `NonTrimmed` and
-/// the sweep keeps going (jumping ahead through dense damage); without it,
-/// the first read failure aborts.
-///
-/// One pass only: [`copy()`] picks between this and [`patch()`] from the mapfile, and
-/// [`crate::multipass_rip`] runs the whole sweep-and-patch loop.
-/// A resume over a scoped (MKV-staging) mapfile widens it to the whole disc.
-pub fn sweep(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &SweepOptions,
-) -> Result<CopyResult> {
-    let halt = EngineHalt::legacy(opts.halt.clone());
-    sweep_titled(disc, reader, path, opts, None, &halt, None)
-}
-
-/// [`sweep()`] under the op token `op`, as [`copy_with`].
-pub fn sweep_with(
-    op: &libfreemkv::Halt,
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &SweepOptions,
-) -> EngineOutcome<CopyResult> {
-    let halt = EngineHalt::new(op, opts.halt.clone());
-    let r = sweep_titled(disc, reader, path, opts, None, &halt, None);
-    EngineOutcome::from_result(r, &halt, |r| r.halted)
-}
-
-/// [`sweep()`] over only `scope` (`(lba, sectors)`, e.g. from
-/// [`libfreemkv::Disc::mkv_staging_ranges`]): a staged image for an MKV rip. The
-/// mapfile records the scope, so the file is never taken for a whole-disc image.
-///
-/// No bus-map gate: every sector in such a scope is either BEF=0 (AACS BD Pre-recorded
-/// 0.953 §3.7: "the BEF shall be set to 0b for the sectors that do not correspond to
-/// Clip AV stream files") or a title extent the drive de-busses.
-pub fn sweep_scoped(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn SectorSource,
-    path: &std::path::Path,
-    opts: &SweepOptions,
-    scope: &[(u32, u32)],
-) -> Result<CopyResult> {
-    let halt = EngineHalt::legacy(opts.halt.clone());
-    let scope = Some(sector_scope_to_bytes(scope));
-    sweep_titled(disc, reader, path, opts, scope, &halt, None)
-}
-
 #[cfg(test)]
 thread_local! {
     // The longest gap fill this thread's sweeps sent.
@@ -481,7 +404,7 @@ impl CopyResult {
     }
 }
 
-/// Options for [`sweep()`] (Pass 1 / forward sequential pass).
+/// Options for a sweep (Pass 1 / forward sequential pass).
 #[derive(Default)]
 pub struct SweepOptions<'a> {
     pub decrypt: bool,
@@ -489,6 +412,8 @@ pub struct SweepOptions<'a> {
     pub batch_sectors: Option<u16>,
     pub skip_on_error: bool,
     pub progress: Option<&'a dyn libfreemkv::Events>,
+    /// Another stop, for the entries of `test_api`: a run stops through its own halt.
+    #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
     pub halt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The rip's up-front key set (KU §3.2): a decrypting pass reads through its whole-disc
     /// reader and gates on it, with no lookup. `None` holds no key: a decrypting pass over an
@@ -496,7 +421,7 @@ pub struct SweepOptions<'a> {
     pub keys: Option<libfreemkv::keys::KeyRing>,
 }
 
-/// Options for [`patch()`] (Pass N retry pass over bad ranges).
+/// Options for a patch pass (Pass N retry pass over bad ranges).
 #[derive(Default)]
 pub struct PatchOptions<'a> {
     pub decrypt: bool,
@@ -512,11 +437,12 @@ pub struct PatchOptions<'a> {
     /// (size desc, pos asc), a total order over disjoint runs, so any
     /// pre-ordering is unobservable.
     pub reverse: bool,
-    /// Echoed verbatim into [`PatchOutcome::wedged_threshold`] for the caller
-    /// to render. Nothing counts wedged reads against it — `wedged_exit` is set
-    /// from a handler's transport fault.
+    /// Diagnostics only: logged at pass start. Nothing counts wedged reads against it;
+    /// [`PatchOutcome::wedged_exit`] is set from a handler's transport fault.
     pub wedged_threshold: u64,
     pub progress: Option<&'a dyn libfreemkv::Events>,
+    /// Another stop, for the entries of `test_api`: a run stops through its own halt.
+    #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
     pub halt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The rip's up-front key set (KU §3.2): a decrypting pass reads through its whole-disc
     /// reader and gates on it, with no lookup. `None` holds no key: a decrypting pass over an
@@ -546,7 +472,7 @@ impl<'a> PatchOptions<'a> {
     }
 }
 
-/// Result returned by [`patch()`].
+/// Result of a patch pass.
 #[derive(Debug)]
 pub struct PatchOutcome {
     pub bytes_total: u64,
@@ -556,7 +482,6 @@ pub struct PatchOutcome {
     pub bytes_recovered_this_pass: u64,
     pub halted: bool,
     pub wedged_exit: bool,
-    pub wedged_threshold: u64,
 }
 
 // Snap a mapfile byte-range out to whole sectors (start down, end up) — an unaligned offset
