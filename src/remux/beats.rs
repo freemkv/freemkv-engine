@@ -1,12 +1,11 @@
 //! Signs of life: progress rate limiting and the mtime beats a `<target>.lock` waiter watches.
 
-use super::landing::remove_stale_partial;
 use super::output_file;
-use super::rio::{RemuxIo, create_new_file};
+use super::rio::RemuxIo;
 use crate::engine_halt::EngineHalt;
 use crate::sink::{Progress, Sink, Tap};
 use libfreemkv::halt::WAIT_SLICE;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 // `mux`, given the sink the mux of `dest` reports to.
@@ -38,62 +37,6 @@ pub(super) fn with_mux_beat<R>(
         b.stop(halt);
     }
     r
-}
-
-// A staged remux writes elsewhere, and a waiter on `<target>.lock` watches `<target>.partial`:
-// that file stands in from the start, its mtime following the stage's. Detached: the share
-// may hang.
-pub(super) struct Beacon {
-    stop: std::sync::mpsc::Sender<()>,
-    ended: std::sync::mpsc::Receiver<()>,
-}
-
-impl Beacon {
-    pub(super) fn start(stage: &Path, beacon: &Path, every: Duration) -> Option<Self> {
-        remove_stale_partial(beacon)
-            .and_then(|()| create_new_file(beacon).map(drop))
-            .inspect_err(|e| {
-                tracing::warn!(
-                    target: "freemkv::engine",
-                    "no progress file for a waiting remux: {e}"
-                );
-            })
-            .ok()?;
-        Self::follow(stage, beacon, every)
-    }
-
-    // The mtime of `to` follows every change of `from`.
-    pub(super) fn follow(from: &Path, to: &Path, every: Duration) -> Option<Self> {
-        let (stop, stopped) = std::sync::mpsc::channel::<()>();
-        let (over, ended) = std::sync::mpsc::channel::<()>();
-        let (from, to) = (from.to_path_buf(), to.to_path_buf());
-        let follow = move || {
-            use std::sync::mpsc::RecvTimeoutError::Timeout;
-            let _over = over;
-            let mut seen = None;
-            while let Err(Timeout) = stopped.recv_timeout(every) {
-                let stat = std::fs::metadata(&from).ok();
-                let now = stat.map(|m| (m.len(), m.modified().ok()));
-                if now.is_some() && now != seen {
-                    seen = now;
-                    let file = std::fs::OpenOptions::new().write(true).open(&to);
-                    let _ = file.and_then(|f| f.set_modified(std::time::SystemTime::now()));
-                }
-            }
-        };
-        std::thread::Builder::new()
-            .name("freemkv-remux-beacon".into())
-            .stack_size(crate::run::SMALL_STACK)
-            .spawn(follow)
-            .ok()?;
-        Some(Beacon { stop, ended })
-    }
-
-    // Ends it before the copy takes its file over; a hung beat is left behind.
-    pub(super) fn stop(self) {
-        drop(self.stop);
-        let _ = self.ended.recv_timeout(Duration::from_secs(2));
-    }
 }
 
 // §4.4: "on **every** increase of `bytes_done`, rate-limited to one call per 250 ms";

@@ -18,6 +18,7 @@ project follows semantic versioning.
 ### Removed
 
 - `map_episodes` and `align_disc_offset`. The app stopped using them: it numbers episodes in disc order from the first episode you give (`numbered_episode_names`), not from runtimes.
+- `remux_iso_staged`. The app stages and delivers library remuxes itself.
 
 ### Fixed
 
@@ -59,9 +60,7 @@ project follows semantic versioning.
 - **`extract_tree` and `extract_tree_with` refuse an AACS disc without keys (E7022).** They wrote encrypted files and reported success.
 - **A remux or title run asked for an audio language the title lacks keeps every audio track and says so.** It wrote a file without audio, over the old one when replacing.
 - A complete image that was cut short afterwards keeps what it still holds; only the lost part is read again.
-- A staged remux no longer fails as stalled while the network share finishes writing the copy.
 - A Stop or a timeout on a hung share returns within seconds. It could wait for the share forever. If the share stays hung, the temporary files can outlive the run.
-- A second remux of the same file waits for a staged one that is still working.
 - A one-pass image run or `recover_to_iso` cut short by a drive fault says so, and asks for a power cycle. It looked like disc damage. A patch pass ended that way is no longer logged as completed.
 - An image run with `RunWith::scope` and no `passes` reads only that scope.
 - `RunWith::keys` is used when the run opens the source itself. The key sources were asked anyway. `RunWith::events` also gets the passes of image and folder runs.

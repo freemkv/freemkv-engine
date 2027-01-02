@@ -123,7 +123,7 @@ impl Sink for UiSink {
     fn progress(&self, p: &Progress) {
         // Called frequently. Marshal to the UI thread; keep cheap.
         // p.pass: "sweep" | "patch-scrape" | "patch-trim" | "mux" | "sync"
-        //        | "verify" | "copy" (remux) | "extract" (a folder)  — stable keys you localize,
+        //        | "verify" | "extract" (a folder)  — stable keys you localize,
         // p.bytes_done/bytes_total, p.sectors_bad,
         // p.speed_bps, p.eta_secs  ← all DERIVED BY THE ENGINE.
     }
