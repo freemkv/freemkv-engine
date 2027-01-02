@@ -123,8 +123,7 @@ pub(super) fn scoped_bad_sectors(
 
 // The convergence check's bad bytes of the muxable scope: [`titles_abort_lost_bytes`], or `None`
 // (unmeasured, never converges) when any title is [`loss_is_unscopable`], whose count reads a
-// false 0. Damage outside a title with no extents then also earns passes: fail-safe, and bounded
-// by the loop's no-progress stop.
+// false 0: a title without extents earns passes until one makes no progress.
 pub(super) fn titles_scope_bad(
     is_iso: bool,
     bad_ranges: &[(u64, u64)],
