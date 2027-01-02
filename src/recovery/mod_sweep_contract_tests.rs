@@ -547,9 +547,8 @@ fn a_sweep_that_ends_in_damage_restores_the_drive_speed() {
 
 // ── A Stop ──
 
-// A Stop that lands mid-read comes back from the drive as `Error::Halted`. That
-// is a stop, not damage: no zero-fill, no NonTrimmed, no drop to minimum speed, and
-// the pass ends halted (not `Err(Halted)`) whether or not it skips errors.
+// A Stop that lands mid-read comes back from the drive as `Error::Halted`: no damage to fill,
+// mark or slow down for, and the pass ends halted whether or not it skips errors.
 #[test]
 fn a_read_the_stop_interrupts_is_a_stop_not_damage() {
     for skip_on_error in [true, false] {

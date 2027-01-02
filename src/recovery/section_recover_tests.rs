@@ -936,9 +936,8 @@ fn scorecard_rate_is_an_ewma_of_timed_samples() {
 
 // ── Decrypt units ──
 
-// `handler` over the `len` sectors from sector `from` of an encrypted clip, through the
-// decrypting reader, with the clip's sectors `dead` unreadable: the sectors still bad, and each
-// failed read's first sector in the clip.
+// `handler` over `len` sectors from `from` of an encrypted clip, read decrypting, its sectors
+// `dead` unreadable: the sectors still bad, and each failed read's first sector in the clip.
 fn on_units(
     mut handler: Box<dyn SectionHandler>,
     (from, len): (u32, u64),

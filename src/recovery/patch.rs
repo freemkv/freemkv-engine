@@ -507,15 +507,14 @@ pub fn bytes_bad_in_title_from_mapfile(
     bad_in_title(title, &bad_ranges)
 }
 
-// Pass 2..N of a multipass rip: re-read the bad ranges the mapfile records.
-//
-// The walk is LARGEST-RANGE-FIRST (ties: lowest LBA first), not positional: the big
-// `NonTrimmed` regions are usually sweep skip-ahead overshoot that reads straight back, so
-// taking them first recovers the bulk of the disc in the first minutes.
-//
-// It runs under `halt`, reporting `main_title` (an index
-// into `disc.titles`; `None`: title 0) as the main title in its progress.
-// `scope` limits it to a staging's sectors when the map records none (see `scope_of_pass`).
+/// Pass 2..N of a multipass rip: re-read the bad ranges the mapfile records.
+///
+/// The walk is LARGEST-RANGE-FIRST (ties: lowest LBA first), not positional: the big
+/// `NonTrimmed` regions are usually sweep skip-ahead overshoot that reads straight back, so
+/// taking them first recovers the bulk of the disc in the first minutes.
+///
+/// Progress names `main_title` (an index into `disc.titles`; `None`: 0) as the main one. `scope`
+/// limits it to a staging's sectors when the map records none (see `scope_of_pass`).
 pub(crate) fn patch_titled(
     disc: &libfreemkv::Disc,
     reader: &mut dyn SectorSource,

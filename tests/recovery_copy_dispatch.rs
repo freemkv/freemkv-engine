@@ -823,8 +823,7 @@ fn unaligned_mapfile_ranges_never_produce_unaligned_records() {
 // ── Decrypting, and what the map says of the keys ──
 
 // KU §4.1 (J6): the mapfile holds no key byte and no raw VID, only fingerprints, even from a
-// disc whose rip resolved a real unit key and read its VID. The sweep decrypts with that key,
-// so the key is demonstrably in play when the mapfile is checked.
+// rip that decrypted with a real unit key and read the disc's VID.
 #[test]
 fn the_mapfile_header_never_carries_the_unit_keys() {
     use libfreemkv::aacs::types::UnitKey;

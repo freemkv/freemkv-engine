@@ -1697,9 +1697,8 @@ fn an_unreadable_mapfile_fails_the_run_before_the_image_is_touched() {
 
 // ── Stops ──
 
-// engine_halt.rs: every production cancellation read goes through `EngineHalt::is_cancelled`.
-// `recover`'s halt always carries the Sink probe (`with_sink`, or `with_watched_sink` under a
-// run watcher), so a direct `sink.should_cancel()` only double-polls and bypasses the latch.
+// `recover`'s halt always carries the Sink's answer (see engine_halt.rs), so a direct
+// `sink.should_cancel()` only polls twice and bypasses the latch.
 #[test]
 fn recover_reads_cancellation_only_through_the_engine_halt() {
     let (src, entries) = (include_str!("multipass.rs"), include_str!("test_api.rs"));
