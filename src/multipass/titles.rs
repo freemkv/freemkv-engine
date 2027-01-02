@@ -1,40 +1,41 @@
 //! The titles a rip delivers, and the damage measured over them.
 
-use super::decisions::measured_scope_bad;
-use super::loss::{abort_lost_bytes, end_of_recovery_lost_ms};
+use super::loss::{abort_lost_bytes, end_of_recovery_lost_ms, loss_is_unscopable};
 use super::{SECTOR_BYTES, bad_sector_statuses};
 use crate::job::Job;
 use crate::recovery::mapfile::{Mapfile, SectorStatus, intersect, merge_byte_ranges, range_bytes};
 use crate::sink::{Level, Sink};
+use std::sync::LazyLock;
 
 // The first title this rip delivers (for `MainMovie`, the one measured_titles measures). A
 // selection resolving to nothing has none: `usize::MAX` is no index, so progress reports no
 // main title rather than title 0.
 pub(crate) fn progress_main_title(disc: &libfreemkv::Disc, job: &Job) -> Option<usize> {
-    crate::resolve_selection(disc, &job.selection, &job.streams.audio, None)
-        .unwrap_or_else(|review| review.candidates)
-        .into_iter()
-        .find(|&i| i < disc.titles.len())
-        .or(Some(usize::MAX))
+    Some(picked(disc, job).first().map_or(usize::MAX, |&(i, _)| i))
 }
 
 // The titles this rip delivers (`Job::selection`; a selection needing review: its candidates),
-// whose damage the loop measures. Never empty: with none, the extent-less `empty` title makes
-// any damage unmeasurable, not clean.
+// with their indices.
+fn picked<'a>(disc: &'a libfreemkv::Disc, job: &Job) -> Vec<(usize, &'a libfreemkv::DiscTitle)> {
+    crate::resolve_selection(disc, &job.selection, &job.streams.audio, None)
+        .unwrap_or_else(|review| review.candidates)
+        .into_iter()
+        .filter_map(|i| Some((i, disc.titles.get(i)?)))
+        .collect()
+}
+
+// The titles whose damage the loop measures: those the rip delivers. Never empty: with none, an
+// extent-less title makes any damage unmeasurable, not clean.
 pub(super) fn measured_titles<'a>(
     disc: &'a libfreemkv::Disc,
     job: &Job,
-    empty: &'a libfreemkv::DiscTitle,
 ) -> Vec<&'a libfreemkv::DiscTitle> {
-    let picked: Vec<_> = crate::resolve_selection(disc, &job.selection, &job.streams.audio, None)
-        .unwrap_or_else(|review| review.candidates)
-        .into_iter()
-        .filter_map(|i| disc.titles.get(i))
-        .collect();
-    if picked.is_empty() {
-        vec![empty]
+    static EMPTY: LazyLock<libfreemkv::DiscTitle> = LazyLock::new(libfreemkv::DiscTitle::empty);
+    let titles: Vec<_> = picked(disc, job).into_iter().map(|(_, t)| t).collect();
+    if titles.is_empty() {
+        vec![&EMPTY]
     } else {
-        picked
+        titles
     }
 }
 
@@ -73,8 +74,7 @@ pub(crate) fn titles_missing(
     sink: &dyn Sink,
 ) -> Option<u64> {
     let map = titles_map(map_path, sink)?;
-    let empty = libfreemkv::DiscTitle::empty();
-    Some(missing_in(&map, &measured_titles(disc, job, &empty)))
+    Some(missing_in(&map, &measured_titles(disc, job)))
 }
 
 // The unread or damaged bytes of `titles` in `map`, summed per title.
@@ -121,26 +121,23 @@ pub(super) fn scoped_bad_sectors(
     bytes.div_ceil(SECTOR_BYTES)
 }
 
-// [`measured_scope_bad`] over every measured title: `None` if any is unscopable. ISO scope is
-// whole-disc (the same count for each title), so it is taken once, not summed.
+// The convergence check's bad bytes of the muxable scope: [`titles_abort_lost_bytes`], or `None`
+// (unmeasured, never converges) when any title is [`loss_is_unscopable`], whose count reads a
+// false 0. Damage outside a title with no extents then also earns passes: fail-safe, and bounded
+// by the loop's no-progress stop.
 pub(super) fn titles_scope_bad(
     is_iso: bool,
     bad_ranges: &[(u64, u64)],
     titles: &[&libfreemkv::DiscTitle],
 ) -> Option<u64> {
-    let mut total = 0u64;
-    for t in titles {
-        let bad = measured_scope_bad(is_iso, bad_ranges, t)?;
-        total = if is_iso {
-            bad
-        } else {
-            total.saturating_add(bad)
-        };
-    }
-    Some(total)
+    let unscopable = titles
+        .iter()
+        .any(|t| loss_is_unscopable(is_iso, t, bad_ranges));
+    (!unscopable).then(|| titles_abort_lost_bytes(is_iso, titles, bad_ranges))
 }
 
-// [`abort_lost_bytes`] over every measured title, with the same ISO rule as `titles_scope_bad`.
+// [`abort_lost_bytes`] over every measured title. ISO scope is whole-disc (the same count for
+// each title), so it is taken once, not summed.
 pub(super) fn titles_abort_lost_bytes(
     is_iso: bool,
     titles: &[&libfreemkv::DiscTitle],
@@ -156,20 +153,10 @@ pub(super) fn titles_abort_lost_bytes(
     })
 }
 
-// [`end_of_recovery_lost_ms`] summed over every measured title; the first unquantifiable one
-// makes the whole figure NaN.
-pub(super) fn titles_lost_ms(
-    promotion_intact: bool,
-    titles: &[&libfreemkv::DiscTitle],
-    bad_ranges: &[(u64, u64)],
-) -> (f64, Option<&'static str>) {
-    let mut total = 0.0;
-    for t in titles {
-        let (ms, why) = end_of_recovery_lost_ms(promotion_intact, t, bad_ranges);
-        if why.is_some() {
-            return (ms, why);
-        }
-        total += ms;
-    }
-    (total, None)
+// [`end_of_recovery_lost_ms`] summed over every measured title: NaN once one is NaN.
+pub(super) fn titles_lost_ms(titles: &[&libfreemkv::DiscTitle], bad_ranges: &[(u64, u64)]) -> f64 {
+    titles
+        .iter()
+        .map(|t| end_of_recovery_lost_ms(t, bad_ranges))
+        .fold(0.0, |total, ms| total + ms)
 }

@@ -3,7 +3,7 @@
 use super::SECTOR_BYTES;
 use super::titles::{titles_abort_lost_bytes, titles_lost_ms};
 #[cfg(doc)]
-use super::{MultipassOpts, decisions::measured_scope_bad, recover};
+use super::{MultipassOpts, titles::titles_scope_bad};
 use crate::recovery::mapfile::{MapStats, range_bytes};
 
 /// Milliseconds per second — the byte-loss→time conversion base.
@@ -114,11 +114,11 @@ pub fn loss_verdict(
     } else {
         titles_abort_lost_bytes(is_iso_output, titles, bad_ranges)
     };
-    let (lost_ms, _) = titles_lost_ms(true, titles, bad_ranges);
+    let lost_ms = titles_lost_ms(titles, bad_ranges);
     // The titles that can be timed: their loss alone may already exceed the tolerance.
     let timed_ms: f64 = titles
         .iter()
-        .map(|t| end_of_recovery_lost_ms(true, t, bad_ranges).0)
+        .map(|t| end_of_recovery_lost_ms(t, bad_ranges))
         .filter(|ms| ms.is_finite())
         .sum();
     LossVerdict {
@@ -162,8 +162,6 @@ pub fn effective_abort_secs(is_iso_output: bool, configured: u64) -> u64 {
 /// menu/trailer outside the muxed title does not count for an MKV/M2TS mux). This is the RAW
 /// source of truth the `abort_on_lost_secs == 0` ("perfect") gate keys on — no
 /// bitrate, no float — so a zero-bitrate title can never hide loss.
-///
-/// Ported verbatim from autorip's `abort_lost_bytes`.
 pub fn abort_lost_bytes(
     output_is_iso: bool,
     title: &libfreemkv::DiscTitle,
@@ -183,7 +181,7 @@ pub fn abort_lost_bytes(
 /// with no extents makes that measurement indistinguishable from "clean".
 /// Whole-disc (ISO) scope needs no extents, so it is never unscopable.
 ///
-/// Shared by [`abort_lost_ms`], [`measured_scope_bad`] and the live gate's
+/// Shared by [`abort_lost_ms`], [`titles_scope_bad`] and the live gate's
 /// [`end_of_recovery_lost_ms`] so they cannot drift.
 pub(crate) fn loss_is_unscopable(
     is_iso: bool,
@@ -224,9 +222,7 @@ pub fn abort_lost_ms(
     lost_bytes as f64 / title_bytes_per_sec * MILLIS_PER_SEC
 }
 
-/// Coarse damage tier from raw counters — the freemkv product judgment
-/// (thresholds), relocated from libfreemkv. Returns the engine-owned
-/// [`crate::DamageSeverity`] (defined in `outcome.rs`).
+/// Coarse damage tier from raw counters.
 pub fn classify_damage(bad_sectors: u64, lost_ms: f64) -> crate::DamageSeverity {
     use crate::DamageSeverity::*;
     if bad_sectors == 0 {
@@ -312,48 +308,18 @@ pub(super) fn recovery_is_complete(
     !aborted_for_loss && unreadable_bytes == 0 && pending_bytes == 0
 }
 
-// Milliseconds of main-title playback lost, at `title`'s [`title_bytes_per_sec`]. `title` must
-// be the title `main_bad_bytes` was scoped to.
-pub(super) fn main_title_lost_ms(title: &libfreemkv::DiscTitle, main_bad_bytes: u64) -> f64 {
-    lost_ms_in_title(title, main_bad_bytes)
-}
-
-/// The end-of-recovery loss figure, plus the reason it is unquantifiable when
-/// it is. `None` means the number is trustworthy. Pure and separate from
-/// [`recover`] deliberately, so it can be tested without a drive.
-///
-/// SCOPE — ALWAYS main-title-scoped, whatever the deliverable is: it derives its own byte count
-/// from `title` + `bad_ranges` rather than accepting the ABORT GATE's count
-/// ([`abort_lost_bytes`]), which is whole-disc for an ISO deliverable.
-pub(crate) fn end_of_recovery_lost_ms(
-    promotion_intact: bool,
+/// Playback milliseconds of `title` that `bad_ranges` hold; NaN when the title is
+/// [`loss_is_unscopable`]. Always the title's own, even for an ISO deliverable, whose ABORT GATE
+/// counts the whole disc ([`abort_lost_bytes`]).
+pub(super) fn end_of_recovery_lost_ms(
     title: &libfreemkv::DiscTitle,
     bad_ranges: &[(u64, u64)],
-) -> (f64, Option<&'static str>) {
-    if !promotion_intact {
-        // The damage record itself is incomplete, so nothing derived from it
-        // can be trusted.
-        return (
-            f64::NAN,
-            Some(
-                "multipass_rip: damage record is incomplete after a failed \
-                 promotion — treating loss as unquantifiable",
-            ),
-        );
+) -> f64 {
+    if loss_is_unscopable(false, title, bad_ranges) {
+        return f64::NAN;
     }
-    // `loss_is_unscopable`'s `is_iso` answers the ABORT GATE's question ("can the
-    // byte count be produced without extents?"). The question HERE never depends
-    // on the deliverable: a main-title ms figure always needs title extents.
-    const MS_IS_ALWAYS_TITLE_SCOPED: bool = false;
-    if loss_is_unscopable(MS_IS_ALWAYS_TITLE_SCOPED, title, bad_ranges) {
-        return (
-            f64::NAN,
-            Some(
-                "multipass_rip: the disc reports no title extents, so in-title \
-                 loss cannot be measured — treating loss as unquantifiable",
-            ),
-        );
-    }
-    let main_bad_bytes = libfreemkv::disc::bytes_bad_in_title(title, bad_ranges);
-    (main_title_lost_ms(title, main_bad_bytes), None)
+    lost_ms_in_title(
+        title,
+        libfreemkv::disc::bytes_bad_in_title(title, bad_ranges),
+    )
 }

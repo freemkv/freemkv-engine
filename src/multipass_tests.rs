@@ -182,9 +182,8 @@ fn unmeasurable_in_title_loss_is_never_reported_as_zero() {
     // Now the GATE'S OWN decision function, not the predicate in isolation.
     // An earlier version asserted only `loss_is_unscopable(..)` and stayed
     // green with the guard deleted — the bug was the gate not consulting it.
-    let (lost_ms, why) = end_of_recovery_lost_ms(/* promotion_intact */ true, &empty, &damage);
+    let lost_ms = end_of_recovery_lost_ms(&empty, &damage);
     assert!(lost_ms.is_nan(), "gate answered {lost_ms}, not NaN");
-    assert!(why.is_some(), "an unquantifiable verdict must say why");
     // The verdict reports it in bytes: the whole disc's, since it cannot be scoped.
     let v = loss_verdict(false, &[&empty], &damage, 0);
     assert_eq!(v.lost_bytes, 8192);
@@ -201,21 +200,8 @@ fn the_gate_still_quantifies_a_measurable_loss() {
     // 100_000 bad bytes, all of them INSIDE the title's 0..100-sector
     // extent, so the gate's scoping and the millisecond scoping agree:
     // 100_000 / 1_000_000 * 100 s = 10 s.
-    let (ms, why) = end_of_recovery_lost_ms(true, &t, &[(0, 100_000)]);
-    assert!(
-        why.is_none(),
-        "measurable loss must not be flagged: {why:?}"
-    );
+    let ms = end_of_recovery_lost_ms(&t, &[(0, 100_000)]);
     assert!((ms - 10_000.0).abs() < 1e-6, "expected 10s, got {ms}");
-}
-
-/// A failed promotion still wins over everything else.
-#[test]
-fn the_gate_reports_an_incomplete_damage_record_first() {
-    let t = test_title(0, 100);
-    let (ms, why) = end_of_recovery_lost_ms(false, &t, &[]);
-    assert!(ms.is_nan());
-    assert!(why.unwrap().contains("damage record is incomplete"));
 }
 
 /// ISO scope sums the bad ranges whole-disc and needs no extents, so it is
@@ -249,7 +235,7 @@ fn lost_ms_uses_the_title_rate_else_an_estimate() {
     ok.size_bytes = 1_000_000;
     ok.duration_secs = 100.0;
     // 4096 bytes at 10_000 B/s = 409.6 ms.
-    let ms = main_title_lost_ms(&ok, damage);
+    let ms = lost_ms_in_title(&ok, damage);
     assert!((ms - 409.6).abs() < 1e-6, "expected 409.6 ms, got {ms}");
 
     let mut size_only = libfreemkv::DiscTitle::empty();
@@ -264,7 +250,7 @@ fn lost_ms_uses_the_title_rate_else_an_estimate() {
         ("zero duration", zero_dur),
         ("neither", libfreemkv::DiscTitle::empty()),
     ] {
-        let ms = main_title_lost_ms(&t, damage);
+        let ms = lost_ms_in_title(&t, damage);
         assert!(
             ms.is_finite() && ms > 0.0,
             "{name}: expected an estimate, got {ms}"
@@ -272,7 +258,7 @@ fn lost_ms_uses_the_title_rate_else_an_estimate() {
     }
 
     // No damage is genuinely zero regardless of the title.
-    assert_eq!(main_title_lost_ms(&libfreemkv::DiscTitle::empty(), 0), 0.0);
+    assert_eq!(lost_ms_in_title(&libfreemkv::DiscTitle::empty(), 0), 0.0);
 }
 
 // `abort_lost_ms`'s arithmetic, pinned so the operators cannot drift: the
@@ -318,14 +304,14 @@ fn classify_damage_tiers() {
 }
 
 #[test]
-fn main_title_lost_ms_scales_by_own_size_and_runtime() {
+fn lost_ms_in_title_scales_by_own_size_and_runtime() {
     let mut t = libfreemkv::DiscTitle::empty();
     t.size_bytes = 1_000_000;
     t.duration_secs = 100.0;
     // 10% of the title bad → 10% of 100s = 10s = 10_000 ms.
-    assert!((main_title_lost_ms(&t, 100_000) - 10_000.0).abs() < 1e-6);
+    assert!((lost_ms_in_title(&t, 100_000) - 10_000.0).abs() < 1e-6);
     // No loss → 0.
-    assert_eq!(main_title_lost_ms(&t, 0), 0.0);
+    assert_eq!(lost_ms_in_title(&t, 0), 0.0);
 }
 
 // `end_of_recovery_lost_ms` must scope BOTH the bad-byte count AND its ms divisor to the
@@ -337,11 +323,7 @@ fn end_of_recovery_lost_ms_scopes_divisor_to_the_passed_title() {
     title.size_bytes = 2_000_000;
     title.duration_secs = 50.0;
     let inside = (1000 * 2048, 40_000);
-    let (ms, why) = end_of_recovery_lost_ms(true, &title, &[(0, 100_000), inside]);
-    assert!(
-        why.is_none(),
-        "measurable loss must not be flagged: {why:?}"
-    );
+    let ms = end_of_recovery_lost_ms(&title, &[(0, 100_000), inside]);
     // 40_000 in-title bytes at 2_000_000 B / 50 s = 1 s.
     assert!((ms - 1_000.0).abs() < 1e-6, "expected 1s, got {ms}");
 }
@@ -669,7 +651,7 @@ fn end_of_recovery_promotion_covers_every_maybe_state() {
 fn a_title_without_metadata_gets_an_estimated_loss_not_an_abort() {
     // No size, no duration: timed at the format's typical rate, so the loss is measured
     // and a positive tolerance decides, rather than a NaN forcing an abort.
-    let ms = main_title_lost_ms(&libfreemkv::DiscTitle::empty(), 4096);
+    let ms = lost_ms_in_title(&libfreemkv::DiscTitle::empty(), 4096);
     assert!(ms.is_finite() && ms > 0.0, "expected an estimate, got {ms}");
 }
 
@@ -1134,18 +1116,18 @@ fn multipass_rip_recoverable_bad_sector_converges_after_a_patch_pass() {
 }
 
 #[test]
-fn measured_scope_bad_is_unmeasured_only_when_unscopable() {
+fn the_scope_is_unmeasured_only_when_unscopable() {
     let empty = libfreemkv::DiscTitle::empty();
     let damage = [(0u64, 4096u64)];
-    assert_eq!(measured_scope_bad(false, &damage, &empty), None);
+    assert_eq!(titles_scope_bad(false, &damage, &[&empty]), None);
     assert!(!pre_pass_converged(
-        measured_scope_bad(false, &damage, &empty),
+        titles_scope_bad(false, &damage, &[&empty]),
         4096
     ));
-    assert_eq!(measured_scope_bad(false, &[], &empty), Some(0));
-    assert_eq!(measured_scope_bad(true, &damage, &empty), Some(4096));
+    assert_eq!(titles_scope_bad(false, &[], &[&empty]), Some(0));
+    assert_eq!(titles_scope_bad(true, &damage, &[&empty]), Some(4096));
     let t = test_title(0, 2_000);
-    assert_eq!(measured_scope_bad(false, &damage, &t), Some(4096));
+    assert_eq!(titles_scope_bad(false, &damage, &[&t]), Some(4096));
 }
 
 // MKV scope with no main-title extents: scoped bad bytes read 0 whatever the
@@ -2772,28 +2754,25 @@ fn the_title_set_folds_count_every_ripped_title() {
     // One extent-less title makes the set unmeasured, whatever the others say.
     let empty = libfreemkv::DiscTitle::empty();
     assert_eq!(titles_scope_bad(false, &bad, &[&a, &empty]), None);
-    let (ms, why) = titles_lost_ms(true, &[&a, &empty], &bad);
-    assert!(ms.is_nan() && why.is_some());
-    let (ms, why) = titles_lost_ms(true, &[&a, &b], &bad);
-    let one = |t, n| end_of_recovery_lost_ms(true, t, &bad[n..=n]).0;
-    assert!(why.is_none());
+    assert!(titles_lost_ms(&[&a, &empty], &bad).is_nan());
+    let ms = titles_lost_ms(&[&a, &b], &bad);
+    let one = |t, n| end_of_recovery_lost_ms(t, &bad[n..=n]);
     assert!((ms - (one(&a, 0) + one(&b, 1))).abs() < 1e-6, "{ms}");
 }
 
 #[test]
 fn measured_titles_follow_the_selection_and_never_come_back_empty() {
-    let empty = libfreemkv::DiscTitle::empty();
     let disc = test_disc(4096, vec![test_title(0, 10), test_title(100, 10)]);
     let job = |sel| raw_job(std::path::Path::new("x.iso")).with_selection(sel);
-    let got = measured_titles(&disc, &job(crate::Selection::Titles(vec![1])), &empty);
+    let got = measured_titles(&disc, &job(crate::Selection::Titles(vec![1])));
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].extents[0].start_lba, 100);
-    let main = measured_titles(&disc, &job(crate::Selection::MainMovie), &empty);
+    let main = measured_titles(&disc, &job(crate::Selection::MainMovie));
     assert_eq!(
         main[0].extents[0].start_lba, 0,
         "MainMovie is title 0, as before"
     );
-    let none = measured_titles(&disc, &job(crate::Selection::Titles(vec![9])), &empty);
+    let none = measured_titles(&disc, &job(crate::Selection::Titles(vec![9])));
     assert_eq!(none.len(), 1);
     assert!(
         none[0].extents.is_empty(),
@@ -2805,7 +2784,6 @@ fn measured_titles_follow_the_selection_and_never_come_back_empty() {
 // measures its damage, over the review candidates: measuring never authorizes or refuses.
 #[test]
 fn measured_titles_of_a_selection_needing_review_are_its_candidates() {
-    let empty = libfreemkv::DiscTitle::empty();
     let mut titles = vec![
         crate::test_fixtures::clip_title(1, "a", 100.0, "eng"),
         crate::test_fixtures::clip_title(2, "b", 100.0, "deu"),
@@ -2818,7 +2796,7 @@ fn measured_titles_of_a_selection_needing_review_are_its_candidates() {
     }
     let disc = crate::test_fixtures::disc_of(titles);
     let job = raw_job(std::path::Path::new("x.iso")).with_selection(crate::Selection::Episodes);
-    let got = measured_titles(&disc, &job, &empty);
+    let got = measured_titles(&disc, &job);
     let starts: Vec<u32> = got.iter().map(|t| t.extents[0].start_lba).collect();
     assert_eq!(starts, vec![0, 100]);
 }
@@ -3108,10 +3086,9 @@ fn measured_scope_and_progress_follow_the_audio_filter_to_the_variant() {
 
 #[test]
 fn measured_titles_follow_the_job_audio_filter() {
-    let empty = libfreemkv::DiscTitle::empty();
     let disc = variant_disc();
     let mut job = raw_job(std::path::Path::new("x.iso"));
-    let first = |job: &Job| measured_titles(&disc, job, &empty)[0].extents[1].start_lba;
+    let first = |job: &Job| measured_titles(&disc, job)[0].extents[1].start_lba;
     assert_eq!(first(&job), 300, "no audio preference: title 0");
     job.streams.audio = crate::StreamFilter::Langs(vec!["deu".into()]);
     assert_eq!(first(&job), 1000, "the German variant");
@@ -4959,7 +4936,11 @@ fn a_wedged_run_scores_its_retryable_damage() {
     let op = libfreemkv::Halt::new();
     let halt = crate::EngineHalt::new(&op, None);
     halt.note_retryable(damage);
-    let r = cut_short(&crate::sink::NoopSink, &halt, 1, 0, 0, damage, true);
+    let last = MapStats {
+        bytes_pending: damage,
+        ..MapStats::default()
+    };
+    let r = cut_short(&crate::sink::NoopSink, &halt, 1, &last, true);
     assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
 }
 
