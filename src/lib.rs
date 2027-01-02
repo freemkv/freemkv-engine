@@ -1,9 +1,10 @@
 //! Shared rip orchestration and recovery strategy for freemkv front-ends.
 //!
-//! [`libfreemkv`] provides drive access, parsing, decryption, muxing and single-shot
-//! reads. This crate owns sweep/patch retries, mapfiles, preflight and job execution.
-//! Front-ends supply a [`Job`] and [`Sink`]; diagnostics flow through the sink.
-//! [`preflight()`] reports whether a job can run as data, without printing.
+//! [`libfreemkv`] provides drive access, parsing, decryption and muxing. This crate owns a rip:
+//! a front end describes it as a [`Plan`], starts it with [`run()`] or, when it already holds
+//! the source or the keys, [`run_with`], and gets a [`Report`]. Progress, log lines and Cancel go
+//! through its [`Sink`]. [`preflight()`] is the question "can this run".
+//! `USING_THE_ENGINE.md` is the guide.
 
 // App-layer (unlike libfreemkv): may carry English diagnostic text; front-ends localize via the
 // message + code carried on events.
@@ -94,13 +95,33 @@ pub use streams::{
     resolve_stream_selection, resolve_stream_selection_forced,
 };
 
-// Re-exports so a front-end can depend on the engine alone: a UI needs the
-// disc-model and cancellation types to render titles/streams and wire a
-// Cancel button, without a *direct* libfreemkv dependency just for these.
+// The library's types a front end meets in this API, so that it can depend on the engine alone.
+pub use libfreemkv::aacs::trace::ResolutionTrace;
+pub use libfreemkv::halt::Liveness;
+pub use libfreemkv::keys::{DecryptStatus, KeyRing, KeyScope};
+pub use libfreemkv::progress::PassProgress;
+pub use libfreemkv::whole_disc::DecryptedNames;
 pub use libfreemkv::{
-    AudioStream, Codec, Disc, DiscFormat, DiscTitle, Halt, PidFilter, Resolution, Stream,
-    StreamSelection, SubtitleStream, VideoStream,
+    AudioStream, Codec, DeviceTarget, Disc, DiscFormat, DiscSession, DiscTitle, DriveCredentials,
+    Error, Events, ExtractResult, Halt, KeySource, KeySourceFactory, MuxOutcome, PidFilter,
+    Resolution, ScannedTitle, SectorSource, Stream, StreamSelection, SubtitleStream, VideoStream,
 };
+
+/// The recovery steps and decision rules [`run_with`] is made of, for tests here and in the front
+/// ends. Only with the feature `test-util`, which no release build turns on.
+#[cfg(feature = "test-util")]
+pub mod test_api {
+    pub use crate::multipass::{
+        abort_lost_bytes, loss_aborts, multipass_rip, multipass_rip_staged, multipass_rip_with,
+        should_abort_for_loss,
+    };
+    pub use crate::mux::{TitleAction, decide_title};
+    pub use crate::recovery::{
+        CopyOptions, PatchOptions, PatchOutcome, SweepOptions, copy, copy_with, patch, patch_with,
+        sweep, sweep_scoped, sweep_with,
+    };
+    pub use crate::remux::remux_iso_with;
+}
 
 /// The engine's result type. Errors are [`libfreemkv::Error`] — a typed enum
 /// with a numeric `code()` and no English text — so front-ends map codes to

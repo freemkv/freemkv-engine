@@ -40,6 +40,50 @@ fn returned_types_are_nameable() {
     fn _holds_event(_: freemkv_engine::Event<'_>) {}
 }
 
+/// The library types in the engine's own API are the engine's too: a front end names them without
+/// depending on libfreemkv.
+#[test]
+fn library_types_of_the_api_are_nameable_through_the_engine() {
+    use freemkv_engine as e;
+    fn _is<T>(_: &T) {}
+    fn _held(held: e::Held<'_>) {
+        match held {
+            e::Held::Session(session) => _is::<e::DiscSession>(session),
+            e::Held::Disc { disc, reader } => {
+                _is::<e::Disc>(disc);
+                let _: &mut dyn e::SectorSource = reader;
+            }
+            e::Held::Title { title, .. } => _is::<e::ScannedTitle>(&title),
+            e::Held::Host { .. } => {}
+        }
+    }
+    fn _with(with: e::RunWith<'_>) {
+        _is::<Option<e::KeySourceFactory>>(&with.sources);
+        _is::<Option<e::KeyRing>>(&with.keys);
+        _is::<Option<std::sync::Arc<dyn e::Events>>>(&with.events);
+    }
+    fn _report(report: e::Report) {
+        match report {
+            e::Report::Image { names, .. } => _is::<Option<e::DecryptedNames>>(&names),
+            e::Report::Tree { extract } => _is::<e::ExtractResult>(&extract),
+            e::Report::Title { outcome } => _is::<e::MuxOutcome>(&outcome),
+        }
+    }
+    fn _event(event: e::Event<'_>) {
+        match event {
+            e::Event::Keys { trace, .. } => _is::<e::ResolutionTrace>(trace),
+            e::Event::Pass(pass) => _is::<e::PassProgress>(pass),
+            _ => {}
+        }
+    }
+    let _: fn(e::DeviceTarget, Option<e::DriveCredentials>, bool) -> e::Result<e::DiscSession> =
+        e::open_scan;
+    let _: fn(&e::KeyParamsData) -> Vec<Box<dyn e::KeySource>> = e::KeyParamsData::sources;
+    let _: fn(&e::Disc, &[usize], e::keys::RipOutput) -> e::KeyScope = e::keys::rip_scope;
+    let _: fn(&e::Disc, &e::KeyRing) -> e::DecryptStatus = e::keys::key_status;
+    let _ = (e::Liveness::new, e::Error::code);
+}
+
 /// `resolve_stream_selection` is referenced by `StreamFilter`'s own doc as
 /// `[crate::resolve_stream_selection]` and by the CHANGELOG, so the intra-doc
 /// link was pointing at something no consumer could call.
