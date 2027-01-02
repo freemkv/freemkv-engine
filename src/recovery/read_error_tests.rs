@@ -820,7 +820,7 @@ fn a_bridge_fault_restarts_the_not_ready_retries() {
 
 #[test]
 fn an_escalation_warning_names_its_count_as_the_pass_s_total() {
-    let text = crate::recovery::sweep_contract_tests::logged(|| {
+    let text = crate::test_fixtures::logged(|| {
         let mut ctx = ReadCtx::for_sweep(32);
         handle_read_error(&medium_err(), &mut ctx);
         handle_read_error(&hardware_err(), &mut ctx);

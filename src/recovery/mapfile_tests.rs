@@ -630,7 +630,7 @@ fn a_relative_mapfile_syncs_the_current_directory_on_save() {
 fn sync_dir_flushes_the_folder_itself() {
     let dir = tempfile::tempdir().unwrap();
     let gone = dir.path().join("gone");
-    let log = crate::recovery::sweep_contract_tests::logged(|| sync_dir(&gone));
+    let log = crate::test_fixtures::logged(|| sync_dir(&gone));
     assert!(log.contains("failed to fsync directory"), "{log}");
 }
 

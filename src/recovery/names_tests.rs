@@ -5,8 +5,9 @@ use crate::recovery::mapfile::{
     SectorStatus::{self, Finished, NonTried, NonTrimmed},
     mapfile_path_for,
 };
-use crate::recovery::sweep_contract_tests::logged;
-use crate::test_fixtures::{Answer, Calls, Damage, Drive, Fx, K1, mirrored_bd_image, resolve};
+use crate::test_fixtures::{
+    Answer, Calls, Damage, Drive, Fx, K1, logged, mirrored_bd_image, resolve,
+};
 use crate::{Held, Job, MultipassOpts, NoopSink, PassHost, Plan, Report, RunWith};
 use libfreemkv::keys::{KeyRing, KeyScope};
 use libfreemkv::test_util::rename_key_file_like_1_8_6;
@@ -949,7 +950,7 @@ mod unit {
         let (_dir, iso) = image_with_undo(0xBB, 0xAA);
         super::super::FAIL_RESTORE.with(|f| f.set(true));
         let mut settled = Settled::Done;
-        let text = crate::recovery::sweep_contract_tests::logged(|| {
+        let text = crate::test_fixtures::logged(|| {
             settled = settle_names_undo(&iso);
         });
         super::super::FAIL_RESTORE.with(|f| f.set(false));

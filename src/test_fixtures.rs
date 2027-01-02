@@ -13,6 +13,8 @@ use libfreemkv::{Disc, KeySource, KeySourceFactory, SectorSource};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 #[path = "../tests/common/disc.rs"]
 mod disc;
@@ -531,6 +533,40 @@ impl<F: Fn() -> bool + Send + Sync> crate::Sink for StopWhen<F> {
     fn should_cancel(&self) -> bool {
         (self.0)()
     }
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The text `f` logs on this thread.
+pub(crate) fn logged(f: impl FnOnce()) -> String {
+    logged_at(LevelFilter::TRACE, f)
+}
+
+/// The text `f` logs on this thread at `level` or above.
+pub(crate) fn logged_at(level: LevelFilter, f: impl FnOnce()) -> String {
+    // A second live dispatcher keeps a callsite's interest from being cached as `never` by a
+    // parallel test that has no subscriber.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let buf = LogBuf::default();
+    let sink = buf.clone();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(move || sink.clone())
+        .with_ansi(false);
+    let subscriber = tracing_subscriber::registry().with(level).with(layer);
+    tracing::subscriber::with_default(subscriber, f);
+    let bytes = buf.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
 }
 
 /// What a fake drive refuses (media damage), switchable between phases of a test.
