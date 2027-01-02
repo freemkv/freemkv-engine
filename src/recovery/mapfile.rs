@@ -66,12 +66,9 @@ fn max_entries() -> usize {
 /// Mapfile path for a regular output file: appends `.mapfile` to the output
 /// path.
 ///
-/// The engine owns mapfiles now, so it owns the naming rule too. libfreemkv
-/// keeps its own copy of this rule private (`pub(crate)`) purely to back
-/// [`libfreemkv::Disc::mapfile_for`], which additionally special-cases
-/// `/dev/null` (benchmark output) to a temp-dir path derived from the disc
-/// title. Callers that hold a `Disc` should prefer `Disc::mapfile_for`; this
-/// is the plain-path rule for callers that only have an output path.
+/// For callers that only have an output path. With a `Disc`, use
+/// [`libfreemkv::Disc::mapfile_for`], which also maps `/dev/null` (benchmark output) to a
+/// temp-dir path derived from the disc title.
 pub fn mapfile_path_for(iso_path: &Path) -> PathBuf {
     with_suffix(iso_path, ".mapfile")
 }
@@ -118,9 +115,7 @@ impl SectorStatus {
 /// This is the convergence set: what the multipass loop treats as still
 /// unfinished, and what a front-end's loss report must count as bad.
 ///
-/// Sibling of [`damage_sector_statuses`]; the difference is `NonTried`, and it
-/// matters. Both live here so the distinction is visible at every call site
-/// instead of being re-derived from a comment.
+/// It is [`damage_sector_statuses`] plus `NonTried`.
 pub fn bad_sector_statuses() -> [SectorStatus; 4] {
     [
         SectorStatus::NonTried,
@@ -177,8 +172,7 @@ pub(crate) struct MapEntry {
 
 /// Summary statistics over all entries.
 ///
-/// `bytes_pending` aggregates `NonTried + NonTrimmed + NonScraped` for
-/// back-compat. `bytes_nontried` and `bytes_retryable` (= NonTrimmed +
+/// `bytes_pending` aggregates `NonTried + NonTrimmed + NonScraped`. `bytes_nontried` and `bytes_retryable` (= NonTrimmed +
 /// NonScraped) split that aggregate so UIs can distinguish *unread*
 /// territory (still ahead of Pass 1's read head) from *needs-retry*
 /// territory (Pass 1 already encountered, queued for Pass 2-N).
@@ -194,12 +188,9 @@ pub struct MapStats {
     /// Sectors flagged for Pass 2-N retry — `NonTrimmed` (multi-sector
     /// read failed; needs split) + `NonScraped` (small-block read
     /// partially recovered; remainder still pending). Subset of
-    /// `bytes_pending`. This is the right signal for a "MAYBE / will
-    /// retry" UI bucket; `bytes_pending` over-counts because it folds
-    /// in `bytes_nontried`.
+    /// `bytes_pending`: what a UI shows as "will retry".
     pub bytes_retryable: u64,
     /// Number of distinct `Unreadable` ranges (for UI display).
-    /// Computed by `compute_stats` (counts coalesced `-` entries).
     pub num_bad_ranges: u32,
 }
 
@@ -341,9 +332,8 @@ impl std::fmt::Debug for Mapfile {
 }
 
 impl Mapfile {
-    /// Create a new mapfile with one `NonTried` region covering the whole disc.
-    /// Writes to disk immediately so a resume can pick up even if the caller
-    /// never records anything.
+    /// Create a new mapfile with one `NonTried` region covering the whole disc, written to disk
+    /// at once so a resume can pick it up even if the caller never records anything.
     pub fn create(path: &Path, total_size: u64, version: &str) -> io::Result<Self> {
         #[cfg(test)]
         {
@@ -361,8 +351,6 @@ impl Mapfile {
             status: SectorStatus::NonTried,
         });
         mf.cover(whole.into_iter().collect());
-        // Eager initial persist so a resume can pick this up even if
-        // `record()` is never called.
         mf.write_to_disk()?;
         mf.last_flushed = Instant::now();
         Ok(mf)

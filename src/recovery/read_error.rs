@@ -1,14 +1,9 @@
 //! Single source of truth for what to do when a sector read fails.
 //!
-//! Pass 1 (`recovery::sweep_linked`, this crate) calls into
-//! `handle_read_error` after every failed `read_sectors` — the ONE
-//! production call site. The handler classifies the error, updates the
-//! in-flight context (counters, damage zone, retry budgets), and
-//! returns a `ReadAction` the caller dispatches on.
-//!
-//! Pass N does not route here.
-//!
-//! Adding a new error class = add one arm in `handle_read_error`.
+//! Pass 1 (`recovery::sweep_linked`) calls `handle_read_error` after every failed
+//! `read_sectors`. It classifies the error, updates the in-flight context (counters, damage
+//! zone, retry budgets), and returns a `ReadAction` the caller dispatches on. Pass N does not
+//! route here.
 
 use libfreemkv::error::Error;
 use libfreemkv::scsi;
@@ -59,46 +54,33 @@ pub(crate) struct ReadCtx {
     /// `WEDGE_ABORT_THRESHOLD` consecutive wedges with no good read
     /// in between → real AbortPass.
     pub(crate) wedge_count: u64,
-    // Diagnostic counters (added 2026-05-10): aggregate state for post-mortem
-    // analysis, so an operator can tell from the logs whether a wedge was one
-    // read at physically-damaged media vs. accumulated firmware-state buildup.
-    /// `Instant` of the most recent successful read. Used to compute
-    /// "time since last good" for the WARN log on each error. None
-    /// before the first successful read.
+    // Diagnostics: they tell an operator from the logs whether a wedge was one read at
+    // physically damaged media or firmware state built up over many errors.
+    /// The most recent successful read, for the "time since last good" of each error's log.
     pub(crate) last_success_at: Option<std::time::Instant>,
-    /// `Instant` of the most recent failed read. Used to compute
-    /// "time since last error" for the WARN log. None before the
-    /// first error.
+    /// The most recent failed read, for the "time since last error" of each error's log.
     pub(crate) last_error_at: Option<std::time::Instant>,
-    /// Last error's sense-key "family" (Medium / Hardware / IllegalRequest
-    /// / NotReady / Other). Used to detect WEDGE TRANSITIONS — when
-    /// the family changes from Medium → Hardware/IllegalRequest, the
-    /// drive almost certainly just entered fast-fail mode. That
-    /// transition gets its own WARN log so the trace is unambiguous.
+    /// Last error's sense-key family. A change to Hardware/IllegalRequest means the drive
+    /// probably just entered fast-fail mode, which gets its own WARN log.
     pub(crate) last_error_family: Option<SenseFamily>,
-    /// Sum of all errors observed during this sweep. Reported in the
-    /// end-of-pass summary.
+    /// Errors of this sweep, for the end-of-pass summary.
     pub(crate) total_errors: u64,
-    /// Sum of all successful reads during this sweep.
+    /// Successful reads of this sweep.
     pub(crate) total_reads_ok: u64,
-    /// Count of damage zones entered (transitions from clean → in-damage).
+    /// Damage zones entered (transitions from clean to in-damage).
     pub(crate) zones_entered: u64,
-    /// Count of damage-jumps executed during this sweep.
+    /// Damage jumps of this sweep.
     pub(crate) jumps_taken: u64,
     /// True from the first error after a clean period until [`ZONE_EXIT_GOOD_READS`] good reads in
     /// a row. Each entry is counted once in `zones_entered`; the sweep runs the drive at its lowest
     /// speed inside one.
     pub(crate) in_damage_zone: bool,
-    /// Count of failures this pass inside a long failure streak — the `consecutive_failures >=
-    /// CONSECUTIVE_FAIL_LONG_PAUSE_THRESHOLD` branch of the pause selection, whose pause is
-    /// today the standard one. Reported in the pass summary so an operator can see how often
-    /// the drive was in a long failure streak.
+    /// Failures inside a long failure streak (`CONSECUTIVE_FAIL_LONG_PAUSE_THRESHOLD` or more),
+    /// for the pass summary.
     pub(crate) long_pause_escalations: u64,
-    /// Count of RECOVERED ERROR (marginal) reads the drive reported this pass
-    /// (surfaced by the PER=1 mode-select at drive-prep). Each is distrusted and
-    /// marked NonTrimmed for a Pass N re-read; the count is reported in the
-    /// pass summary so an operator can see how much of a "clean" rip was actually
-    /// marginal.
+    /// RECOVERED ERROR (marginal) reads the drive reported this pass (surfaced by the PER=1
+    /// mode-select at drive-prep). Each is distrusted and marked NonTrimmed for a Pass N re-read;
+    /// the pass summary shows how much of a "clean" rip was marginal.
     pub(crate) marginal_recovered: u64,
 }
 
@@ -129,7 +111,6 @@ impl ReadCtx {
         // 15s-cooldown retry budget must be freed — otherwise it saturates
         // permanently after 5 cumulative events and later degradations lose data.
         self.bridge_degradation_count = 0;
-        // Diagnostic state.
         self.total_reads_ok += 1;
         self.last_success_at = Some(std::time::Instant::now());
         // Enough good reads in a row: the zone is over. zones_entered is a sweep total and stays.
@@ -160,9 +141,8 @@ pub(crate) enum ReadAction {
     /// `sectors` (zero-filling the gap as NonTrimmed). Then pause
     /// `pause_secs`. Used for every hard read failure and for a wedge.
     JumpAhead { sectors: u64, pause_secs: u64 },
-    /// Unrecoverable at this layer. Caller propagates `Err` up to the
-    /// outer pass loop / autorip, which can attempt USB re-enumeration,
-    /// drop session, etc.
+    /// Unrecoverable at this layer. Caller propagates `Err` to its own caller, which can
+    /// attempt USB re-enumeration, drop the session, etc.
     AbortPass,
 }
 
@@ -187,7 +167,7 @@ const BRIDGE_DEGRADATION_MAX_RETRIES: u32 = 5;
 // Base of the damage-jump formula: jump_sectors = JUMP_BASE_SECTORS * batch * jump_multiplier.
 // Sized so the first jump clears a whole damage cluster in ~2 doublings.
 const JUMP_BASE_SECTORS: u64 = 1024;
-// The jump multiplier's cap (a saturated one once produced a 56 GB jump).
+// The jump multiplier's cap: uncapped, a jump reaches tens of GB.
 const MAX_JUMP_MULTIPLIER: u64 = 64;
 
 // Firmware-wedge skip policy: a damaged drive's firmware can latch into
@@ -211,12 +191,7 @@ thread_local! {
     pub(crate) static CLASSIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// THE single error-handling entry point. Updates `ctx`, returns the
-/// action the caller must apply.
-///
-/// New error class = add a new arm here. New logging on errors = add
-/// it once at the top. New retry policy = adjust the constants. No
-/// other read site needs to change.
+/// Classify a failed read: updates `ctx` and returns the action the caller must apply.
 pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     // 0. KU §2.4 on-arrival key stop (E7022/E7032): the unit WAS read, so it is not
     //    damage. Checked before any counter moves: no retry, skip, jump or zone entry.
@@ -228,9 +203,7 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     ctx.consecutive_failures += 1;
     ctx.consecutive_good = 0;
 
-    // Diagnostic instrumentation — compute timing context BEFORE
-    // mutating the timestamps so the log reflects the gap to the
-    // PREVIOUS error / success, not zero.
+    // Taken BEFORE the timestamps move, so the log has the gap to the PREVIOUS error/success.
     let now = std::time::Instant::now();
     let ms_since_last_error = ctx
         .last_error_at
@@ -248,9 +221,8 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     ctx.total_errors += 1;
     ctx.last_error_at = Some(now);
 
-    // Wedge transition: previous error was MEDIUM, this one HARDWARE or
-    // ILLEGAL_REQUEST — the moment firmware flips into fast-fail mode.
-    // Distinct WARN so logs make it unambiguous when the wedge "started."
+    // The previous error was MEDIUM, this one HARDWARE or ILLEGAL_REQUEST: the moment firmware
+    // may flip into fast-fail mode.
     let is_wedge_transition = matches!(ctx.last_error_family, Some(prev) if !prev.is_wedge_family())
         && current_family.is_wedge_family();
     ctx.last_error_family = Some(current_family);
@@ -289,8 +261,8 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     }
 
     // 1. Transport failure: bridge crash / USB disconnect. The outer pass loop
-    //    re-discovers the sg path / re-opens the drive; inline single-sector
-    //    retry here was tried pre-v0.17.0 and observed to make wedges worse.
+    //    re-discovers the sg path / re-opens the drive; an inline single-sector
+    //    retry here makes wedges worse.
     if err.is_scsi_transport_failure() {
         return ReadAction::AbortPass;
     }
@@ -413,8 +385,8 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     }
 
     // 5. Read failure, marginal media (MEDIUM ERROR, ABORTED COMMAND) included.
-    //    Zone entry (first error after a clean run) gets the long pause (a 2026-05-11 wedge
-    //    hit after ~7 errors in 6.5s); others get the standard 5s.
+    //    Zone entry (first error after a clean run) gets the long pause: a wedge can follow
+    //    within seconds. Others get the standard 5s.
     let pause_secs = if is_zone_entry_transition {
         ZONE_ENTRY_COOLDOWN_SECS
     } else if ctx.consecutive_failures >= CONSECUTIVE_FAIL_LONG_PAUSE_THRESHOLD {

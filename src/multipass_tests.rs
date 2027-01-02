@@ -1391,18 +1391,6 @@ fn multipass_rip_scope_bad_bytes_wiring_drives_convergence_by_output_kind() {
 // ── The three decisions lifted out of `multipass_rip_inner`. ──
 
 #[test]
-fn pass_should_decrypt_is_the_negation_of_raw() {
-    assert!(
-        !pass_should_decrypt(true),
-        "a raw pass must never decrypt — raw exists to keep the ciphertext"
-    );
-    assert!(
-        pass_should_decrypt(false),
-        "a non-raw pass must decrypt, or the ISO is unplayable ciphertext"
-    );
-}
-
-#[test]
 fn bad_sector_count_counts_every_sector_begun() {
     assert_eq!(bad_sector_count(0, 0), 0);
     assert_eq!(bad_sector_count(2048, 0), 1);

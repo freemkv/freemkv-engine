@@ -21,7 +21,6 @@ mod loss;
 mod single;
 mod titles;
 
-pub(crate) use decisions::pass_should_decrypt;
 pub use decisions::{
     PassPlan, PatchDecision, end_of_recovery_promotion, patch_made_progress, patch_pass_decision,
     plan_passes, pre_pass_converged, scope_bad_bytes, scope_converged,
@@ -497,7 +496,7 @@ pub(crate) fn recover(
                     Err(e) => return Err(failed(libfreemkv::Error::from(e))),
                 });
         let sweep_opts = SweepOptions {
-            decrypt: pass_should_decrypt(job.raw),
+            decrypt: !job.raw,
             resume,
             batch_sectors: None,
             skip_on_error: true,
@@ -610,7 +609,7 @@ pub(crate) fn recover(
             let bridge = ProgressBridge::new(sink);
             let patch_opts = PatchOptions {
                 keys: job.keys.clone(),
-                ..PatchOptions::for_patch_pass(pass_should_decrypt(job.raw), Some(&bridge), None)
+                ..PatchOptions::for_patch_pass(!job.raw, Some(&bridge), None)
             };
             let mut reads = DriveReads {
                 inner: host.reader(),
@@ -896,7 +895,7 @@ pub(crate) fn one_pass(
 ) -> crate::Result<crate::CopyResult> {
     let bridge = ProgressBridge::new(sink);
     let opts = CopyOptions {
-        decrypt: pass_should_decrypt(job.raw),
+        decrypt: !job.raw,
         multipass,
         progress: Some(&bridge),
         halt: Some(op.as_arc().clone()),

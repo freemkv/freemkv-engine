@@ -1,13 +1,7 @@
 //! The engine's ONE speed/ETA derivation.
 //!
-//! Speed and ETA are derived here and nowhere else, so every front-end reads
-//! one agreed value instead of re-deriving it from raw byte deltas. A
-//! front-end formats the numbers; it never computes them.
-//!
-//! [`SpeedEstimator::observe`] returns the **displayed** speed (smoothed sliding window);
-//! [`SpeedEstimator::eta_speed_mbs`] returns the stable **ETA** rate.
-//! [`SpeedEstimator::sample_at`] / [`SpeedEstimator::sample`] run both and return `(speed_bps,
-//! eta_secs)`.
+//! Speed and ETA are derived here and nowhere else: a front-end formats the numbers; it
+//! never computes them.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -35,9 +29,6 @@ const MAX_FILE_MBS: f64 = 16.0 * 1024.0;
 
 /// Compute the appropriate sliding-window size for the displayed speed given
 /// how long the pass has been running. See [`STATIC_PHASE_SECS`] for the curve.
-///
-/// Both `<` here are equivalent to `<=`: the curve is continuous at each breakpoint, so no test
-/// can pin them.
 fn display_window_secs(elapsed_pass_secs: f64) -> f64 {
     if elapsed_pass_secs < STATIC_PHASE_SECS {
         STATIC_WINDOW_SECS
@@ -162,12 +153,9 @@ impl SpeedEstimator {
         mbs.min(self.max_mbs)
     }
 
-    /// Convenience for front-ends that just want one agreed answer: feed a
-    /// sample and get `(speed_bps, eta_secs)` for the `Sink` `Progress`. Runs
-    /// [`observe`](Self::observe) (display speed) and
-    /// [`eta_speed_mbs`](Self::eta_speed_mbs) (ETA rate) internally. `now` is
-    /// injected so this is deterministically testable. ETA is `None` until a
-    /// meaningful rate exists and there is work left.
+    /// Feed a sample and get `(speed_bps, eta_secs)` for the `Sink` `Progress`, from
+    /// [`observe`](Self::observe) and [`eta_speed_mbs`](Self::eta_speed_mbs). ETA is `None`
+    /// until a meaningful rate exists and there is work left.
     pub fn sample_at(
         &mut self,
         now: Instant,
@@ -188,7 +176,7 @@ impl SpeedEstimator {
         (speed_bps, eta_secs)
     }
 
-    /// Convenience for production callers: sample at the real current time.
+    /// [`sample_at`](Self::sample_at) the real current time.
     pub fn sample(&mut self, bytes_done: u64, bytes_total: u64) -> (u64, Option<u64>) {
         self.sample_at(Instant::now(), bytes_done, bytes_total)
     }

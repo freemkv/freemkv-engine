@@ -12,11 +12,8 @@ pub struct TmdbResult {
     pub overview: String,
     #[serde(default, deserialize_with = "crate::metadata::lenient")]
     pub media_type: MediaKind,
-    /// TMDB numeric id for this match (0 = unknown). Carried so a consumer —
-    /// autorip's own metadata enrichment, or kdb resolving a volume id via
-    /// [`lookup`] — can fetch anything else it wants straight from TMDB by id,
-    /// without re-searching. `serde(default)` so markers written before this
-    /// field existed still deserialize.
+    /// TMDB numeric id for this match (0 = unknown), to fetch more by id without searching
+    /// again. `serde(default)`: markers of older versions have none.
     #[serde(default)]
     pub tmdb_id: u64,
 }

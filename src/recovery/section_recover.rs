@@ -1,11 +1,10 @@
-//! Handler-chain recovery of a single bad section (Pass-N rework, #55).
+//! Handler-chain recovery of a single bad section.
 //!
 //! A coordinator runs a chain of time-bounded recovery *handlers* (read
 //! backwards, forwards, fast, slow, bisect...) over one section's still-bad
 //! sub-ranges. Each handler gets a wall-clock `deadline`, shrinks the shared
 //! [`SubRanges`], and returns [`HandlerOutcome::Remaining`] for the NEXT
-//! handler to try. Recovered bytes flow through [`RecoverySink`]. Wired
-//! into `recover_section` (#55) via the live [`run_handlers`] engine.
+//! handler to try. Recovered bytes flow through [`RecoverySink`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -55,9 +54,8 @@ const ABSENT_PAUSE_MS: u64 = if cfg!(test) {
 /// this, so slow genuine ECC recovery doesn't false-trip the wedge abort.
 const WEDGE_FASTFAIL_MS: u64 = 500;
 
-// DELIBERATE DIVERGENCE from read_error.rs's WEDGE_ABORT_THRESHOLD (also 16, no
-// latency gate): Pass N is the last, targeted attempt, so it affords slow genuine
-// ECC retries; Pass 1 sweeps cheaply. Confirmed deliberate — do NOT "unify".
+// read_error.rs's WEDGE_ABORT_THRESHOLD (also 16) has no latency gate, on purpose: Pass N is the
+// last, targeted attempt, so it affords slow genuine ECC retries; Pass 1 sweeps cheaply.
 
 /// Max read speed sentinel for `SET CD SPEED` (0xFFFF = "as fast as the drive
 /// will go"). The default for every read; a handler that wants to slow the
@@ -541,9 +539,8 @@ fn read_span_as(
 ) -> ReadHit {
     let lba = (pos / SECTOR) as u32;
     let bytes = count as usize * SECTOR as usize;
-    // Enforce sector-alignment at runtime, every build (not debug_assert!, which
-    // compiles out under --release): a zero count would make `Ok(0) == bytes`
-    // fire the Good path, falsely recording an unread span as recovered.
+    // Checked in every build (not debug_assert!): a zero count would make `Ok(0) == bytes` take
+    // the Good path and record an unread span as recovered.
     if count == 0 || !pos.is_multiple_of(SECTOR) {
         tracing::error!(
             target: "freemkv::disc",
@@ -826,9 +823,8 @@ impl SectionHandler for Linear {
             while at != limit {
                 ctx.gate(|| ctx.past(deadline))?;
                 let to = ctx.block_toward(at, BATCH, limit);
-                // Keep reads at the full batch — no per-sector grind (proven
-                // worse on the BU40N, and stalled a handler on a dead front).
-                // Leave a failed batch bad; Bisect salvages islands within it.
+                // A failed batch stays bad whole: no per-sector grind, which stalls on a dead
+                // front. Bisect salvages the islands within it.
                 ctx.attempt(bad, &mut buf, (at, to), self.params)?;
                 at = to;
             }
@@ -909,9 +905,8 @@ impl SectionHandler for Bisect {
             if ctx.attempt(bad, &mut buf, (lo, hi), self.params)? {
                 hi = self.expand(ctx, bad, deadline, &mut buf, (hi, end))?;
                 lo = self.expand(ctx, bad, deadline, &mut buf, (lo, rp))?;
-                // Locating this readable island was productive work; the failed
-                // reads pinning its dead edges are boundary probes, not a stall.
-                // Clear the streak so the re-bisect starts fresh.
+                // The failed reads that pinned this island's edges are boundary probes, not a
+                // stall: the re-bisect starts with a fresh streak.
                 ctx.unproductive = 0;
             }
             // What failed on either side stays bad: bisect it again to pin the exact dead
@@ -958,9 +953,8 @@ impl SectionHandler for Jump {
                     consec_fail += 1;
                 }
                 if consec_fail >= JUMP_AFTER_FAILS {
-                    // Sustained dead run — jump to the middle of the remaining
-                    // span. Halving adapts to any size (the old fixed 8 MiB
-                    // jump leapt over smaller ranges); skipped span stays bad.
+                    // Sustained dead run: jump to the middle of the remaining span, whatever
+                    // its size. The skipped span stays bad.
                     let step = ((end - pos) / 2 / SECTOR).max(1) * SECTOR;
                     next = ctx.block_end(pos, step, end);
                     consec_fail = 0;
@@ -1060,9 +1054,8 @@ impl SectionHandler for CachePrime {
     }
 }
 
-/// Is the sector ABOVE `pos` still inside the disc? `capacity_sectors` is
-/// `0` when the source does not know its own size (the trait default); the
-/// prime then goes ahead exactly as it always did.
+/// Is the sector ABOVE `pos` still inside the disc? Yes when `capacity_sectors` is `0`: the
+/// source does not know its own size (the trait default).
 fn prime_above_is_in_range(pos: u64, capacity_sectors: u32) -> bool {
     if capacity_sectors == 0 {
         return true;
@@ -1109,8 +1102,8 @@ impl SectionHandler for Oscillate {
                 ctx.gate(|| ctx.past(deadline))?;
                 let recovered = ctx.attempt(bad, &mut buf, (pos, stop), self.params)?;
                 // Reverse-into: prime from the sector above (head from higher LBA).
-                // Bounded at the top, mirroring the forward-into guard: unbounded, priming
-                // one-past-end draws a wedge sense / IO error and aborts the pass.
+                // Priming one past the disc's end draws a wedge sense or I/O error, which aborts
+                // the pass.
                 let capacity = ctx.reader.capacity_sectors();
                 if !recovered && prime_above_is_in_range(above - SECTOR, capacity) {
                     ctx.gate(|| ctx.past(deadline))?;

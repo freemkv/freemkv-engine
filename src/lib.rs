@@ -34,7 +34,7 @@ pub use selection::{
 // The recovery strategy (sweep/patch/mapfile/read_error/section_recover).
 mod recovery;
 
-// Recovery primitives (relocated from libfreemkv). `multipass_rip` drives
+// Recovery primitives. `multipass_rip` drives
 // sweep/patch for the common case; a consumer that must interleave its own
 // work between passes (staging, resume, a watchdog) drives them directly.
 pub use recovery::mapfile::{MapStats, Mapfile, SectorStatus, mapfile_path_for, vid_fingerprint};

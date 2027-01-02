@@ -2,9 +2,9 @@
 //!
 //! A consumer thread owns the [`libfreemkv::io::WritebackFile`] and the
 //! [`super::mapfile::Mapfile`]. The producer thread (`recovery::patch`) keeps
-//! the [`libfreemkv::sector::SectorSource`], the wedge streak and decrypt, so the channel carries clean cleartext bytes. It runs over
-//! a depth-1 channel ([`libfreemkv::io::pipeline::WRITE_THROUGH_DEPTH`]) so
-//! back-pressure kicks in immediately.
+//! the [`libfreemkv::sector::SectorSource`], the wedge streak and decrypt, so the
+//! channel carries clean cleartext bytes, at depth 1 for immediate back-pressure
+//! ([`libfreemkv::io::pipeline::WRITE_THROUGH_DEPTH`]).
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -54,8 +54,7 @@ use tiers::{
     flat_budget_from_value, flat_budget_override, flat_mode_from_value, flat_mode_override,
 };
 
-// Wall-clock budget one handler gets before the chain tries the next idea
-// (#55): what's left over becomes NonTrimmed residue instead of hanging.
+// Wall-clock budget one handler gets before the chain tries the next idea: what's left over becomes NonTrimmed residue instead of hanging.
 const PER_HANDLER_BUDGET_SECS: u64 = 60;
 
 /// Minimum interval between progress heartbeats pushed from inside a handler, so
@@ -133,15 +132,14 @@ fn tick_due(last: &std::cell::Cell<Option<Instant>>, now: Instant) -> bool {
     due
 }
 
-/// The batch label carried through the pass. `block_sectors` no longer sizes any read (the
-/// handler chain does); it survives ONLY as this label. `Some(0)` counts as 1, a scrape.
+/// The batch label carried through the pass: `block_sectors` is ONLY this label, and sizes no
+/// read. `Some(0)` counts as 1, a scrape.
 pub(super) fn initial_batch_of(opts: &PatchOptions) -> u16 {
     opts.block_sectors.unwrap_or(1).max(1)
 }
 
 // The pass label the front end renders: a single-sector batch is a SCRAPE
 // pass, anything larger a TRIM pass; `reverse` decorates whichever it is.
-// Shared by `report_patch_progress` so the rule has one implementation.
 pub(super) fn pass_kind(initial_batch: u16, reverse: bool) -> libfreemkv::progress::PassKind {
     if initial_batch == 1 {
         libfreemkv::progress::PassKind::Scrape { reverse }
@@ -257,9 +255,8 @@ impl PatchCtx<'_, '_> {
             build_tier_handlers(tier)
         };
 
-        // Pass-local cancel latch: the tick's `should_cancel()` answer used to be
-        // discarded, so a caller with `opts.halt: None` waited out full per-handler
-        // budgets before cancelling. `Arc` so it doubles as a `Halt` when unset.
+        // Pass-local cancel latch: the tick's `should_cancel()` answer reaches the handlers
+        // through it even with no `opts.halt`. `Arc` so it doubles as a `Halt` when unset.
         let pass_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // Halt token for the sends below: the op's when wired, not the pass latch — a
@@ -445,9 +442,8 @@ pub(super) fn report_patch_progress(
     let Some(reporter) = opts.progress else {
         return halt.is_cancelled();
     };
-    // The figures and the drilldown come from the snapshot, derived over the COMPLETE damage set
-    // (a range list capped at 8192 entries under-reported a fragmented disc), so the client
-    // renders them verbatim and never reads the mapfile.
+    // The figures and the drilldown come from the snapshot, derived over the COMPLETE damage
+    // set, so the client renders them verbatim and never reads the mapfile.
     let (s, damage, still_bad_work) = {
         let g = lock_snapshot(shared);
         (
@@ -476,10 +472,7 @@ pub(super) fn report_patch_progress(
 
 /// Bytes of a title that are damaged or were never read, from a mapfile.
 ///
-/// Front ends call this after a rip pass to determine
-/// how much damage affects a particular title — useful for showing
-/// "42s lost (12s in main movie)" in the UI. No map at the path gives 0: nothing was
-/// recorded. A map that cannot be read gives the whole title; `u64::MAX` when its size is
+/// No map at the path gives 0: nothing was recorded. A map that cannot be read gives the whole title; `u64::MAX` when its size is
 /// not known either.
 pub fn bytes_bad_in_title_from_mapfile(
     mapfile_path: &std::path::Path,
@@ -781,16 +774,15 @@ fn patch_linked(
         witness,
         last_tick: std::cell::Cell::new(None),
     };
-    // Hold the pass result rather than `?`-ing it: the teardown below runs
-    // `PatchSink::close` (sync_all + mapfile.flush), and returning early here
-    // skipped it, leaving the on-disk damage record unflushed on error paths.
+    // Held, not `?`-ed: the teardown below runs `PatchSink::close` (sync_all + mapfile.flush),
+    // which the on-disk damage record needs on error paths too.
     let run_result = ctx.run(&bad_ranges);
     ctx.scoreboard.log();
     let PatchCtx { mut state, .. } = ctx;
 
     // Drain the consumer unconditionally: drop tx, wait for `close`, take final
-    // stats. Bounded by the SAME Stop bit `recover_section`'s sends use — a plain
-    // `Pipeline::finish` once hung joining a wedged consumer and swallowed a halt.
+    // stats. Bounded by the SAME Stop bit `recover_section`'s sends use: a plain
+    // `Pipeline::finish` would hang on a wedged consumer and swallow a halt.
     let consumer_failed = pipe.consumer_failed();
     let mut finish_result = super::finish_bounded_disowning(pipe, &finish_halt, &map_disown);
     let saved = super::note_teardown(&finish_result, &map_disown, halt);
@@ -833,16 +825,10 @@ fn patch_linked(
 #[path = "patch_tests.rs"]
 mod tests;
 
-// The live progress drilldown is built from `SharedPatchState` over the COMPLETE
-// damage set; the totals `report_patch_progress` derives must not shrink when a
-// disc fragments past libfreemkv's display cap (or the old 8192-entry one).
 #[cfg(test)]
 #[path = "patch_truncated_range_reporting_tests.rs"]
 mod truncated_range_reporting_tests;
 
-// `bytes_bad_in_title_from_mapfile` feeds the CLI's damage report; nothing
-// constrained it before (a mutation run replaced the body with `0` and the
-// suite stayed green). Each of its three documented answers gets a test.
 #[cfg(test)]
 #[path = "patch_bytes_bad_from_mapfile_tests.rs"]
 mod bytes_bad_from_mapfile_tests;

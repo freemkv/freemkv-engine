@@ -15,8 +15,7 @@ use libfreemkv::keys::{AcquireOptions, DecryptStatus, KeyRing, KeyScope};
 /// A result with the per-source walk of its key resolution.
 pub type Traced<T> = (crate::Result<T>, ResolutionTrace);
 
-/// Already-resolved key configuration, boundary-normalized by the calling
-/// shell. Each field's doc says what it means and does NOT mean.
+/// Already-resolved key configuration, normalized by the calling shell.
 #[derive(Clone, Default)]
 pub struct KeyParams {
     /// The local keydb path to consult, or `None` to skip the local source
