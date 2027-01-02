@@ -4,6 +4,7 @@
 //! (the MKB, a playlist) is not seen here: that scan is kept as it is.
 
 use crate::image::{ImageSource, OpenImageOptions, OpenedImage, raw_reader, scan_image_halted};
+use crate::keys::Traced;
 use std::time::SystemTime;
 
 /// A scan of an image and the state of the file it was made from. Made only here, so it has the
@@ -70,13 +71,7 @@ impl ImageScan {
     /// [`open_image_with_traced`](crate::open_image_with_traced) without scanning the image
     /// again while the file is the one this scan was made from ([`OpenedImage::prescanned`]).
     /// A disc in `opts` is used instead of this scan.
-    pub fn open(
-        self,
-        opts: OpenImageOptions,
-    ) -> (
-        crate::Result<OpenedImage>,
-        libfreemkv::aacs::trace::ResolutionTrace,
-    ) {
+    pub fn open(self, opts: OpenImageOptions) -> Traced<OpenedImage> {
         let source = self.source.clone();
         crate::image::open_scanned(&source, opts, Some(self))
     }

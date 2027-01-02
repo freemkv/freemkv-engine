@@ -108,49 +108,31 @@ impl SpeedEstimator {
     /// `(newest_bytes - oldest_bytes) / (newest_t - oldest_t)`: 0 with fewer than 2
     /// samples. A `bytes_done` below the pass-start baseline re-anchors as a fresh pass.
     pub fn observe(&mut self, now: Instant, bytes_done: u64) -> f64 {
-        match self.pass_start {
-            None => self.pass_start = Some((now, bytes_done)),
-            Some((_, start_bytes)) if bytes_done < start_bytes => {
-                // Progress counter reset (new pass / new title): restart cleanly
-                // rather than compute a negative delta.
-                self.samples.clear();
-                self.pass_start = Some((now, bytes_done));
-            }
-            Some(_) => {}
+        if self.pass_start.is_some_and(|(_, start)| bytes_done < start) {
+            // Progress counter reset (new pass / new title): restart cleanly
+            // rather than compute a negative delta.
+            self.samples.clear();
+            self.pass_start = None;
         }
-        let elapsed_pass = self
-            .pass_start
-            .map(|(t, _)| now.duration_since(t).as_secs_f64())
-            .unwrap_or(0.0);
+        let (start, _) = *self.pass_start.get_or_insert((now, bytes_done));
         let window_secs = if self.responsive {
             STATIC_WINDOW_SECS
         } else {
-            display_window_secs(elapsed_pass)
+            display_window_secs(now.duration_since(start).as_secs_f64())
         };
         if let Some(cutoff) = now.checked_sub(Duration::from_secs_f64(window_secs)) {
-            while let Some(&(t, _)) = self.samples.front() {
-                if t < cutoff {
-                    self.samples.pop_front();
-                } else {
-                    break;
-                }
+            while self.samples.front().is_some_and(|&(t, _)| t < cutoff) {
+                self.samples.pop_front();
             }
         }
         self.samples.push_back((now, bytes_done));
 
-        if self.samples.len() < 2 {
-            return 0.0;
-        }
-        let (Some(&(oldest_t, oldest_b)), Some(&(newest_t, newest_b))) =
-            (self.samples.front(), self.samples.back())
-        else {
-            return 0.0;
-        };
-        let dt = newest_t.duration_since(oldest_t).as_secs_f64();
+        let (oldest_t, oldest_b) = self.samples[0];
+        let dt = now.duration_since(oldest_t).as_secs_f64();
         if dt <= 0.0 {
             return 0.0;
         }
-        let bytes = newest_b.saturating_sub(oldest_b);
+        let bytes = bytes_done.saturating_sub(oldest_b);
         let mbs = bytes as f64 / BYTES_PER_MIB / dt;
         mbs.min(self.max_mbs)
     }

@@ -14,7 +14,8 @@ use crate::keys::KeyParams;
 use crate::multipass::{MultipassOpts, MultipassResult, PassHost};
 use crate::recovery::CopyResult;
 use crate::sink::{Event, Sink, Tap};
-use std::path::PathBuf;
+use libfreemkv::Error;
+use std::path::{Path, PathBuf};
 
 /// One rip request: what to read, what to write, and how. Pure data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -253,8 +254,7 @@ pub fn run_with(plan: &Plan, with: RunWith<'_>, sink: &dyn Sink) -> crate::Resul
 
 // Whether writing `dest` would change what `src` reads: the image itself, or a folder source's
 // own root or disc structure, links followed. A file beside that structure is fine.
-pub(crate) fn writes_over(src: &std::path::Path, dest: &std::path::Path) -> bool {
-    use std::path::Path;
+pub(crate) fn writes_over(src: &Path, dest: &Path) -> bool {
     let id = |p: &Path| libfreemkv::io::artifact_lock::file_identity(p).ok();
     if id(dest).is_some_and(|d| id(src) == Some(d)) {
         return true;
@@ -302,11 +302,8 @@ fn is_disc_dir(name: &std::ffi::OsStr) -> bool {
 }
 
 // Where `root`'s disc folders, and the `STREAM` folder inside them, really are.
-fn disc_folders(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    fn real(
-        dir: &std::path::Path,
-        wanted: impl Fn(&std::ffi::OsStr) -> bool,
-    ) -> Vec<std::path::PathBuf> {
+fn disc_folders(root: &Path) -> Vec<PathBuf> {
+    fn real(dir: &Path, wanted: impl Fn(&std::ffi::OsStr) -> bool) -> Vec<PathBuf> {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
         let named = entries.filter(|e| wanted(&e.file_name()));
         named
@@ -344,9 +341,13 @@ fn refuse_own_source(plan: &Plan, sink: &dyn Sink) -> crate::Result<()> {
     }
     let line = "the output would overwrite the source; nothing was written";
     sink.log(crate::Level::Error, line);
-    Err(libfreemkv::Error::StreamUrlInvalid {
-        url: plan.dest.clone(),
-    })
+    Err(invalid_url(&plan.dest))
+}
+
+fn invalid_url(url: &str) -> Error {
+    Error::StreamUrlInvalid {
+        url: url.to_string(),
+    }
 }
 
 // Run `f` under the run's halt: the front end's own token, or a fresh one. The Sink's
@@ -397,18 +398,18 @@ fn open(
     sink: &dyn Sink,
 ) -> crate::Result<Opened> {
     sink.event(&Event::Phase { name: "open" });
-    match libfreemkv::parse_url(&plan.source) {
-        libfreemkv::StreamUrl::Disc { device } => {
+    match (
+        libfreemkv::parse_url(&plan.source),
+        crate::ImageSource::from_url(&plan.source),
+    ) {
+        (libfreemkv::StreamUrl::Disc { device }, _) => {
             let mut session = open_drive(device, plan, sources, halt)?;
             let device = session.device_path().to_string();
-            let disc = session.take_disc().ok_or(libfreemkv::Error::NoStreams)?;
+            let disc = session.take_disc().ok_or(Error::NoStreams)?;
             session.stage_drive_as_reader();
-            let mut reader =
-                session
-                    .take_reader()
-                    .ok_or_else(|| libfreemkv::Error::DeviceNotReady {
-                        path: device.clone(),
-                    })?;
+            let mut reader = session.take_reader().ok_or_else(|| Error::DeviceNotReady {
+                path: device.clone(),
+            })?;
             sink.event(&Event::SourceOpened {
                 device: Some(&device),
                 disc: &disc,
@@ -435,12 +436,7 @@ fn open(
             let reader = OwnReader(reader);
             Ok(Opened { disc, reader, keys })
         }
-        libfreemkv::StreamUrl::Iso { .. } | libfreemkv::StreamUrl::Dir { .. } => {
-            let src = crate::ImageSource::from_url(&plan.source).ok_or_else(|| {
-                libfreemkv::Error::StreamUrlInvalid {
-                    url: plan.source.clone(),
-                }
-            })?;
+        (_, Some(src)) => {
             if let crate::ImageSource::Iso(path) = &src {
                 crate::ensure_whole_image(path)?;
             }
@@ -479,16 +475,14 @@ fn open(
                 keys: opened.keys,
             })
         }
-        _ => Err(libfreemkv::Error::StreamUrlInvalid {
-            url: plan.source.clone(),
-        }),
+        _ => Err(invalid_url(&plan.source)),
     }
 }
 
 // Bring up and scan the drive at `device` (autodetect when `None`), locking its tray. Its host
 // certificates come from the run's key `sources`.
 fn open_drive(
-    device: Option<std::path::PathBuf>,
+    device: Option<PathBuf>,
     plan: &Plan,
     sources: &libfreemkv::KeySourceFactory,
     halt: &libfreemkv::Halt,
@@ -539,16 +533,14 @@ fn whole_source<'a>(
     match held {
         Some(Held::Disc { disc, reader }) => Ok(Source::Reader(disc, crate::ReaderHost(reader))),
         Some(Held::Host { disc, host }) => Ok(Source::Host(disc, host)),
-        Some(Held::Session(_) | Held::Title { .. }) => Err(libfreemkv::Error::StreamUrlInvalid {
-            url: plan.dest.clone(),
-        }),
+        Some(Held::Session(_) | Held::Title { .. }) => Err(invalid_url(&plan.dest)),
         None => open(plan, scope, ring, sources, halt, sink).map(|o| Source::Opened(Box::new(o))),
     }
 }
 
 // A null read test reads the whole disc each time, so an earlier one's map goes first. Its folder
 // is the library's, one per process, and a front end may have removed it: made again, private.
-fn fresh_null_map(map: &std::path::Path) -> crate::Result<()> {
+fn fresh_null_map(map: &Path) -> crate::Result<()> {
     #[cfg(unix)]
     let builder = {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -583,9 +575,9 @@ fn chmod_failed(e: std::io::Error, one_owner: bool) -> std::io::Result<()> {
 
 // The folder was there already: it must be a real one, and ours to make private.
 #[cfg(unix)]
-fn private_folder(folder: &std::path::Path) -> crate::Result<()> {
+fn private_folder(folder: &Path) -> crate::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let io = |e: std::io::Error| libfreemkv::Error::from(e);
+    let io = |e: std::io::Error| Error::from(e);
     let found = std::fs::symlink_metadata(folder).map_err(io)?;
     if !found.is_dir() {
         return Err(io(std::io::ErrorKind::PermissionDenied.into()));
@@ -601,7 +593,7 @@ fn private_folder(folder: &std::path::Path) -> crate::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn private_folder(_folder: &std::path::Path) -> crate::Result<()> {
+fn private_folder(_folder: &Path) -> crate::Result<()> {
     Ok(())
 }
 
@@ -611,7 +603,7 @@ fn private_folder(_folder: &std::path::Path) -> crate::Result<()> {
 fn image(
     plan: &Plan,
     with: RunWith<'_>,
-    path: &std::path::Path,
+    path: &Path,
     null: bool,
     sources: &libfreemkv::KeySourceFactory,
     halt: &libfreemkv::Halt,
@@ -728,7 +720,7 @@ fn image(
 fn scoped_pass(
     disc: &libfreemkv::Disc,
     reader: &mut dyn libfreemkv::SectorSource,
-    path: &std::path::Path,
+    path: &Path,
     job: &crate::Job,
     multipass: bool,
     scope: &[(u32, u32)],
@@ -765,7 +757,7 @@ fn scoped_pass(
     } else {
         let opts = crate::SweepOptions {
             decrypt,
-            resume: map_path.try_exists().map_err(libfreemkv::Error::from)?,
+            resume: map_path.try_exists().map_err(Error::from)?,
             batch_sectors: None,
             skip_on_error: multipass,
             progress: Some(&bridge),
@@ -792,13 +784,13 @@ fn recovered_copy(total: u64, r: &MultipassResult) -> CopyResult {
 fn tree(
     plan: &Plan,
     with: RunWith<'_>,
-    path: &std::path::Path,
+    path: &Path,
     sources: &libfreemkv::KeySourceFactory,
     halt: &libfreemkv::Halt,
     sink: &dyn Sink,
 ) -> crate::Result<Report> {
     if plan.raw {
-        return Err(libfreemkv::Error::DirRawRejected);
+        return Err(Error::DirRawRejected);
     }
     let scope = libfreemkv::keys::KeyScope::WholeDisc;
     let RunWith {
@@ -833,7 +825,7 @@ pub(crate) fn image_names(
     copy: &CopyResult,
     recovery: Option<&MultipassResult>,
     eh: &crate::EngineHalt<'_>,
-    path: &std::path::Path,
+    path: &Path,
     disc: &libfreemkv::Disc,
 ) -> Option<libfreemkv::whole_disc::DecryptedNames> {
     use libfreemkv::whole_disc::{DecryptedNames, NamesKept};
@@ -880,7 +872,7 @@ fn title(
         if let Some(title) = title {
             warn_default_language(topts.default_audio_language.as_deref(), title, &kept, sink);
         }
-        Ok::<_, libfreemkv::Error>(libfreemkv::MuxOptions {
+        Ok::<_, Error>(libfreemkv::MuxOptions {
             skip_errors: topts.skip_errors,
             batch_sectors: topts.batch_sectors,
             raw: plan.raw,
@@ -893,7 +885,7 @@ fn title(
     };
     let outcome = match held {
         Some(Held::Session(session)) => {
-            let disc = session.disc().ok_or(libfreemkv::Error::NoStreams)?;
+            let disc = session.disc().ok_or(Error::NoStreams)?;
             let idx = title_index(plan, Some(disc))?;
             let mut mux = opts(idx, disc.titles.get(idx))?;
             if mux.batch_sectors == 0 {
@@ -926,9 +918,7 @@ fn title(
             })
         }
         Some(Held::Disc { .. } | Held::Host { .. }) => {
-            return Err(libfreemkv::Error::StreamUrlInvalid {
-                url: plan.source.clone(),
-            });
+            return Err(invalid_url(&plan.source));
         }
         None => match libfreemkv::parse_url(&plan.source) {
             libfreemkv::StreamUrl::Disc { device } => {
@@ -949,7 +939,7 @@ fn title(
         },
     };
     Ok(Report::Title {
-        outcome: outcome.map_err(libfreemkv::Error::from)?,
+        outcome: outcome.map_err(Error::from)?,
     })
 }
 
@@ -957,7 +947,7 @@ fn title(
 // acquisition over the title).
 fn title_off_drive(
     plan: &Plan,
-    device: Option<std::path::PathBuf>,
+    device: Option<PathBuf>,
     keys: Option<libfreemkv::keys::KeyRing>,
     sources: &libfreemkv::KeySourceFactory,
     topts: &TitleOptions,
@@ -997,7 +987,7 @@ fn title_off_drive(
             Some(r?)
         }
     };
-    let disc = session.disc().ok_or(libfreemkv::Error::NoStreams)?;
+    let disc = session.disc().ok_or(Error::NoStreams)?;
     libfreemkv::keys::check_decryptable(disc, plan.raw, keys.as_ref(), &scope)?;
     let with = RunWith {
         keys,
@@ -1037,21 +1027,15 @@ fn url_source(
             watch.sink.event(&Event::Keys { trace, ring });
         }
     };
-    let src = match libfreemkv::parse_url(&plan.source) {
-        libfreemkv::StreamUrl::Iso { .. } | libfreemkv::StreamUrl::Dir { .. } => {
-            crate::ImageSource::from_url(&plan.source).ok_or_else(|| {
-                libfreemkv::Error::StreamUrlInvalid {
-                    url: plan.source.clone(),
-                }
-            })?
-        }
-        libfreemkv::StreamUrl::M2ts { path } if need_keys => {
-            let idx = title_index(plan, None)?;
-            let (keys, trace) = crate::keys::resolve_loose_clip(&path, sources, Some(&halt));
-            keys_event(&trace, keys.as_ref().ok().and_then(Option::as_ref));
-            return Ok((idx, keys?, None));
-        }
-        _ => return Ok((title_index(plan, None)?, None, None)),
+    let Some(src) = crate::ImageSource::from_url(&plan.source) else {
+        let idx = title_index(plan, None)?;
+        let url = libfreemkv::parse_url(&plan.source);
+        let (true, libfreemkv::StreamUrl::M2ts { path }) = (need_keys, url) else {
+            return Ok((idx, None, None));
+        };
+        let (keys, trace) = crate::keys::resolve_loose_clip(&path, sources, Some(&halt));
+        keys_event(&trace, keys.as_ref().ok().and_then(Option::as_ref));
+        return Ok((idx, keys?, None));
     };
     let explicit = match plan.titles {
         crate::Selection::Titles(_) => Some(title_index(plan, None)?),
@@ -1085,17 +1069,7 @@ fn url_source(
     let judged = || -> crate::Result<_> {
         let probed = crate::image::probe_image(&src, opts)?;
         opened_source(probed.disc());
-        let idx = match explicit {
-            Some(idx) => idx,
-            None => title_index(plan, Some(probed.disc()))?,
-        };
-        match probed.disc().titles.len() {
-            0 => return Err(libfreemkv::Error::NoStreams),
-            count if idx >= count => {
-                return Err(libfreemkv::Error::DiscTitleRange { index: idx, count });
-            }
-            _ => {}
-        }
+        let idx = title_index(plan, Some(probed.disc()))?;
         refuse_unstaged_opened(&src, &probed, idx, &halt, watch.sink)?;
         Ok((idx, probed))
     };
@@ -1117,7 +1091,7 @@ enum Unjudged {
     // The mapfile does not load.
     Map(std::io::Error),
     // The mapfile does, but the image cannot be measured against it.
-    Image(libfreemkv::Error),
+    Image(Error),
 }
 
 // E6022 when `src` is an image that does not hold all of title `idx`, E6015 when it was cut short
@@ -1153,7 +1127,7 @@ fn refuse_unstaged(
     };
     match crate::recovery::titles_staged_in(&map, path, disc, &[idx]) {
         // The image's length cannot be read any more: nothing to judge by.
-        Err(e @ libfreemkv::Error::IoError { .. }) => Ok(Some(Unjudged::Image(e))),
+        Err(e @ Error::IoError { .. }) => Ok(Some(Unjudged::Image(e))),
         judged => judged.map(|()| None),
     }
 }
@@ -1180,13 +1154,10 @@ pub(crate) fn refuse_unstaged_opened(
     };
     if let Some(map) = probed.sidecar() {
         match crate::recovery::titles_staged_in(map, src.path(), probed.disc(), &[idx]) {
-            Err(
-                e @ (libfreemkv::Error::ImageScoped { .. }
-                | libfreemkv::Error::ImageTruncated { .. }),
-            ) => return Err(e),
+            Err(e @ (Error::ImageScoped { .. } | Error::ImageTruncated { .. })) => return Err(e),
             Ok(()) => return Ok(()),
             // The open's mapfile is in hand, so it is the image that cannot be measured.
-            Err(e @ libfreemkv::Error::IoError { .. }) => unread = Unjudged::Image(e),
+            Err(e @ Error::IoError { .. }) => unread = Unjudged::Image(e),
             Err(_) => {}
         }
     }
@@ -1215,31 +1186,29 @@ fn warn_unjudged(unread: Unjudged, sink: &dyn Sink) {
 // (review E9086; no titles E_NO_STREAMS, as the mux reports it). With no disc, `MainMovie`
 // is title 0. Anything naming several titles is not a title run.
 fn title_index(plan: &Plan, disc: Option<&libfreemkv::Disc>) -> crate::Result<usize> {
-    match (&plan.titles, disc) {
-        (crate::Selection::Titles(t), Some(disc)) if t.len() == 1 && t[0] >= disc.titles.len() => {
-            Err(match disc.titles.len() {
-                0 => libfreemkv::Error::NoStreams,
-                count => libfreemkv::Error::DiscTitleRange { index: t[0], count },
-            })
-        }
-        (crate::Selection::Titles(t), _) if t.len() == 1 => Ok(t[0]),
-        (crate::Selection::MainMovie, None) => Ok(0),
-        (sel, Some(disc))
-            if !matches!(sel, crate::Selection::Titles(_)) && disc.titles.is_empty() =>
-        {
-            Err(libfreemkv::Error::NoStreams)
-        }
-        (sel, Some(disc)) if !matches!(sel, crate::Selection::Titles(_)) => {
-            match crate::resolve_selection(disc, sel, &plan.streams.audio, None)?.as_slice() {
-                [one] => Ok(*one),
-                _ => Err(libfreemkv::Error::StreamUrlInvalid {
-                    url: plan.dest.clone(),
-                }),
-            }
-        }
-        _ => Err(libfreemkv::Error::StreamUrlInvalid {
-            url: plan.dest.clone(),
-        }),
+    let several = || invalid_url(&plan.dest);
+    if let crate::Selection::Titles(t) = &plan.titles {
+        let &[idx] = t.as_slice() else {
+            return Err(several());
+        };
+        return match disc.map(|d| d.titles.len()) {
+            Some(0) => Err(Error::NoStreams),
+            Some(count) if idx >= count => Err(Error::DiscTitleRange { index: idx, count }),
+            _ => Ok(idx),
+        };
+    }
+    let Some(disc) = disc else {
+        return match plan.titles {
+            crate::Selection::MainMovie => Ok(0),
+            _ => Err(several()),
+        };
+    };
+    if disc.titles.is_empty() {
+        return Err(Error::NoStreams);
+    }
+    match crate::resolve_selection(disc, &plan.titles, &plan.streams.audio, None)?.as_slice() {
+        [one] => Ok(*one),
+        _ => Err(several()),
     }
 }
 
@@ -1280,13 +1249,11 @@ fn selection(
         let line = "choosing streams needs a disc, image or folder source; this source can \
                     only be copied whole";
         sink.log(crate::Level::Error, line);
-        libfreemkv::Error::StreamUrlInvalid {
-            url: plan.source.clone(),
-        }
+        invalid_url(&plan.source)
     })?;
     plan.streams
         .resolve_or_keep(title, sink)
-        .map_err(libfreemkv::Error::from)
+        .map_err(Error::from)
 }
 
 // A title mux's bridge to the front end: the Sink's progress and cancel, its own token and

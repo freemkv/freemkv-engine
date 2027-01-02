@@ -10,6 +10,7 @@
 use crate::job::{Job, RipMode};
 use crate::recovery::{self, CopyOptions, CopyResult};
 use crate::sink::{Level, Progress, Sink};
+use libfreemkv::progress::PassKind;
 
 /// The run context the engine hands every libfreemkv stage: the op's `halt`, no events yet,
 /// and the developer diagnostics read once from the environment.
@@ -17,7 +18,7 @@ pub(crate) fn ctx(halt: &libfreemkv::Halt) -> libfreemkv::Ctx {
     libfreemkv::Ctx::new(halt.clone()).with_diag(libfreemkv::Diag::from_env())
 }
 
-/// Stack for the engine's small helper threads (cancel pollers, the staged copy): they run a
+/// Stack for the engine's small helper threads (cancel pollers, remux workers): they run a
 /// Sink's `should_cancel` or a flat loop. The 2 MiB default is address space a 32-bit target
 /// (the armv7 server image) runs short of, most of all for workers a Stop leaves running. Not
 /// for the mux watcher: it runs a Sink's `progress` and `event`, whose depth is the front end's.
@@ -144,29 +145,21 @@ impl ProgressBridge<'_> {
     fn report_at(&self, now: std::time::Instant, p: &libfreemkv::progress::PassProgress) {
         // Borrowed, not allocated: this runs on every pass tick (about 4 a second).
         let pass: std::borrow::Cow<'static, str> = std::borrow::Cow::Borrowed(match p.kind {
-            libfreemkv::progress::PassKind::Sweep => "sweep",
-            libfreemkv::progress::PassKind::Scrape { .. } => "patch-scrape",
-            libfreemkv::progress::PassKind::Trim { .. } => "patch-trim",
-            libfreemkv::progress::PassKind::Mux => "mux",
-            libfreemkv::progress::PassKind::Verify => "verify",
-            libfreemkv::progress::PassKind::Extract => "extract",
+            PassKind::Sweep => "sweep",
+            PassKind::Scrape { .. } => "patch-scrape",
+            PassKind::Trim { .. } => "patch-trim",
+            PassKind::Mux => "mux",
+            PassKind::Verify => "verify",
+            PassKind::Extract => "extract",
         });
         // Derive speed/ETA ONCE, here — the front-end just formats it. Sweep's
         // work_done/work_total are the authoritative progress denominator.
         let (speed_bps, eta_secs) = {
             let mut speed = self.speed.lock().unwrap_or_else(|e| e.into_inner());
             // Patch passes read in bursts: a fixed window shows a burst instead of diluting it.
-            speed.set_responsive(matches!(
-                p.kind,
-                libfreemkv::progress::PassKind::Scrape { .. }
-                    | libfreemkv::progress::PassKind::Trim { .. }
-            ));
-            speed.set_between_files(!matches!(
-                p.kind,
-                libfreemkv::progress::PassKind::Sweep
-                    | libfreemkv::progress::PassKind::Scrape { .. }
-                    | libfreemkv::progress::PassKind::Trim { .. }
-            ));
+            let patch = matches!(p.kind, PassKind::Scrape { .. } | PassKind::Trim { .. });
+            speed.set_responsive(patch);
+            speed.set_between_files(!patch && !matches!(p.kind, PassKind::Sweep));
             speed.sample_at(now, p.work_done, p.work_total)
         };
         let progress = Progress {
