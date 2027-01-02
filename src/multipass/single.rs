@@ -1,6 +1,5 @@
 //! The single-pass recovery (`max_passes == 0`).
 
-use super::decisions::pass_should_decrypt;
 use super::loss::{bad_sector_count, classify_damage, stopped_severity};
 use super::titles::{measured_titles, missing_in, scoped_bad_sectors, titles_map};
 use super::{MultipassOpts, MultipassResult, SECTOR_BYTES, bad_sector_statuses};
@@ -25,7 +24,7 @@ pub(super) fn single_pass(
 ) -> crate::Result<MultipassResult> {
     let bridge = ProgressBridge::new(sink);
     let copy_opts = CopyOptions {
-        decrypt: pass_should_decrypt(job.raw),
+        decrypt: !job.raw,
         multipass: false,
         progress: Some(&bridge),
         halt: None,
