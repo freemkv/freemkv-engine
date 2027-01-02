@@ -243,24 +243,7 @@ impl<F: ImageFile> Sink<WorkItem> for SweepSink<F> {
     }
 
     fn close(mut self) -> Result<Self::Output, Error> {
-        // Drain the writeback pipeline + fsync the ISO, then persist
-        // any pending mapfile state. Same finalisation order as the
-        // pre-Pipeline consumer loop.
-        if let Err(e) = self.out.file.sync_all() {
-            if self.out.must_sync {
-                // The data is not durable: the dropped map must not flush it as Finished.
-                self.out.map.disown_handle().disown();
-                return Err(Error::from(e));
-            }
-            tracing::warn!(
-                target: "freemkv::disc",
-                phase = "sweep.sync.skipped",
-                error = %e,
-                "sweep: the output could not be synced; it is no file or block device, so the pass goes on"
-            );
-        }
-        self.out.map.flush()?;
-
+        self.out.finish("sweep")?;
         Ok(ConsumerSummary {
             stats: self.out.map.stats(),
             cut_short: self.cut_short,

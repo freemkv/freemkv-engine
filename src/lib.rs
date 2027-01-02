@@ -106,3 +106,13 @@ pub use libfreemkv::{
 /// with a numeric `code()` and no English text — so front-ends map codes to
 /// localized messages exactly as they do for the library.
 pub type Result<T> = std::result::Result<T, libfreemkv::Error>;
+
+// `None` for a file that is not there. Only NotFound means that: EIO, ESTALE and permission
+// errors stay errors, so a flaky mount never reads as an empty folder.
+pub(crate) fn if_found<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match r {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}

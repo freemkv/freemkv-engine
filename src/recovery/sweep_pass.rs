@@ -1,6 +1,7 @@
 //! Pass 1, the forward sweep's producer, and its progress bar. The consumer is `sweep.rs`.
 
 use crate::engine_halt::EngineHalt;
+use crate::if_found;
 use libfreemkv::error::{Error, Result};
 use libfreemkv::sector::SectorSource;
 
@@ -8,14 +9,13 @@ use libfreemkv::sector::SectorSource;
 use super::LONGEST_FILL;
 use super::scope::pass_progress;
 use super::{
-    BufPool, CopyResult, FILL_ITEM_BYTES, IsoLen, MAPFILE_CREATOR, MIN_CUT_IMAGE, SendStall,
-    SweepOptions, abandoned_writer_alive, classify_pass_abort, cut_if_checked, drop_names_undo,
-    finish_bounded_disowning, image_state, is_damage_candidate, is_read_fault,
-    iso_len_from_metadata, mapfile, names, no_image, note_teardown, output_is_regular,
-    output_must_sync, outside_scope, pass_failure, patch, progress_title, read_error,
-    require_full_read, saved_at_stop, section_recover, send_bounded, setup_fault,
-    sleep_secs_or_halt, snap_to_sectors, stale_mapfile_removed, sweep, sweep_batch_sectors,
-    sweep_queue_depth, sweep_scope, whole_disc,
+    BufPool, CopyResult, FILL_ITEM_BYTES, MAPFILE_CREATOR, MIN_CUT_IMAGE, SendStall, SweepOptions,
+    abandoned_writer_alive, classify_pass_abort, cut_if_checked, drop_names_undo,
+    finish_bounded_disowning, image_state, is_damage_candidate, is_read_fault, mapfile, names,
+    no_image, note_teardown, open_as_is, output_is_regular, output_must_sync, outside_scope,
+    pass_failure, patch, progress_title, read_error, require_full_read, saved_at_stop,
+    section_recover, send_bounded, setup_fault, sleep_secs_or_halt, snap_to_sectors, sweep,
+    sweep_batch_sectors, sweep_queue_depth, sweep_scope, whole_disc,
 };
 
 // Minimum interval between sweep progress reports (patch's PROGRESS_TICK_MS).
@@ -97,6 +97,10 @@ pub(super) fn sweep_linked(
     // ISO reported as complete; `image_read_sectors` turns it into an
     // `Error::EmptyImage` before the output is created.
     let total_bytes = disc.image_read_sectors()? as u64 * 2048;
+    // How many bytes of a scope lie on the disc.
+    let on_disc = |scope: &[(u64, u64)]| {
+        mapfile::range_bytes(&mapfile::intersect(scope, &[(0, total_bytes)]))
+    };
     // Decrypt-aware read (`--raw`: pass-through); AACS reads widen onto each content
     // file's unit grid inside it. Bad sectors = physical read failure, not decrypt.
     // Names stay as read; an ISO renames once, after its last pass.
@@ -116,7 +120,7 @@ pub(super) fn sweep_linked(
     // A map of another size is not resumed, here as in copy()'s dispatch: one too small abandons
     // the tail, one too large reads past capacity. With no map there is nothing to resume: an
     // image there is replaced, not written over.
-    let mut resume = opts.resume && mapfile_path.try_exists().map_err(Error::from)?;
+    let mut resume = opts.resume && mapfile_path.try_exists()?;
     // Whether the drive's disc may be recorded as the image's.
     let mut proven = true;
     // Whether bytes past the disc's end may go now: the image was shown to be of this disc, or
@@ -191,15 +195,9 @@ pub(super) fn sweep_linked(
                             );
                             // Saved before the image grows back, so a crash or a failed resize
                             // never leaves the lost part called read.
-                            existing
-                                .record(kept, total - kept, mapfile::SectorStatus::NonTried)
-                                .map_err(Error::from)?;
-                            existing.flush().map_err(Error::from)?;
-                            std::fs::OpenOptions::new()
-                                .write(true)
-                                .open(path)
-                                .and_then(|f| f.set_len(total))
-                                .map_err(Error::from)?;
+                            existing.record(kept, total - kept, mapfile::SectorStatus::NonTried)?;
+                            existing.flush()?;
+                            open_as_is(path)?.set_len(total)?;
                         }
                     }
                 }
@@ -219,33 +217,20 @@ pub(super) fn sweep_linked(
             Err(e) => return Err(Error::from(e)),
         }
     }
-    let existing_len = match iso_len_from_metadata(std::fs::metadata(path))? {
-        IsoLen::Missing => None,
-        IsoLen::Len(n) => Some(n),
-    };
+    let existing_len = if_found(std::fs::metadata(path))?.map(|m| m.len());
     // Opened before its map is replaced, not yet emptied: an image that cannot be written keeps
     // its map. The handle is kept, as a pipe or device is opened only once.
     let mut opened = match (resume, existing_len) {
-        (false, Some(_)) => Some(
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err(Error::from)?,
-        ),
+        (false, Some(_)) => Some(open_as_is(path)?),
         _ => None,
     };
     // A Stop already asked for replaces nothing. With no image or map to lose the pass goes on
     // and leaves an empty map to resume.
     if !resume && halt.is_cancelled() {
-        let replaces = existing_len.is_some_and(|n| n > 0)
-            || mapfile_path.try_exists().map_err(Error::from)?;
+        let replaces = existing_len.is_some_and(|n| n > 0) || mapfile_path.try_exists()?;
         if replaces {
-            let pending: u64 = match &scope {
-                Some(s) => {
-                    let s = mapfile::merge_byte_ranges(&mut s.clone());
-                    let within = mapfile::intersect(&s, &[(0, total_bytes)]);
-                    within.iter().map(|r| r.1).sum()
-                }
+            let pending = match &scope {
+                Some(s) => on_disc(&mapfile::merge_byte_ranges(&mut s.clone())),
                 None => total_bytes,
             };
             return Ok(CopyResult::new(total_bytes, 0, 0, pending, 0, true));
@@ -262,8 +247,7 @@ pub(super) fn sweep_linked(
     // A fresh sweep never loads the old map, whose ranges would pass for read on the new image:
     // `create` replaces the file in one step under the commit lock, or fails and leaves it.
     let mut map = if resume {
-        mapfile::Mapfile::open_or_create(&mapfile_path, total_bytes, MAPFILE_CREATOR)
-            .map_err(Error::from)?
+        mapfile::Mapfile::open_or_create(&mapfile_path, total_bytes, MAPFILE_CREATOR)?
     } else {
         let create = || mapfile::Mapfile::create(&mapfile_path, total_bytes, MAPFILE_CREATOR);
         match create() {
@@ -285,15 +269,15 @@ pub(super) fn sweep_linked(
                     if replaces_image {
                         halt.image_replaced();
                     }
-                    f.set_len(0).map_err(Error::from)?;
+                    f.set_len(0)?;
                 }
-                stale_mapfile_removed(std::fs::remove_file(&mapfile_path))?;
+                // Left behind, its Finished ranges would pass for read on the new image.
+                if_found(std::fs::remove_file(&mapfile_path))?;
                 drop_names_undo(path);
                 create()
             }
             made => made,
-        }
-        .map_err(Error::from)?
+        }?
     };
     // The undo describes the image this pass replaces: its statuses must not reach the new map.
     if !resume {
@@ -326,10 +310,7 @@ pub(super) fn sweep_linked(
                 "an abandoned writer still holds this image; a late write from it could overwrite recovered data"
             );
         }
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(Error::from)?;
+        let f = open_as_is(path)?;
         let must_sync = output_must_sync(f.metadata());
         cut_if_checked(path, &image_state(path, total_bytes)?, may_cut)?;
         (f, must_sync, false)
@@ -356,13 +337,13 @@ pub(super) fn sweep_linked(
         }
         let f = match opened.take() {
             Some(f) => f,
-            None => std::fs::File::create(path).map_err(Error::from)?,
+            None => std::fs::File::create(path)?,
         };
         let reg = output_is_regular(f.metadata());
         if reg {
             // To zero first: what the old image held must not survive.
-            f.set_len(0).map_err(Error::from)?;
-            f.set_len(total_bytes).map_err(Error::from)?;
+            f.set_len(0)?;
+            f.set_len(total_bytes)?;
         }
         let must_sync = output_must_sync(f.metadata());
         (f, must_sync, reg && !late_writer)
@@ -370,7 +351,7 @@ pub(super) fn sweep_linked(
     // Wrap the raw `File` in our bounded-cache `WritebackFile` (drains dirty
     // pages continuously instead of bursting; see `libfreemkv::io`). It moves
     // into the consumer thread.
-    let file = libfreemkv::io::WritebackFile::new(file).map_err(Error::from)?;
+    let file = libfreemkv::io::WritebackFile::new(file)?;
     let batch: u16 = sweep_batch_sectors(opts.batch_sectors, opts.skip_on_error, disc.format);
 
     // A scoped sweep reads only its scope (plus any earlier staging's); a whole-disc
@@ -399,10 +380,7 @@ pub(super) fn sweep_linked(
     }
     regions = mapfile::subtract(&regions, &skip);
     let domain = match &pass_scope {
-        Some(scope) => mapfile::intersect(&[(0, total_bytes)], scope)
-            .iter()
-            .map(|r| r.1)
-            .sum(),
+        Some(scope) => on_disc(scope),
         None => total_bytes,
     };
     let todo: u64 = regions.iter().map(|&(p, n)| snap_to_sectors(p, n).1).sum();

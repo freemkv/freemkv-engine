@@ -4,7 +4,7 @@ use super::decisions::measured_scope_bad;
 use super::loss::{abort_lost_bytes, end_of_recovery_lost_ms};
 use super::{SECTOR_BYTES, bad_sector_statuses};
 use crate::job::Job;
-use crate::recovery::mapfile::{Mapfile, SectorStatus, intersect, merge_byte_ranges};
+use crate::recovery::mapfile::{Mapfile, SectorStatus, intersect, merge_byte_ranges, range_bytes};
 use crate::sink::{Level, Sink};
 
 // The first title this rip delivers (for `MainMovie`, the one measured_titles measures). A
@@ -117,7 +117,7 @@ pub(super) fn scoped_bad_sectors(
     if whole || titles.iter().any(|t| t.extents.is_empty()) {
         counted.extend(map.ranges_with(&crate::recovery::mapfile::damage_sector_statuses()));
     }
-    let bytes: u64 = merge_byte_ranges(&mut counted).iter().map(|r| r.1).sum();
+    let bytes = range_bytes(&merge_byte_ranges(&mut counted));
     bytes.div_ceil(SECTOR_BYTES)
 }
 

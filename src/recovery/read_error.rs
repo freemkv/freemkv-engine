@@ -239,13 +239,11 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
         .last_success_at
         .map(|t| now.duration_since(t).as_millis() as u64);
 
-    let current_family = err
-        .scsi_sense()
-        .map(|s| SenseFamily::from_sense_key(s.sense_key))
-        .unwrap_or(SenseFamily::Other);
-
-    let is_recovered =
-        err.scsi_sense().map(|s| s.sense_key) == Some(scsi::SENSE_KEY_RECOVERED_ERROR);
+    let sense = err.scsi_sense();
+    let sense_key = sense.map(|s| s.sense_key);
+    let asc = sense.map(|s| s.asc);
+    let ascq = sense.map(|s| s.ascq);
+    let current_family = sense_key.map_or(SenseFamily::Other, SenseFamily::from_sense_key);
 
     ctx.total_errors += 1;
     ctx.last_error_at = Some(now);
@@ -268,9 +266,9 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
         batch = ctx.batch,
         wedge_count = ctx.wedge_count,
         sense_family = ?current_family,
-        sense_key = err.scsi_sense().map(|s| s.sense_key),
-        asc = err.scsi_sense().map(|s| s.asc),
-        ascq = err.scsi_sense().map(|s| s.ascq),
+        sense_key,
+        asc,
+        ascq,
         error = %err,
         "read failed; classifying"
     );
@@ -300,12 +298,12 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     // 1b. Medium change (UNIT ATTENTION): media/bus state changed under us, so
     //     resumed LBAs no longer match the mapped image — abort (not retry/skip)
     //     so the outer loop reacquires; kept above NOT_READY/wedge to avoid swallowing.
-    if err.scsi_sense().is_some_and(|s| s.is_unit_attention()) {
+    if sense.is_some_and(|s| s.is_unit_attention()) {
         tracing::warn!(
             target: "freemkv::disc",
             phase = "medium_change",
-            asc = err.scsi_sense().map(|s| s.asc),
-            ascq = err.scsi_sense().map(|s| s.ascq),
+            asc,
+            ascq,
             "UNIT ATTENTION (media/bus state changed) — aborting pass to reacquire"
         );
         return ReadAction::AbortPass;
@@ -323,8 +321,6 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
             pause_secs: BRIDGE_DEGRADATION_PAUSE_SECS,
         };
     }
-
-    let sense_key = err.scsi_sense().map(|s| s.sense_key).unwrap_or(0);
 
     // 2b. No disc in the drive. Nothing here is damage: after the same retries as NOT READY,
     //     abort as for a medium change, so every sector not read yet stays NonTried.
@@ -346,7 +342,8 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
 
     // 3. Generic NOT_READY (other ASC codes): drive's mechanical
     //    pickup may be moving. Pause and retry briefly.
-    if sense_key == scsi::SENSE_KEY_NOT_READY && ctx.not_ready_retries < NOT_READY_MAX_RETRIES {
+    if sense_key == Some(scsi::SENSE_KEY_NOT_READY) && ctx.not_ready_retries < NOT_READY_MAX_RETRIES
+    {
         ctx.not_ready_retries += 1;
         return ReadAction::Retry {
             pause_secs: NOT_READY_PAUSE_SECS,
@@ -358,6 +355,7 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     // Zone-entry tracking: latch the clean->damaged transition AFTER every
     // early-return branch (transport failure, bridge, NOT_READY), not before —
     // else a transient retry burns it, starving a real error of the 30s cooldown.
+    let is_recovered = sense_key == Some(scsi::SENSE_KEY_RECOVERED_ERROR);
     let is_zone_entry_transition = !ctx.in_damage_zone && !is_recovered;
     if is_zone_entry_transition {
         ctx.in_damage_zone = true;
@@ -366,7 +364,7 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
 
     // 4. Hardware error / illegal request, the firmware-wedge family: jump 1 GB and pause,
     //    within the abort budget.
-    if sense_key == scsi::SENSE_KEY_HARDWARE_ERROR || sense_key == scsi::SENSE_KEY_ILLEGAL_REQUEST {
+    if current_family.is_wedge_family() {
         // Count every wedge — this is what carries the pass toward
         // WEDGE_ABORT_THRESHOLD instead of burning a 30s cooldown per read
         // forever on a firmware fast-fail state.
@@ -399,14 +397,14 @@ pub(crate) fn handle_read_error(err: &Error, ctx: &mut ReadCtx) -> ReadAction {
     // 4b. RECOVERED ERROR — the drive fought for this sector (ECC worked hard),
     //    which can be silently WRONG on marginal media, so distrust it: SkipBlock
     //    (not damage-jump — a single sector, not a cluster) for Pass N re-read.
-    if sense_key == scsi::SENSE_KEY_RECOVERED_ERROR {
+    if is_recovered {
         ctx.marginal_recovered += 1;
         tracing::warn!(
             target: "freemkv::disc",
             phase = "recovered_error",
             marginal_recovered = ctx.marginal_recovered,
-            asc = err.scsi_sense().map(|s| s.asc),
-            ascq = err.scsi_sense().map(|s| s.ascq),
+            asc,
+            ascq,
             "drive reported a recovered (marginal) read — distrusting; marking NonTrimmed for Pass N re-read"
         );
         return ReadAction::SkipBlock {

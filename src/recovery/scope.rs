@@ -44,10 +44,9 @@ pub(crate) fn outside_scope(
     let Some(scope) = scope_of_pass(map, asked) else {
         return mapfile::MapStats::default();
     };
-    let len = |ranges: &[(u64, u64)]| ranges.iter().map(|r| r.1).sum::<u64>();
     let outside = |statuses: &[S]| {
         let all = map.ranges_with(statuses);
-        len(&all) - len(&mapfile::intersect(&all, &scope))
+        mapfile::range_bytes(&all) - mapfile::range_bytes(&mapfile::intersect(&all, &scope))
     };
     // A scoped map's own stats already leave its unread rest out.
     let bytes_nontried = match map.scope() {

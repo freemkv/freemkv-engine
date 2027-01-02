@@ -273,7 +273,7 @@ impl HandlerCtx<'_> {
     // true when the deadline passed OR the early-yield dead streak was hit,
     // so every handler hands off on a dead zone with no per-handler edits.
     fn past(&self, deadline: Instant) -> bool {
-        self.stalled() || (self.now)() >= deadline
+        self.stalled() || self.timed_out(deadline)
     }
 
     /// True once the handler has made `UNPRODUCTIVE_YIELD` reads (of any span) in a
@@ -674,8 +674,7 @@ fn read_span_as(
             // genuine slow ECC-recovery failure from false-tripping the abort.
             let sense_is_wedge = e
                 .scsi_sense()
-                .map(|s| SenseFamily::from_sense_key(s.sense_key).is_wedge_family())
-                .unwrap_or(false);
+                .is_some_and(|s| SenseFamily::from_sense_key(s.sense_key).is_wedge_family());
             let elapsed = (ctx.now)().duration_since(read_started);
             let fast_fail = elapsed.as_millis() < WEDGE_FASTFAIL_MS as u128;
             let absent = super::read_error::medium_absent(&e);
@@ -1162,17 +1161,7 @@ impl HandlerScoreboard {
     // Record one attempt: `recovered` bytes over `elapsed`. A barren attempt decays the score
     // DOWN, letting an exhausted early winner lose its lead.
     fn record(&mut self, name: &str, recovered: u64, elapsed: std::time::Duration) {
-        // The key is allocated only on a handler's first attempt.
-        match self.stats.get_mut(name) {
-            Some(e) => Self::fold(e, recovered, elapsed),
-            None => {
-                let e = self.stats.entry(name.to_string()).or_default();
-                Self::fold(e, recovered, elapsed);
-            }
-        }
-    }
-
-    fn fold(e: &mut ScoreStat, recovered: u64, elapsed: std::time::Duration) {
+        let e = self.stats.entry(name.to_string()).or_default();
         e.recovered = e.recovered.saturating_add(recovered);
         e.nanos = e.nanos.saturating_add(elapsed.as_nanos());
         e.attempts += 1;
@@ -1267,12 +1256,8 @@ pub(super) fn run_handlers(
             fatal_code = ctx.fatal.as_ref().map(|e| e.code()),
             "handler finished; remaining bad bytes carry to the next handler"
         );
-        match outcome {
-            HandlerOutcome::Complete => return HandlerOutcome::Complete,
-            HandlerOutcome::Remaining => continue,
-            HandlerOutcome::Halted => return HandlerOutcome::Halted,
-            HandlerOutcome::TransportFault => return HandlerOutcome::TransportFault,
-            HandlerOutcome::Fatal => return HandlerOutcome::Fatal,
+        if outcome != HandlerOutcome::Remaining {
+            return outcome;
         }
     }
     if bad.is_empty() {

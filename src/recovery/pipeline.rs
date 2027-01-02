@@ -293,6 +293,32 @@ impl<F: ImageFile> ImageOut<F> {
         }
         Ok(())
     }
+
+    // The end of `pass`: the image made durable, then the map saved. A failed sync matters only
+    // where the output must sync ([`super::output_must_sync`]).
+    pub(super) fn finish(&mut self, pass: &str) -> Result<()> {
+        if let Err(e) = self.file.sync_all() {
+            if self.must_sync {
+                tracing::warn!(
+                    target: "freemkv::disc",
+                    phase = format!("{pass}.sync.failed"),
+                    error = %e,
+                    os_error = e.raw_os_error(),
+                    error_kind = ?e.kind(),
+                    "{pass}: sync_all failed"
+                );
+                return Err(image_write_failed(&self.map, e));
+            }
+            tracing::warn!(
+                target: "freemkv::disc",
+                phase = format!("{pass}.sync.skipped"),
+                error = %e,
+                "{pass}: the output could not be synced; it is no file or block device, so the pass goes on"
+            );
+        }
+        self.map.flush()?;
+        Ok(())
+    }
 }
 
 // Halt-aware teardown, join-side sibling of `send_bounded`: a wedged-but-alive consumer gets a

@@ -155,11 +155,8 @@ impl OpenedWatch {
             true => libfreemkv::io::artifact_lock::file_identity(path).map(Some),
             false => Ok(None),
         });
-        match seen {
-            Ok(id) => Ok((id == Some(*opened)).then_some(path)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        let id = crate::if_found(seen)?.flatten();
+        Ok((id == Some(*opened)).then_some(path))
     }
 }
 

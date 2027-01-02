@@ -14,12 +14,11 @@ use libfreemkv::sector::SectorSource;
 use errors::classify_pass_abort;
 pub(crate) use errors::{is_damage_candidate, is_key_stop, is_read_fault};
 use errors::{require_full_read, setup_fault};
-use image_file::drop_names_undo;
 pub(crate) use image_file::{
-    ImageState, IsoLen, MIN_CUT_IMAGE, cut_if_checked, image_state, iso_len_from_metadata,
-    may_lack_titles, no_image, output_is_regular, output_must_sync, stale_mapfile_removed,
-    titles_staged_in,
+    ImageState, MIN_CUT_IMAGE, cut_if_checked, image_state, may_lack_titles, no_image,
+    output_is_regular, output_must_sync, titles_staged_in,
 };
+use image_file::{drop_names_undo, open_as_is};
 pub use image_file::{ensure_titles_staged, ensure_whole_image};
 pub(crate) use pipeline::{
     BufPool, ImageFile, SendStall, finish_bounded_disowning, pass_failure, saved_at_stop,
@@ -104,7 +103,7 @@ pub(crate) fn copy_titled(
     names::settle_before_pass(path);
     // Whether the sweep it ends on, if any, resumes the map or starts over.
     let resume = 'sweep: {
-        if !mf_path.try_exists().map_err(Error::from)? {
+        if !mf_path.try_exists()? {
             break 'sweep false;
         }
         // A corrupt map restarts clean, as the sweep's own resume does; an unreadable one fails.
@@ -126,12 +125,12 @@ pub(crate) fn copy_titled(
         // BEFORE any resume decision, including "already complete" below: a wrong
         // disc whose predecessor finished would otherwise report the job done
         // having never touched the disc actually in the drive.
-        identity.map_err(Error::from)?;
+        identity?;
         // A scoped (MKV-staging) image resumed as iso://: the gate above proved every
         // stream file is now located, so widen it and let the dispatch fill the rest.
         if map.scope().is_some() {
             map.clear_scope();
-            map.flush().map_err(Error::from)?;
+            map.flush()?;
         }
         if map.is_raw().is_some_and(|raw| raw == opts.decrypt) {
             // An image of the other raw/decrypt mode: resuming or patching it would mix the two.
@@ -154,8 +153,7 @@ pub(crate) fn copy_titled(
             stats.bytes_unreadable,
         );
         // Mapfile and ISO are separate files; checking only the mapfile risks a false
-        // "disc complete" verdict when the image was removed/truncated. Classify via
-        // `iso_len_from_metadata`, not `unwrap_or(0)`, so a stat blip can't re-rip a disc.
+        // "disc complete" verdict when the image was removed/truncated.
         let image = image_state(path, disc_size)?;
         let iso_len = image.len;
         if !covers_disc {
@@ -465,21 +463,23 @@ impl CopyResult {
         }
     }
 
-    // A pass that ended on the map's counts `s`. Units it could not decrypt leave it incomplete.
+    // A pass that ended on the map's counts `s`.
     fn of_map(total: u64, s: &mapfile::MapStats, halted: bool, halt: &EngineHalt<'_>) -> Self {
         let (good, bad, left) = (s.bytes_good, s.bytes_unreadable, s.bytes_pending);
-        let mut copy = Self::new(total, good, bad, left, 0, halted);
-        copy.complete &= halt.blanked() == 0;
-        copy
+        Self::new(total, good, bad, left, 0, halted).unless_blanked(halt)
     }
 
     // As `of_map`, for a patch pass.
     pub(crate) fn of_patch(p: &PatchOutcome, halt: &EngineHalt<'_>) -> Self {
         let (good, bad, left) = (p.bytes_good, p.bytes_unreadable, p.bytes_pending);
         let recovered = p.bytes_recovered_this_pass;
-        let mut copy = Self::new(p.bytes_total, good, bad, left, recovered, p.halted);
-        copy.complete &= halt.blanked() == 0;
-        copy
+        Self::new(p.bytes_total, good, bad, left, recovered, p.halted).unless_blanked(halt)
+    }
+
+    // Units the run could not decrypt leave it incomplete.
+    fn unless_blanked(mut self, halt: &EngineHalt<'_>) -> Self {
+        self.complete &= halt.blanked() == 0;
+        self
     }
 }
 

@@ -1,10 +1,10 @@
 //! A patch pass's state: what it starts from, each range's still-bad set, the loop's counters
 //! and the outcome built from them.
 
-use libfreemkv::error::{Error, Result};
+use libfreemkv::error::Result;
 
 use super::super::PatchOutcome;
-use super::super::mapfile::{self, MapStats, Mapfile};
+use super::super::mapfile::{self, MapEntry, MapStats, Mapfile, range_bytes};
 use super::PatchSummary;
 
 // Phase A pre-snapshot: the fields the patch loop needs after the live
@@ -23,9 +23,7 @@ pub(in crate::recovery) fn compute_initial_state(
     path: &std::path::Path,
     mapfile_path: &std::path::Path,
 ) -> Result<InitialState> {
-    let map = mapfile::Mapfile::load(mapfile_path).map_err(Error::from)?;
-    let total_bytes = map.total_size();
-    let initial_stats = map.stats();
+    let map = Mapfile::load(mapfile_path)?;
     // Retry passes act on NonTrimmed/NonScraped/Unreadable (a failed sector gets
     // a fresh shot next pass); NonTried is excluded since a preceding sweep pass
     // covers it. Not reversed for `opts.reverse`: `PatchCtx::run` sorts this list.
@@ -33,17 +31,16 @@ pub(in crate::recovery) fn compute_initial_state(
     if let Some(scope) = map.scope() {
         bad_ranges = mapfile::intersect(&bad_ranges, scope);
     }
-    let work_total: u64 = bad_ranges.iter().map(|(_, sz)| *sz).sum();
     // Fail safe when metadata is indeterminate: assume a regular file, so a short image is
     // still refused. `/dev/null` and pipes map to `false`; only a genuine metadata error
     // hits the default.
     let is_regular = super::super::output_is_regular(std::fs::metadata(path));
     Ok(InitialState {
+        stats: map.stats(),
+        total_bytes: map.total_size(),
         map,
-        stats: initial_stats,
-        total_bytes,
+        damage_total: range_bytes(&bad_ranges),
         bad_ranges,
-        damage_total: work_total,
         is_regular,
     })
 }
@@ -74,7 +71,7 @@ impl SubRanges {
 
     /// Total still-bad bytes across all sub-ranges.
     pub(in crate::recovery) fn total_len(&self) -> u64 {
-        self.ranges.iter().map(|&(_, l)| l).sum()
+        range_bytes(&self.ranges)
     }
 
     pub(in crate::recovery) fn ranges(&self) -> &[(u64, u64)] {
@@ -101,8 +98,8 @@ impl SubRanges {
 // first/last 10 entries (info + per-entry debug). Pure logging, no state
 // mutation. Operators grep the `patch.mapfile.*` phases.
 pub(in crate::recovery) fn log_patch_start_snapshot(
-    initial_entries: &[mapfile::MapEntry],
-    initial_stats: &mapfile::MapStats,
+    initial_entries: &[MapEntry],
+    initial_stats: &MapStats,
     bytes_good_before: u64,
 ) {
     tracing::info!(
@@ -116,41 +113,31 @@ pub(in crate::recovery) fn log_patch_start_snapshot(
         "Mapfile state snapshot at patch start"
     );
 
-    if !initial_entries.is_empty() {
-        tracing::info!(
-            target: "freemkv::disc",
-            phase = "patch.mapfile.entries.start",
-            num_to_log = (initial_entries.len().min(10)) as u32,
-            "First 10 entries"
-        );
-        for entry in initial_entries.iter().take(10) {
-            tracing::debug!(
-                target: "freemkv::disc",
-                phase = "patch.mapfile.entry.start",
-                pos_hex = format!("0x{:09x}", entry.pos),
-                size_mb = entry.size as f64 / 1_048_576.0,
-                status_char = %entry.status.to_char(),
-                "Mapfile entry"
-            );
-        }
+    let n = initial_entries.len();
+    if n > 0 {
+        log_entries("start", "First", &initial_entries[..n.min(10)]);
     }
-    if initial_entries.len() > 10 {
-        tracing::info!(
+    if n > 10 {
+        log_entries("end", "Last", &initial_entries[n - 10..]);
+    }
+}
+
+fn log_entries(end: &str, which: &str, entries: &[MapEntry]) {
+    tracing::info!(
+        target: "freemkv::disc",
+        phase = format!("patch.mapfile.entries.{end}"),
+        num_to_log = entries.len(),
+        "{which} 10 entries"
+    );
+    for entry in entries {
+        tracing::debug!(
             target: "freemkv::disc",
-            phase = "patch.mapfile.entries.end",
-            num_to_log = (initial_entries.len().min(10)) as u32,
-            "Last 10 entries"
+            phase = format!("patch.mapfile.entry.{end}"),
+            pos_hex = format!("0x{:09x}", entry.pos),
+            size_mb = entry.size as f64 / 1_048_576.0,
+            status_char = %entry.status.to_char(),
+            "Mapfile entry"
         );
-        for entry in initial_entries.iter().skip(initial_entries.len() - 10) {
-            tracing::debug!(
-                target: "freemkv::disc",
-                phase = "patch.mapfile.entry.end",
-                pos_hex = format!("0x{:09x}", entry.pos),
-                size_mb = entry.size as f64 / 1_048_576.0,
-                status_char = %entry.status.to_char(),
-                "Mapfile entry"
-            );
-        }
     }
 }
 
@@ -166,6 +153,7 @@ pub(in crate::recovery) fn build_outcome(
     wedged_threshold: u64,
 ) -> PatchOutcome {
     let stats = summary.stats.less(&state.outside);
+    let bytes_recovered = stats.bytes_good.saturating_sub(state.bytes_good_before);
 
     // Not after a Stop: asking a hung output for its size would hold it up.
     if !state.halted
@@ -175,7 +163,7 @@ pub(in crate::recovery) fn build_outcome(
             target: "freemkv::disc",
             phase = "patch.iso_size.end",
             iso_bytes = metadata.len(),
-            bytes_recovered = stats.bytes_good.saturating_sub(state.bytes_good_before),
+            bytes_recovered,
             "ISO file size at patch end"
         );
     }
@@ -185,7 +173,7 @@ pub(in crate::recovery) fn build_outcome(
         phase = "patch.done",
         wedged_exit = state.wedged_exit,
         halted = state.halted,
-        bytes_recovered = stats.bytes_good.saturating_sub(state.bytes_good_before),
+        bytes_recovered,
         final_bytes_good = stats.bytes_good,
         final_bytes_unreadable = stats.bytes_unreadable,
         final_bytes_pending = stats.bytes_pending,
@@ -198,7 +186,7 @@ pub(in crate::recovery) fn build_outcome(
         bytes_good: stats.bytes_good,
         bytes_unreadable: stats.bytes_unreadable,
         bytes_pending: stats.bytes_pending,
-        bytes_recovered_this_pass: stats.bytes_good.saturating_sub(state.bytes_good_before),
+        bytes_recovered_this_pass: bytes_recovered,
         halted: state.halted,
         wedged_exit: state.wedged_exit,
         wedged_threshold,
@@ -210,10 +198,6 @@ pub(in crate::recovery) struct PatchLoopState {
     // How the pass ended.
     pub halted: bool,
     pub wedged_exit: bool,
-    // Clock seam: the handler chain reads wall time through this rather than
-    // calling `Instant::now()` inline, so the per-handler deadline is driven by
-    // an injectable clock and deterministic tests can wind it forward.
-    pub now: fn() -> std::time::Instant,
     // Snapshot at construction — these stay constant for the whole pass.
     pub bytes_good_before: u64,
     pub initial_batch: u16,
@@ -230,27 +214,9 @@ impl PatchLoopState {
         initial_batch: u16,
         work_total: u64,
     ) -> Self {
-        // Production clock: the real monotonic wall clock.
-        Self::new_with_clock(
-            bytes_good_before,
-            initial_batch,
-            work_total,
-            std::time::Instant::now,
-        )
-    }
-
-    /// Like `new`, but with an injectable monotonic clock so a test can wind a
-    /// fake clock forward. `new` passes `Instant::now`, production unchanged.
-    pub(in crate::recovery) fn new_with_clock(
-        bytes_good_before: u64,
-        initial_batch: u16,
-        work_total: u64,
-        now: fn() -> std::time::Instant,
-    ) -> Self {
         Self {
             halted: false,
             wedged_exit: false,
-            now,
             bytes_good_before,
             initial_batch,
             work_total,

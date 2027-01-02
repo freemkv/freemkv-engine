@@ -4,7 +4,7 @@ use super::SECTOR_BYTES;
 use super::titles::{titles_abort_lost_bytes, titles_lost_ms};
 #[cfg(doc)]
 use super::{MultipassOpts, decisions::measured_scope_bad, recover};
-use crate::recovery::mapfile::MapStats;
+use crate::recovery::mapfile::{MapStats, range_bytes};
 
 /// Milliseconds per second — the byte-loss→time conversion base.
 const MILLIS_PER_SEC: f64 = 1000.0;
@@ -110,7 +110,7 @@ pub fn loss_verdict(
         .iter()
         .any(|t| loss_is_unscopable(is_iso_output, t, bad_ranges));
     let lost_bytes = if is_iso_output || unscopable {
-        bad_ranges.iter().map(|(_, sz)| *sz).sum()
+        range_bytes(bad_ranges)
     } else {
         titles_abort_lost_bytes(is_iso_output, titles, bad_ranges)
     };
@@ -170,7 +170,7 @@ pub fn abort_lost_bytes(
     bad_ranges: &[(u64, u64)],
 ) -> u64 {
     if output_is_iso {
-        bad_ranges.iter().map(|(_, sz)| *sz).sum::<u64>()
+        range_bytes(bad_ranges)
     } else {
         libfreemkv::disc::bytes_bad_in_title(title, bad_ranges)
     }

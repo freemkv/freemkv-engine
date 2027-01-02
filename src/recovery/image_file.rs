@@ -4,24 +4,7 @@
 use libfreemkv::error::{Error, Result};
 
 use super::{mapfile, names, patch};
-
-// What the output image's length is, for a resume decision. `NotFound` is the ONE error meaning
-// "no file yet"; every other error must propagate rather than be treated as zero.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum IsoLen {
-    /// The file is genuinely absent.
-    Missing,
-    /// The file exists and is this many bytes long.
-    Len(u64),
-}
-
-pub(crate) fn iso_len_from_metadata(m: std::io::Result<std::fs::Metadata>) -> Result<IsoLen> {
-    match m {
-        Ok(md) => Ok(IsoLen::Len(md.len())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(IsoLen::Missing),
-        Err(e) => Err(Error::from(e)),
-    }
-}
+use crate::if_found;
 
 // The image a mapfile describes, measured against the length it should be — ONE definition
 // shared by `copy`, `sweep` AND `patch` so the "is this image trustworthy" check can't drift
@@ -45,13 +28,10 @@ impl ImageState {
 // found" is an error, never silently 0.
 // A device has no length to measure (it stats as 0): it holds what was written to it.
 pub(crate) fn image_state(path: &std::path::Path, want: u64) -> Result<ImageState> {
-    let meta = std::fs::metadata(path);
-    if meta.as_ref().is_ok_and(|m| !m.is_file()) {
-        return Ok(ImageState { len: want, want });
-    }
-    let len = match iso_len_from_metadata(meta)? {
-        IsoLen::Missing => 0,
-        IsoLen::Len(n) => n,
+    let len = match if_found(std::fs::metadata(path))? {
+        Some(m) if !m.is_file() => want,
+        Some(m) => m.len(),
+        None => 0,
     };
     Ok(ImageState { len, want })
 }
@@ -59,7 +39,7 @@ pub(crate) fn image_state(path: &std::path::Path, want: u64) -> Result<ImageStat
 // Cut a regular image to the `want` bytes its mapfile describes: anything past them is another
 // image's. A shorter one is the caller's to refuse or read again.
 pub(crate) fn cut_long_image(file: &std::fs::File, want: u64) -> Result<()> {
-    let meta = file.metadata().map_err(Error::from)?;
+    let meta = file.metadata()?;
     if meta.is_file() && meta.len() > want {
         tracing::warn!(
             target: "freemkv::disc",
@@ -67,7 +47,7 @@ pub(crate) fn cut_long_image(file: &std::fs::File, want: u64) -> Result<()> {
             want,
             "the image is longer than the disc; cutting the excess"
         );
-        file.set_len(want).map_err(Error::from)?;
+        file.set_len(want)?;
     }
     Ok(())
 }
@@ -99,21 +79,19 @@ pub(crate) fn cut_if_checked(path: &std::path::Path, image: &ImageState, same: b
         );
         return Ok(());
     }
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(Error::from)?;
-    cut_long_image(&f, image.want)
+    cut_long_image(&open_as_is(path)?, image.want)
+}
+
+// The file at `path` opened for writing: neither created nor emptied.
+pub(super) fn open_as_is(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).open(path)
 }
 
 // No recovered data at `path`: missing, or an EMPTY REGULAR file. A device reports length 0
 // whatever it holds, so it never counts as empty. A stat error other than "not found" is an error.
 pub(crate) fn no_image(path: &std::path::Path) -> Result<bool> {
-    match std::fs::metadata(path) {
-        Ok(m) => Ok(m.is_file() && m.len() == 0),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(Error::from(e)),
-    }
+    let meta = if_found(std::fs::metadata(path))?;
+    Ok(meta.is_none_or(|m| m.is_file() && m.len() == 0))
 }
 
 // Whether the output is a REGULAR FILE — governs pre-sizing. A
@@ -133,17 +111,6 @@ pub(crate) fn output_must_sync(m: std::io::Result<std::fs::Metadata>) -> bool {
     #[cfg(not(unix))]
     let block = false;
     block || output_is_regular(m)
-}
-
-// A fresh sweep MUST start from an empty mapfile: if the stale file
-// survives, the NEW disc inherits the OLD disc's `Finished` ranges and the
-// ISO is silently zero-filled there. `NotFound` is fine; anything else aborts.
-pub(crate) fn stale_mapfile_removed(r: std::io::Result<()>) -> Result<()> {
-    match r {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::from(e)),
-    }
 }
 
 // Removes the decrypted-name undo of an image a fresh sweep replaces. One left behind no longer
@@ -180,10 +147,9 @@ fn map_ends_early(path: &std::path::Path, map: &mapfile::Mapfile) -> Result<bool
     }
     if len > IMAGE_PADDING {
         let mut end = vec![0u8; 64 << 10];
-        let mut f = std::fs::File::open(path).map_err(Error::from)?;
-        f.seek(SeekFrom::End(-(end.len() as i64)))
-            .map_err(Error::from)?;
-        f.read_exact(&mut end).map_err(Error::from)?;
+        let mut f = std::fs::File::open(path)?;
+        f.seek(SeekFrom::End(-(end.len() as i64)))?;
+        f.read_exact(&mut end)?;
         if end.iter().all(|&b| b == 0) {
             return Ok(true);
         }
@@ -201,7 +167,7 @@ fn map_ends_early(path: &std::path::Path, map: &mapfile::Mapfile) -> Result<bool
 // was cut. Unread or damaged sectors there are no loss. `None` for a device or a missing image.
 fn cut_image(path: &std::path::Path, map: &mapfile::Mapfile) -> Result<Option<(u64, u64)>> {
     let image = image_state(path, map.total_size())?;
-    if image.len == 0 && !path.try_exists().map_err(Error::from)? {
+    if image.len == 0 && !path.try_exists()? {
         return Ok(None);
     }
     let finished = map.ranges_with(&[mapfile::SectorStatus::Finished]);
@@ -217,16 +183,15 @@ fn cut_image(path: &std::path::Path, map: &mapfile::Mapfile) -> Result<Option<(u
 /// or appended data, and logged. Recorded damage does not refuse it. A missing mapfile is fine;
 /// an unreadable one is an error.
 pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
-    match mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)) {
-        Ok(map) if map.is_partial() || map_ends_early(path, &map)? => Err(Error::ImageScoped {
-            path: path.display().to_string(),
-        }),
-        Ok(map) => match cut_image(path, &map)? {
-            Some((have, want)) => Err(Error::ImageTruncated { have, want }),
-            None => Ok(()),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::from(e)),
+    let Some(map) = image_map(path)? else {
+        return Ok(());
+    };
+    if map.is_partial() || map_ends_early(path, &map)? {
+        return Err(image_scoped(path));
+    }
+    match cut_image(path, &map)? {
+        Some((have, want)) => Err(Error::ImageTruncated { have, want }),
+        None => Ok(()),
     }
 }
 
@@ -242,12 +207,21 @@ pub fn ensure_titles_staged(
     disc: &libfreemkv::Disc,
     titles: &[usize],
 ) -> Result<()> {
-    let map = match mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)) {
-        Ok(map) => map,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Error::from(e)),
-    };
-    titles_staged_in(&map, path, disc, titles)
+    match image_map(path)? {
+        Some(map) => titles_staged_in(&map, path, disc, titles),
+        None => Ok(()),
+    }
+}
+
+// The sidecar mapfile of the image at `path`, if it has one.
+fn image_map(path: &std::path::Path) -> std::io::Result<Option<mapfile::Mapfile>> {
+    if_found(mapfile::Mapfile::load(&mapfile::mapfile_path_for(path)))
+}
+
+fn image_scoped(path: &std::path::Path) -> Error {
+    Error::ImageScoped {
+        path: path.display().to_string(),
+    }
 }
 
 // [`ensure_titles_staged`] by a mapfile already read.
@@ -282,13 +256,10 @@ pub(crate) fn titles_staged_in(
         for e in &disc.titles[i].extents {
             let want = (e.start_lba as u64 * 2048, e.sector_count as u64 * 2048);
             let staged = map.scope().is_none_or(|scope| {
-                let have: u64 = mapfile::intersect(&[want], scope).iter().map(|r| r.1).sum();
-                have == want.1
+                mapfile::range_bytes(&mapfile::intersect(&[want], scope)) == want.1
             });
             if !staged || !mapfile::intersect(&[want], &unread).is_empty() {
-                return Err(Error::ImageScoped {
-                    path: path.display().to_string(),
-                });
+                return Err(image_scoped(path));
             }
             whole &= mapfile::intersect(&[want], &lost).is_empty();
         }

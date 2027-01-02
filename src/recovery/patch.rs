@@ -9,6 +9,7 @@
 #[cfg(test)]
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use libfreemkv::error::{Error, Result};
 #[cfg(test)]
@@ -55,7 +56,6 @@ use tiers::{
 
 // Wall-clock budget one handler gets before the chain tries the next idea
 // (#55): what's left over becomes NonTrimmed residue instead of hanging.
-// Replaces the old 1800 s/range + 3600 s/pass grind budgets.
 const PER_HANDLER_BUDGET_SECS: u64 = 60;
 
 /// Minimum interval between progress heartbeats pushed from inside a handler, so
@@ -118,11 +118,11 @@ struct PatchCtx<'a, 'o> {
     /// The image's volume descriptors (see [`DiscWitness`]).
     witness: Option<DiscWitness>,
     /// When the pass last reported; `None` until its first read.
-    last_tick: std::cell::Cell<Option<std::time::Instant>>,
+    last_tick: std::cell::Cell<Option<Instant>>,
 }
 
 // Whether a report is due at `now`, at most one each `PROGRESS_TICK_MS` over the whole pass.
-fn tick_due(last: &std::cell::Cell<Option<std::time::Instant>>, now: std::time::Instant) -> bool {
+fn tick_due(last: &std::cell::Cell<Option<Instant>>, now: Instant) -> bool {
     let every = std::time::Duration::from_millis(PROGRESS_TICK_MS);
     let due = last
         .get()
@@ -257,11 +257,6 @@ impl PatchCtx<'_, '_> {
             build_tier_handlers(tier)
         };
 
-        // Clock seam: handlers read wall time through this so tests can wind a
-        // fake clock (the same seam the pass uses for its own timing).
-        let now_ptr = self.state.now;
-        let now_fn = move || now_ptr();
-
         // Pass-local cancel latch: the tick's `should_cancel()` answer used to be
         // discarded, so a caller with `opts.halt: None` waited out full per-handler
         // budgets before cancelling. `Arc` so it doubles as a `Halt` when unset.
@@ -303,7 +298,7 @@ impl PatchCtx<'_, '_> {
                 if ext_halt.is_cancelled() || pipe.consumer_failed() {
                     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                if tick_due(last_tick, now_ptr()) {
+                if tick_due(last_tick, Instant::now()) {
                     // Best effort: a full queue means a record is on its way, which
                     // republishes too.
                     let _ = pipe.try_send(PatchItem::Publish);
@@ -316,7 +311,7 @@ impl PatchCtx<'_, '_> {
             let mut ctx = HandlerCtx {
                 reader: &mut *self.reader,
                 sink: &mut sink,
-                now: &now_fn,
+                now: &Instant::now,
                 // The latch, not `opts.halt` directly: it carries BOTH the
                 // external token (mirrored above) and the front-end's
                 // `should_cancel()` answer from the progress tick.
@@ -340,7 +335,7 @@ impl PatchCtx<'_, '_> {
                 PER_HANDLER_BUDGET_SECS
             };
             let o = run_handlers(&mut ctx, &mut handlers, bad, &mut self.scoreboard, |_bad| {
-                handler_deadline(now_ptr(), budget_secs)
+                handler_deadline(Instant::now(), budget_secs)
             });
             (o, ctx.wedge_streak, ctx.fatal.take(), ctx.cur_speed)
         };
@@ -396,7 +391,7 @@ impl PatchCtx<'_, '_> {
             outcome,
             HandlerOutcome::Complete | HandlerOutcome::Remaining
         );
-        let stop = if ends || tick_due(&self.last_tick, now_ptr()) {
+        let stop = if ends || tick_due(&self.last_tick, Instant::now()) {
             report_patch_progress(
                 super::progress_title(self.disc, self.main_title),
                 &self.state,
@@ -587,7 +582,7 @@ fn patch_linked(
     // key would write ciphertext into recovered ranges. No-op for `--raw`.
     crate::resolve::ensure_decryptable_with(disc, !opts.decrypt, opts.keys.as_ref())?;
 
-    let patch_t0 = std::time::Instant::now();
+    let patch_t0 = Instant::now();
     let mapfile_path = disc.mapfile_for(path);
     // An interrupted rename is settled before this pass reads around it.
     let skip = super::names::settle_before_pass(path);
@@ -608,7 +603,7 @@ fn patch_linked(
     if !skip.is_empty() {
         bad_ranges = mapfile::subtract(&bad_ranges, &skip);
     }
-    let work_total: u64 = bad_ranges.iter().map(|r| r.1).sum();
+    let work_total = mapfile::range_bytes(&bad_ranges);
     let skipped = damage_total - work_total;
     // AACS BD Pre-recorded 0.953 §3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV
     // stream file". A scoped (MKV-staging) pass only re-reads its scope, where none is lost.
@@ -618,7 +613,7 @@ fn patch_linked(
     // Same reasoning as the decrypt gate: `copy`/`sweep` verify the mapfile
     // describes THIS disc, and `patch` must not skip that — otherwise a leftover
     // mapfile from disc B patches its ranges into disc A's ISO as "Finished".
-    mapfile::check_mapfile_identity(&map, disc, opts.keys.as_ref()).map_err(Error::from)?;
+    mapfile::check_mapfile_identity(&map, disc, opts.keys.as_ref())?;
     // `copy` and `sweep` overwrite an image of the other mode; `patch` cannot, and one image
     // must not hold both. On a disc with no cipher the two modes write the same bytes.
     let ciphered = disc.encrypted || disc.aacs.is_some() || disc.css.is_some();
