@@ -818,8 +818,8 @@ fn key_files(fs: &libfreemkv::UdfFs) -> Vec<String> {
 }
 
 // `Ok(None)` for a read that failed on the image's contents; an OS error stays an error.
-fn not_os_error<T>(r: crate::Result<T>) -> crate::Result<Option<T>> {
-    match r {
+fn not_os_error<T>(r: Result<T, impl Into<Error>>) -> crate::Result<Option<T>> {
+    match r.map_err(Into::<Error>::into) {
         Ok(v) => Ok(Some(v)),
         Err(e @ Error::IoError { .. }) => Err(e),
         Err(_) => Ok(None),
