@@ -1,59 +1,94 @@
 use super::*;
+use crate::test_fixtures::{Answer, Calls, K1, bd_image_sized, dead_bus, fn_reader, resolve};
 use libfreemkv::error::{Error, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-// Synthetic disc: dead LBAs, an optional transport-fault LBA, and an
-// injectable per-read time cost advancing a shared fake clock (an
-// AtomicU64 of nanoseconds) — no real sleeps in tests.
+const MS: Duration = Duration::from_millis(1);
+
+/// A disc of readable sectors but for the sets below. A conditional sector reads only in the
+/// drive state its technique brings about, so recovering it proves the technique was used.
+#[derive(Default)]
 struct FakeDisc {
+    /// Never read: an ordinary bad sector.
     dead: HashSet<u32>,
-    /// LBAs that return a wedge-family sense (IllegalRequest) — the drive
-    /// fast-fail state, distinct from an ordinary dead sector (which carries
-    /// no sense). Used to exercise wedge detection.
+    /// Answer with a wedge-family sense: the drive's fast-fail state.
     wedge: HashSet<u32>,
-    transport_at: Option<u32>,
+    /// A read covering this LBA answers this error.
+    refuse: Option<(u32, fn() -> Error)>,
+    /// Read only at the minimum spindle speed.
+    slow_only: HashSet<u32>,
+    /// Read only on the Nth physical (FUA) attempt: a cached re-read never gets there.
+    fua_need: HashMap<u32, u32>,
+    fua_seen: HashMap<u32, u32>,
+    /// Read only when the head comes from a higher LBA.
+    dir_reverse_only: HashSet<u32>,
+    /// Read only when the sector before was the last one accessed (servo primed).
+    prime_only: HashSet<u32>,
+    /// Every transfer comes back one sector short.
+    short: bool,
+    /// Sectors per decrypt unit; 0 for none.
+    unit: u64,
+    /// In sectors; 0 for unknown.
+    capacity: u32,
+    speed: u16,
+    /// The last sector accessed, whether it read or not.
+    last_lba: Option<u32>,
+    /// Advanced by `per_read` for each read: no test sleeps.
     clock_nanos: Arc<AtomicU64>,
     per_read: Duration,
-    reads: Arc<AtomicU64>,
-    // ── Physical failure-mode models (all default-empty) ─────────────────
-    // Each conditional sector reads only when the drive state the handler
-    // manipulates matches — so recovering it proves the technique was exercised.
-    /// Current `SET CD SPEED` value (updated by `set_speed`); max at build.
-    speed: u16,
-    /// Reads ONLY at min speed (fails at max) → min-speed Linear / SpeedSweep.
-    slow_only: HashSet<u32>,
-    /// Reads ONLY on the Nth *physical* (FUA) attempt; a cached (non-FUA)
-    /// re-read never gets it → FUA Linear / Bisect. Maps LBA → attempts required.
-    fua_need: HashMap<u32, u32>,
-    /// Physical (FUA) attempts observed so far, per LBA.
-    fua_seen: HashMap<u32, u32>,
-    /// Reads ONLY when approached from ABOVE (the previous physical access
-    /// was a higher LBA) → Oscillate's reverse-into pass.
-    dir_reverse_only: HashSet<u32>,
-    /// Reads ONLY when the immediately-preceding sector was the previous
-    /// physical access (PLL/servo primed) → CachePrime.
-    prime_only: HashSet<u32>,
-    /// LBA of the last sector physically accessed (success or fail) — the
-    /// approach-direction / priming signal the specialists drive.
-    last_lba: Option<u32>,
-    /// Disc capacity in sectors, or 0 for "unknown" (the trait default, and
-    /// what every pre-existing test here uses).
-    capacity: u32,
-    /// Reads that asked for an LBA at or past `capacity`. A real drive
-    /// answers those with ILLEGAL REQUEST — a wedge-family sense — so a
-    /// handler that issues one is feeding its own wedge detector.
-    past_end: Arc<AtomicU64>,
-    /// `(recovery, fua)` of every read, in order — the timeout / cache flags
-    /// the handler actually asked the drive for.
+    /// Raises `halt` as this read ends.
+    halt_after: Option<u64>,
+    halt: Arc<AtomicBool>,
+    reads: u64,
+    /// Reads past `capacity`. A real drive answers those with ILLEGAL REQUEST, a wedge-family
+    /// sense, so a handler that issues one feeds its own wedge detector.
+    past_end: u64,
+    /// `(recovery, fua)` of every read.
     modes: Vec<(bool, bool)>,
-    /// Every `SET CD SPEED` value issued, in order.
+    /// Every `SET CD SPEED`.
     speed_sets: Vec<u16>,
 }
 
-impl PatchReader for FakeDisc {}
+impl FakeDisc {
+    fn read_one(&mut self, l: u32, prev: Option<u32>, fua: bool) -> Result<()> {
+        if self.wedge.contains(&l) {
+            // The BU40N's fast-fail: ILLEGAL REQUEST 0x05/0x24, no bus fault.
+            return Err(Error::ScsiError {
+                opcode: libfreemkv::scsi::SCSI_READ_10,
+                status: 0x02,
+                sense: Some(libfreemkv::scsi::ScsiSense {
+                    sense_key: libfreemkv::scsi::SENSE_KEY_ILLEGAL_REQUEST,
+                    asc: 0x24,
+                    ascq: 0x00,
+                }),
+            });
+        }
+        let landed = match self.fua_need.get(&l) {
+            Some(need) if fua => {
+                let seen = self.fua_seen.entry(l).or_insert(0);
+                *seen += 1;
+                *seen >= *need
+            }
+            need => need.is_none(),
+        };
+        let reads = landed
+            && !self.dead.contains(&l)
+            && (!self.slow_only.contains(&l) || self.speed == SPEED_MIN_KBS)
+            && (!self.dir_reverse_only.contains(&l) || prev.is_some_and(|p| p > l))
+            && (!self.prime_only.contains(&l) || prev == l.checked_sub(1));
+        if reads { Ok(()) } else { Err(bad_sector(l)) }
+    }
+}
+
+impl PatchReader for FakeDisc {
+    fn unit_block_end(&self, start: u64, end: u64) -> u64 {
+        let head = end - end % self.unit.max(1);
+        if head > start { head } else { end }
+    }
+}
 
 impl SectorSource for FakeDisc {
     fn read_sectors(
@@ -63,7 +98,6 @@ impl SectorSource for FakeDisc {
         buf: &mut [u8],
         recovery: bool,
     ) -> Result<usize> {
-        // Bulk (non-FUA) path.
         self.read_sectors_fua(lba, count, buf, recovery, false)
     }
 
@@ -79,81 +113,26 @@ impl SectorSource for FakeDisc {
         recovery: bool,
         fua: bool,
     ) -> Result<usize> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
+        let end = lba + u32::from(count);
+        self.reads += 1;
         self.modes.push((recovery, fua));
-        if self.capacity != 0 && lba + count as u32 > self.capacity {
-            self.past_end.fetch_add(1, Ordering::Relaxed);
+        self.past_end += u64::from(self.capacity != 0 && end > self.capacity);
+        let nanos = self.per_read.as_nanos() as u64;
+        self.clock_nanos.fetch_add(nanos, Ordering::Relaxed);
+        if self.halt_after == Some(self.reads) {
+            self.halt.store(true, Ordering::Relaxed);
         }
-        self.clock_nanos
-            .fetch_add(self.per_read.as_nanos() as u64, Ordering::Relaxed);
-        // The head moved across this span; record where it ended so the NEXT
-        // read can see the approach direction / priming (both success and
-        // failure move the head).
-        let prev = self.last_lba;
-        self.last_lba = Some(lba + count as u32 - 1);
-        if let Some(t) = self.transport_at
-            && (lba..lba + count as u32).contains(&t)
+        let prev = self.last_lba.replace(end - 1);
+        if let Some((at, error)) = self.refuse
+            && (lba..end).contains(&at)
         {
-            return Err(Error::ScsiError {
-                opcode: libfreemkv::scsi::SCSI_READ_10,
-                status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(error());
         }
-        for l in lba..lba + count as u32 {
-            if self.wedge.contains(&l) {
-                // Fast-fail wedge sense: ILLEGAL REQUEST 0x05/0x24, the real BU40N
-                // signature. Non-transport status so it isn't a bus fault, but
-                // carries sense so the wedge classifier sees it.
-                return Err(Error::ScsiError {
-                    opcode: libfreemkv::scsi::SCSI_READ_10,
-                    status: 0x02,
-                    sense: Some(libfreemkv::scsi::ScsiSense {
-                        sense_key: libfreemkv::scsi::SENSE_KEY_ILLEGAL_REQUEST,
-                        asc: 0x24,
-                        ascq: 0x00,
-                    }),
-                });
-            }
-            if self.dead.contains(&l) {
-                // Non-transport bad-sector error (CHECK CONDITION, 0x02).
-                return Err(Error::DiscRead {
-                    sector: l as u64,
-                    status: Some(0x02),
-                    sense: None,
-                });
-            }
-            // Marginal sector: reads only at min spindle speed.
-            if self.slow_only.contains(&l) && self.speed != SPEED_MIN_KBS {
-                return Err(bad_sector(l));
-            }
-            // Stochastic sector: needs N physical (FUA) reads; a cached read
-            // can never land it (cache masks the good re-read).
-            if let Some(need) = self.fua_need.get(&l).copied() {
-                if !fua {
-                    return Err(bad_sector(l));
-                }
-                let seen = self.fua_seen.entry(l).or_insert(0);
-                *seen += 1;
-                if *seen < need {
-                    return Err(bad_sector(l));
-                }
-            }
-            // Direction-dependent tracking: reads only when approached from
-            // above (previous physical access was a higher LBA).
-            if self.dir_reverse_only.contains(&l) && prev.is_none_or(|p| p <= l) {
-                return Err(bad_sector(l));
-            }
-            // Boundary sector: reads only when the preceding sector was the
-            // previous physical access (servo primed).
-            if self.prime_only.contains(&l) && prev != l.checked_sub(1) {
-                return Err(bad_sector(l));
-            }
+        for l in lba..end {
+            self.read_one(l, prev, fua)?;
         }
-        let bytes = count as usize * SECTOR as usize;
-        for (i, b) in buf[..bytes].iter_mut().enumerate() {
-            *b = (lba as usize + i / SECTOR as usize) as u8;
-        }
+        let bytes = (usize::from(count) - usize::from(self.short)) * SECTOR as usize;
+        buf[..bytes].fill(7);
         Ok(bytes)
     }
 
@@ -163,1231 +142,594 @@ impl SectorSource for FakeDisc {
     }
 }
 
-/// The ordinary recoverable bad-sector error (CHECK CONDITION, no sense) the
-/// conditional failure modes return when their precondition isn't met.
+/// An ordinary bad sector: CHECK CONDITION, no sense.
 fn bad_sector(l: u32) -> Error {
     Error::DiscRead {
-        sector: l as u64,
+        sector: l.into(),
         status: Some(0x02),
         sense: None,
     }
 }
 
-/// Records every recovered span so a test can assert which sectors came back.
+/// Every recovered span, in sectors.
 #[derive(Default)]
-struct RecordSink {
-    got: HashMap<u64, usize>, // pos -> bytes
-}
+struct RecordSink(BTreeMap<u64, u64>);
+
 impl RecoverySink for RecordSink {
     fn recovered(&mut self, pos: u64, buf: &[u8]) -> Result<()> {
-        self.got.insert(pos, buf.len());
+        self.0.insert(pos / SECTOR, buf.len() as u64 / SECTOR);
         Ok(())
     }
 }
 
-/// A fake clock plus a disc sharing its timeline.
-struct Harness {
-    clock_nanos: Arc<AtomicU64>,
-    reads: Arc<AtomicU64>,
-    base: Instant,
+/// A disc, what handlers recovered from it, and the sectors still bad. What the pass carries
+/// from one section to the next (the wedge streak, the spindle speed) is carried here too.
+struct Rig<S = RecordSink> {
+    disc: FakeDisc,
+    sink: S,
+    bad: SubRanges,
+    wedge_streak: u32,
+    cur_speed: u16,
+    fatal: Option<Error>,
 }
 
-impl Harness {
-    fn build(dead: &[u32], transport_at: Option<u32>, per_read: Duration) -> (Self, FakeDisc) {
-        let clock_nanos = Arc::new(AtomicU64::new(0));
-        let reads = Arc::new(AtomicU64::new(0));
-        let disc = FakeDisc {
-            dead: dead.iter().copied().collect(),
-            wedge: HashSet::new(),
-            transport_at,
-            clock_nanos: clock_nanos.clone(),
-            per_read,
-            reads: reads.clone(),
+fn section(first: u64, sectors: u64) -> SubRanges {
+    SubRanges::from_section(first * SECTOR, sectors * SECTOR)
+}
+
+/// A clean disc with `sectors` bad ones from `first` on, 1 ms a read.
+fn rig(first: u64, sectors: u64) -> Rig {
+    rig_into(RecordSink::default(), section(first, sectors))
+}
+
+fn rig_into<S: RecoverySink>(sink: S, bad: SubRanges) -> Rig<S> {
+    Rig {
+        disc: FakeDisc {
             speed: SPEED_MAX_KBS,
-            slow_only: HashSet::new(),
-            fua_need: HashMap::new(),
-            fua_seen: HashMap::new(),
-            dir_reverse_only: HashSet::new(),
-            prime_only: HashSet::new(),
-            last_lba: None,
-            capacity: 0,
-            past_end: Arc::new(AtomicU64::new(0)),
-            modes: Vec::new(),
-            speed_sets: Vec::new(),
+            per_read: MS,
+            ..Default::default()
+        },
+        sink,
+        bad,
+        wedge_streak: 0,
+        cur_speed: SPEED_MAX_KBS,
+        fatal: None,
+    }
+}
+
+fn ctx_over<'a>(
+    reader: &'a mut dyn PatchReader,
+    sink: &'a mut dyn RecoverySink,
+    now: &'a dyn Fn() -> Instant,
+) -> HandlerCtx<'a> {
+    HandlerCtx {
+        reader,
+        sink,
+        now,
+        halt: None,
+        tick: None,
+        unproductive: 0,
+        fatal: None,
+        wedge_streak: 0,
+        cur_speed: SPEED_MAX_KBS,
+        witness: None,
+    }
+}
+
+impl<S: RecoverySink> Rig<S> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut HandlerCtx<'_>, &mut SubRanges) -> T) -> T {
+        let (clock, base) = (self.disc.clock_nanos.clone(), Instant::now());
+        let now = move || base + Duration::from_nanos(clock.load(Ordering::Relaxed));
+        let halt = self.disc.halt.clone();
+        let mut ctx = HandlerCtx {
+            halt: Some(&halt),
+            wedge_streak: self.wedge_streak,
+            cur_speed: self.cur_speed,
+            ..ctx_over(&mut self.disc, &mut self.sink, &now)
         };
-        (
-            Harness {
-                clock_nanos,
-                reads,
-                base: Instant::now(),
-            },
-            disc,
-        )
+        let out = f(&mut ctx, &mut self.bad);
+        self.wedge_streak = ctx.wedge_streak;
+        self.cur_speed = ctx.cur_speed;
+        self.fatal = ctx.fatal.take();
+        out
     }
 
-    fn now_fn(&self) -> impl Fn() -> Instant {
-        let c = self.clock_nanos.clone();
-        let base = self.base;
-        move || base + Duration::from_nanos(c.load(Ordering::Relaxed))
+    fn run_for(&mut self, budget: Duration, mut h: Box<dyn SectionHandler>) -> HandlerOutcome {
+        self.with(|ctx, bad| {
+            let deadline = (ctx.now)() + budget;
+            h.recover(ctx, bad, deadline)
+        })
     }
 
-    fn read_count(&self) -> u64 {
-        self.reads.load(Ordering::Relaxed)
+    fn run(&mut self, handler: Box<dyn SectionHandler>) -> HandlerOutcome {
+        self.run_for(Duration::from_secs(3600), handler)
+    }
+
+    /// The handlers one after the other, as a pass runs them.
+    fn chain<const N: usize>(&mut self, h: [Box<dyn SectionHandler>; N]) -> HandlerOutcome {
+        self.with(|ctx, bad| {
+            let (now, mut scores) = (ctx.now, HandlerScoreboard::default());
+            let deadline = |_: &SubRanges| now() + Duration::from_secs(3600);
+            run_handlers(ctx, &mut Vec::from(h), bad, &mut scores, deadline)
+        })
+    }
+
+    /// One read of `count` sectors into the sink.
+    fn read(&mut self, pos: u64, count: u16) -> ReadHit {
+        let mut buf = [0u8; 2 * SECTOR as usize];
+        self.with(|ctx, _| read_span(ctx, &mut buf, pos, count, ReadParams::fast()))
+    }
+
+    /// The sectors still bad, as `(first, count)`.
+    fn left(&self) -> Vec<(u64, u64)> {
+        let ranges = self.bad.ranges().iter();
+        ranges.map(|&(p, l)| (p / SECTOR, l / SECTOR)).collect()
     }
 }
 
-/// Build a ctx over `disc` with the fake clock — the common per-test setup.
-macro_rules! ctx {
-    ($disc:expr, $sink:expr, $now:expr) => {
-        HandlerCtx {
-            reader: &mut $disc,
-            sink: &mut $sink,
-            now: &$now,
-            halt: None,
-            tick: None,
-            unproductive: 0,
-            fatal: None,
-            wedge_streak: 0,
-            cur_speed: SPEED_MAX_KBS,
-            witness: None,
-        }
+impl Rig {
+    /// The recovered spans, as `(first, count)`.
+    fn got(&self) -> Vec<(u64, u64)> {
+        self.sink.0.iter().map(|(&p, &l)| (p, l)).collect()
+    }
+}
+
+fn forward(params: ReadParams) -> Box<dyn SectionHandler> {
+    let direction = Direction::Forward;
+    Box::new(Linear { direction, params })
+}
+
+fn reverse(params: ReadParams) -> Box<dyn SectionHandler> {
+    let direction = Direction::Reverse;
+    Box::new(Linear { direction, params })
+}
+
+fn bisect(params: ReadParams) -> Box<dyn SectionHandler> {
+    Box::new(Bisect { params })
+}
+
+fn oscillate(params: ReadParams) -> Box<dyn SectionHandler> {
+    Box::new(Oscillate { params })
+}
+
+fn cache_prime(params: ReadParams) -> Box<dyn SectionHandler> {
+    Box::new(CachePrime { params })
+}
+
+fn speed_sweep(params: ReadParams) -> Box<dyn SectionHandler> {
+    Box::new(SpeedSweep { params })
+}
+
+fn jump(params: ReadParams) -> Box<dyn SectionHandler> {
+    Box::new(Jump { params })
+}
+
+fn fast() -> ReadParams {
+    ReadParams::fast()
+}
+
+fn deep() -> ReadParams {
+    ReadParams::deep()
+}
+
+fn deep_at(speed: SpeedPref, fua: bool) -> ReadParams {
+    ReadParams {
+        speed,
+        fua,
+        timeout: TimeoutPref::Deep,
+    }
+}
+
+// ── One read ──
+
+// A Good answer with no read behind it would count as a recovery, in a release build too.
+#[test]
+fn read_span_refuses_an_empty_or_unaligned_span_as_a_failed_read() {
+    for (case, pos, count) in [("empty", 0, 0), ("unaligned", 1024, 1)] {
+        let mut rig = rig(0, 4);
+        assert!(matches!(rig.read(pos, count), ReadHit::Bad), "{case}");
+        assert!(rig.got().is_empty(), "{case}");
+        assert_eq!(rig.disc.reads, 0, "{case}: refused before any read");
+    }
+}
+
+#[test]
+fn a_span_is_handed_to_the_sink_only_when_committed_and_whole() {
+    for (short, commit, got) in [
+        (false, false, vec![]),
+        (false, true, vec![(0, 2)]),
+        (true, false, vec![]),
+        (true, true, vec![]),
+    ] {
+        let mut rig = rig(0, 4);
+        rig.disc.short = short;
+        let mut buf = [0u8; 2 * SECTOR as usize];
+        let hit = rig.with(|ctx, _| read_span_as(ctx, &mut buf, 0, 2, fast(), commit));
+        assert_eq!(matches!(hit, ReadHit::Good), !short, "commit={commit}");
+        assert_eq!(rig.got(), got, "short={short} commit={commit}");
+    }
+}
+
+// Fast scouts ask for the short timeout, deep reads for the ECC budget, and
+// FUA reaches the drive only when the params ask for it.
+#[test]
+fn read_params_reach_the_drive_as_recovery_and_fua_flags() {
+    let fua_fast = ReadParams {
+        fua: true,
+        ..fast()
     };
-}
-
-fn lba(pos: u64) -> u32 {
-    (pos / SECTOR) as u32
-}
-
-// read_span must refuse an empty (count == 0) span as a FAILED read in EVERY build, not
-// just debug (pins a real Good-path-with-no-read bug).
-#[test]
-fn read_span_refuses_an_empty_span_as_a_failed_read() {
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut buf = [0u8; SECTOR as usize];
-    let hit = read_span(&mut ctx, &mut buf, 0, 0, ReadParams::fast());
-    assert!(
-        matches!(hit, ReadHit::Bad),
-        "an empty span must be classified as a failed read"
-    );
-    assert!(
-        sink.got.is_empty(),
-        "an empty span must NEVER be recorded as recovered"
-    );
-    assert_eq!(
-        h.read_count(),
-        0,
-        "the guard must fire before any read is issued"
-    );
-}
-
-#[test]
-fn chain_recovers_readable_in_a_dead_batch_leaving_only_dead() {
-    // Section [0, 10 sectors). Dead: sectors 3 and 7. Linear reads it as one
-    // failing batch and leaves it whole (no per-sector grind). Bisect then
-    // probes/expands, salvaging the 8 readable sectors and leaving only 3, 7.
-    let dead = [3u32, 7u32];
-    let (h, disc) = Harness::build(&dead, None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 10 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(10);
-    // Linear leaves the failed 10-sector batch whole.
-    Linear {
-        direction: Direction::Forward,
-        params: ReadParams::deep(),
+    for (params, mode) in [
+        (fast(), (false, false)),
+        (deep(), (true, false)),
+        (fua_fast, (false, true)),
+    ] {
+        let mut rig = rig(0, 1);
+        assert_eq!(rig.run(forward(params)), HandlerOutcome::Complete);
+        assert_eq!(rig.disc.modes, [mode]);
     }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(
-        bad.total_len(),
-        10 * SECTOR,
-        "linear leaves the dead batch whole"
-    );
-    // Bisect salvages the readable sectors around the dead ones.
-    ctx.unproductive = 0;
-    let out = Bisect {
-        params: ReadParams::fast(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
+}
+
+// run_handlers restores max speed after a min-speed handler, and read_span
+// programs the spindle only when the wanted speed changes (not per read).
+#[test]
+fn spindle_speed_is_set_on_change_and_restored_after_a_handler() {
+    let mut rig = rig(0, 96);
+    rig.disc.dead = (0..96).collect();
+    let out = rig.chain([forward(deep_at(SpeedPref::Min, false)), forward(fast())]);
     assert_eq!(out, HandlerOutcome::Remaining);
-    // Exactly the two dead sectors remain.
-    assert_eq!(bad.total_len(), 2 * SECTOR);
-    for &(p, l) in bad.ranges() {
-        assert_eq!(l, SECTOR);
-        assert!(
-            lba(p) == 3 || lba(p) == 7,
-            "unexpected bad sector {}",
-            lba(p)
-        );
-    }
+    assert_eq!(rig.cur_speed, SPEED_MAX_KBS);
+    assert_eq!(rig.disc.reads, 6, "three batches per handler");
+    assert_eq!(
+        rig.disc.speed_sets,
+        [SPEED_MIN_KBS, SPEED_MAX_KBS],
+        "one SET CD SPEED for three min-speed reads, one restore after"
+    );
 }
 
+#[test]
+fn timed_out_ignores_the_stall_streak_and_follows_the_deadline() {
+    rig(0, 1).with(|ctx, _| {
+        ctx.unproductive = UNPRODUCTIVE_YIELD;
+        let t0 = (ctx.now)();
+        assert!(ctx.past(t0 + Duration::from_secs(1)), "honours the streak");
+        assert!(ctx.timed_out(t0), "at the deadline");
+        assert!(!ctx.timed_out(t0 + Duration::from_secs(1)), "before it");
+    });
+}
+
+#[test]
+fn helpers_without_units_step_as_before() {
+    rig(0, 1).with(|ctx, _| {
+        assert_eq!(ctx.block_end(0, 32 * SECTOR, 100 * SECTOR), 32 * SECTOR);
+        assert_eq!(ctx.block_start(100 * SECTOR, 32 * SECTOR, 0), 68 * SECTOR);
+        let p = 40 * SECTOR;
+        assert_eq!((ctx.unit_start(p), ctx.unit_end(p)), (p, p + SECTOR));
+    });
+}
+
+// ── What each handler recovers ──
+
+// THE bug: a dead front must not keep forward linear from the readable tail.
 #[test]
 fn linear_forward_front_dead_still_reaches_readable_tail() {
-    // THE bug: front dead, tail readable. Section [0, 40 sectors). First 32
-    // (one whole batch) are dead; the tail 8 are readable. Forward linear
-    // must recover the tail — it does not hang at the front.
-    let dead: Vec<u32> = (0..32).collect();
-    let (h, disc) = Harness::build(&dead, None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 40 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(10);
-    let mut lin = Linear {
-        direction: Direction::Forward,
-        params: ReadParams::deep(),
-    };
-    let out = lin.recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    // The 32 dead front sectors remain; the 8-sector readable tail is
-    // recovered as one clean batch (one sink span covering 8 sectors).
-    assert_eq!(bad.total_len(), 32 * SECTOR);
-    assert_eq!(sink.got.len(), 1, "tail is one clean 8-sector batch");
-    assert_eq!(
-        sink.got.get(&(32 * SECTOR)).copied(),
-        Some(8 * SECTOR as usize),
-        "tail batch not recovered"
-    );
+    let mut rig = rig(0, 40);
+    rig.disc.dead = (0..32).collect();
+    assert_eq!(rig.run(forward(deep())), HandlerOutcome::Remaining);
+    assert_eq!(rig.left(), [(0, 32)], "the dead batch stays");
+    assert_eq!(rig.got(), [(32, 8)], "the tail comes back as one batch");
 }
 
-#[test]
-fn linear_honors_deadline_and_returns_promptly() {
-    // 1000 clean sectors, but each read costs 1 s and the budget is 3 s. The
-    // handler must stop after ~3 reads, NOT drain all 1000 — proving bounded
-    // wall-clock even on a huge range.
-    let (h, disc) = Harness::build(&[], None, Duration::from_secs(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 1000 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(3);
-    let mut lin = Linear {
-        direction: Direction::Forward,
-        params: ReadParams::fast(),
-    };
-    let out = lin.recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    // Batch=32 clean sectors per read: a handful of reads at most, not 1000.
-    assert!(
-        h.read_count() <= 5,
-        "ran {} reads, expected <=5",
-        h.read_count()
-    );
-    assert!(bad.total_len() > 0, "should not have drained the range");
-}
-
-#[test]
-fn bisect_finds_good_middle_in_mostly_dead_range() {
-    // 9 sectors, only the middle (sector 4) readable. Bisect probes the
-    // middle first, recovers it, and the recursive halves' middles are dead.
-    let dead: Vec<u32> = (0..9).filter(|&l| l != 4).collect();
-    let (h, disc) = Harness::build(&dead, None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 9 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(10);
-    let mut bis = Bisect {
-        params: ReadParams::fast(),
-    };
-    let out = bis.recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    assert!(
-        sink.got.contains_key(&(4 * SECTOR)),
-        "good middle not found"
-    );
-    assert_eq!(
-        bad.total_len(),
-        8 * SECTOR,
-        "only the middle should recover"
-    );
-}
-
-// Pins Linear's DIRECTION axis, which nothing else exercised.
+// Sector 40 is in the middle batch and reads only from above.
 #[test]
 fn linear_reverse_recovers_a_batch_forward_cannot_approach() {
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    // Sector 40 sits in the middle batch [32, 64) and reads only from above.
-    disc.dir_reverse_only = [40u32].into_iter().collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let section = 96 * SECTOR; // 3 batches of BATCH_SECTORS (32)
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-
-    // Forward: batches [0,32) and [64,96) read, [32,64) cannot — the head
-    // always arrives at sector 40 from below.
-    let mut bad = SubRanges::from_section(0, section);
-    let out = Linear {
-        direction: Direction::Forward,
-        params: ReadParams::deep(),
+    for (direction, out, left) in [
+        (
+            Direction::Forward,
+            HandlerOutcome::Remaining,
+            vec![(32, 32)],
+        ),
+        (Direction::Reverse, HandlerOutcome::Complete, vec![]),
+    ] {
+        let mut rig = rig(0, 96);
+        rig.disc.dir_reverse_only = [40].into();
+        let params = deep();
+        assert_eq!(rig.run(Box::new(Linear { direction, params })), out);
+        assert_eq!(rig.left(), left);
+        let middle = rig.got().contains(&(32, 32));
+        assert_eq!(middle, left.is_empty(), "the batch comes back whole");
     }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining, "forward cannot finish");
-    assert_eq!(
-        bad.total_len(),
-        32 * SECTOR,
-        "exactly the middle batch must be left behind"
-    );
-    assert_eq!(bad.ranges()[0].0, 32 * SECTOR, "and it is that batch");
+}
 
-    // Reverse: the walk reaches [32,64) having just read [64,96), so the
-    // head comes from above and the batch reads.
-    let mut bad = SubRanges::from_section(0, section);
-    let out = Linear {
-        direction: Direction::Reverse,
-        params: ReadParams::deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(
-        out,
-        HandlerOutcome::Complete,
-        "reverse approaches from above and must clear the section"
-    );
-    assert!(bad.is_empty());
-    assert_eq!(
-        sink.got.get(&(32 * SECTOR)).copied(),
-        Some(32 * SECTOR as usize),
-        "the middle batch was handed to the sink whole"
-    );
+// At 1 s a read and 3 s in all, a handler stops after some three batches of 1000 sectors.
+#[test]
+fn linear_honors_deadline_and_returns_promptly() {
+    let mut rig = rig(0, 1000);
+    rig.disc.per_read = Duration::from_secs(1);
+    let out = rig.run_for(Duration::from_secs(3), forward(fast()));
+    assert_eq!(out, HandlerOutcome::Remaining);
+    assert!(rig.disc.reads <= 5, "{} reads", rig.disc.reads);
+    assert!(!rig.bad.is_empty(), "should not have drained the range");
 }
 
 #[test]
-fn coordinator_drains_the_readable_set_through_the_chain() {
-    // Two dead sectors at opposite ends of a section shorter than one batch, so
-    // both Linear arms fail and Bisect recovers everything. Tests the
-    // coordinator (handler-after-handler drain), not the direction axis.
-    let dead = [0u32, 15u32]; // ends of a 16-sector section
-    let (h, disc) = Harness::build(&dead, None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 16 * SECTOR);
-    let mut handlers: Vec<Box<dyn SectionHandler>> = vec![
-        Box::new(Linear {
-            direction: Direction::Reverse,
-            params: ReadParams::deep(),
-        }),
-        Box::new(Linear {
-            direction: Direction::Forward,
-            params: ReadParams::deep(),
-        }),
-        Box::new(Bisect {
-            params: ReadParams::fast(),
-        }),
-    ];
-    let deadline_base = (ctx.now)();
-    let mut scoreboard = HandlerScoreboard::default();
-    let out = run_handlers(&mut ctx, &mut handlers, &mut bad, &mut scoreboard, |_| {
-        deadline_base + Duration::from_secs(30)
-    });
-    assert_eq!(out, HandlerOutcome::Remaining);
-    // 14 readable sectors recovered, only the two dead ends remain.
-    assert_eq!(bad.total_len(), 2 * SECTOR);
-    for &(p, _) in bad.ranges() {
-        assert!(lba(p) == 0 || lba(p) == 15);
+fn bisect_leaves_only_the_dead_sectors() {
+    for (case, sectors, dead, reads) in [
+        ("a good middle", 9, vec![0, 1, 2, 3, 5, 6, 7, 8], None),
+        ("both halves around a dead middle", 9, vec![4], None),
+        (
+            "left of a dead edge found going backward",
+            21,
+            vec![5],
+            None,
+        ),
+        ("two in one batch", 10, vec![3, 7], None),
+        // A good halved read must not go back to a full batch while the bad sector is still
+        // ahead: that re-reads the sector just located, once per success.
+        (
+            "an edge it located is not read again",
+            128,
+            vec![96],
+            Some(26),
+        ),
+    ] {
+        let mut rig = rig(0, sectors);
+        rig.disc.dead = dead.iter().copied().collect();
+        assert_eq!(rig.run(bisect(fast())), HandlerOutcome::Remaining, "{case}");
+        let left = rig.left();
+        let left = left.iter().flat_map(|&(p, n)| p as u32..(p + n) as u32);
+        assert_eq!(left.collect::<Vec<_>>(), dead, "{case}");
+        let n = rig.disc.reads;
+        assert!(reads.is_none_or(|reads| reads == n), "{case}: {n} reads");
     }
+}
+
+// The walk grows back to full batches once it is past the failed span.
+#[test]
+fn bisect_returns_to_full_batches_past_a_marginal_sector() {
+    let mut rig = rig(0, 1000);
+    rig.disc.fua_need = [(501, 6)].into();
+    let params = ReadParams {
+        fua: true,
+        ..fast()
+    };
+    rig.run(bisect(params));
+    assert!(rig.bad.is_empty());
+    assert!(rig.disc.reads <= 45, "{} reads", rig.disc.reads);
+}
+
+// Each technique against the one sector only it can read: the handlers before it leave it bad.
+#[test]
+fn each_technique_recovers_the_sector_the_others_miss() {
+    use SpeedPref::{Max, Min};
+    type Case = (
+        &'static str,
+        fn(&mut FakeDisc),
+        Vec<Box<dyn SectionHandler>>,
+        Box<dyn SectionHandler>,
+        u64,
+    );
+    let cases: [Case; 6] = [
+        (
+            "min-speed Linear",
+            |d| d.slow_only = [13].into(),
+            vec![forward(deep())],
+            forward(deep_at(Min, false)),
+            1,
+        ),
+        (
+            "SpeedSweep, max then min",
+            |d| d.slow_only = [13].into(),
+            vec![forward(deep())],
+            speed_sweep(deep()),
+            2,
+        ),
+        // A cached miss does not even count as a physical attempt.
+        (
+            "the second FUA read",
+            |d| d.fua_need = [(13, 2)].into(),
+            vec![
+                forward(deep()),
+                forward(deep()),
+                forward(deep_at(Max, true)),
+            ],
+            reverse(deep_at(Max, true)),
+            1,
+        ),
+        (
+            "min speed and FUA",
+            |d| {
+                d.slow_only = [13].into();
+                d.fua_need = [(13, 1)].into();
+            },
+            vec![forward(deep_at(Max, true)), forward(deep_at(Min, false))],
+            forward(deep_at(Min, true)),
+            1,
+        ),
+        (
+            "Oscillate, from above",
+            |d| d.dir_reverse_only = [13].into(),
+            vec![forward(deep())],
+            oscillate(deep()),
+            4,
+        ),
+        (
+            "CachePrime, after the sector before",
+            |d| d.prime_only = [13].into(),
+            vec![forward(deep())],
+            cache_prime(deep()),
+            2,
+        ),
+    ];
+    for (case, set_up, misses, lands, reads) in cases {
+        let mut rig = rig(13, 1);
+        set_up(&mut rig.disc);
+        for handler in misses {
+            let name = handler.name();
+            let out = rig.run(handler);
+            assert_eq!(out, HandlerOutcome::Remaining, "{case}: {name}");
+            assert_eq!(rig.left(), [(13, 1)], "{case}: {name}");
+        }
+        rig.disc.reads = 0;
+        assert_eq!(rig.run(lands), HandlerOutcome::Complete, "{case}");
+        assert!(rig.bad.is_empty(), "{case}");
+        // A sector read only to warm up, outside the bad set, is never written.
+        assert_eq!(rig.got(), [(13, 1)], "{case}");
+        assert_eq!(rig.disc.reads, reads, "{case}");
+    }
+}
+
+// Jump: after JUMP_AFTER_FAILS dead batches it skips to the middle of what is
+// left, recovers the readable tail, and leaves the skipped span bad.
+#[test]
+fn jump_skips_half_the_remainder_and_recovers_the_tail() {
+    let mut rig = rig(0, 200);
+    rig.disc.dead = (0..64).collect();
+    assert_eq!(rig.run(jump(fast())), HandlerOutcome::Remaining);
+    // Dead [0,32) and [32,64), then a jump by half of the 168 sectors left from 32.
+    assert_eq!(rig.disc.reads, 5);
+    assert_eq!(rig.left(), [(0, 116)], "skipped span stays bad");
+    assert_eq!(rig.got(), [(116, 32), (148, 32), (180, 20)]);
+}
+
+#[test]
+fn cache_prime_reads_an_island_in_whole_batches_inside_the_island() {
+    for (island, reads) in [(4, 1), (BATCH_SECTORS + 10, 2)] {
+        let mut rig = rig(0, island);
+        rig.disc.capacity = island as u32;
+        assert_eq!(rig.run(cache_prime(fast())), HandlerOutcome::Complete);
+        assert_eq!(rig.disc.past_end, 0, "{island} sectors");
+        assert_eq!(rig.disc.reads, reads, "{island} sectors");
+    }
+}
+
+// A sector already handed to the sink must never be left in the residual bad set: the final
+// tier would record NonTrimmed over bytes that were read.
+#[test]
+fn oscillate_never_leaves_a_sector_it_recovered_in_the_bad_set() {
+    // The prime above sector 1 is sector 2. The budget ends with the four reads of sector 1
+    // (below, target, above, target), before sector 2 is read on its own account.
+    let mut rig = rig(1, 2);
+    rig.disc.dead = [1].into();
+    rig.disc.per_read = Duration::from_secs(1);
+    let out = rig.run_for(Duration::from_secs(4), oscillate(deep()));
+    assert_eq!(out, HandlerOutcome::Remaining);
+    assert_eq!(rig.got(), [(2, 1)], "the prime recovered sector 2");
+    assert_eq!(rig.left(), [(1, 1)]);
+}
+
+// Sector 6 comes back as the prime above the dead sector 5: it is not read again.
+#[test]
+fn oscillate_does_not_reread_a_sector_its_prime_recovered() {
+    let mut rig = rig(5, 3);
+    rig.disc.dead = [5].into();
+    assert_eq!(rig.run(oscillate(fast())), HandlerOutcome::Remaining);
+    assert_eq!(rig.left(), [(5, 1)]);
+    assert_eq!(rig.got(), [(6, 1), (7, 1)]);
+    // 4, 5, 6, 5 for the dead sector, then 6 and 7 for the last one.
+    assert_eq!(rig.disc.reads, 6);
+}
+
+// Nothing is above the last sector: a prime there comes back ILLEGAL REQUEST and feeds the
+// wedge detector.
+#[test]
+fn oscillate_does_not_prime_past_the_end_of_the_disc() {
+    let mut rig = rig(19, 1);
+    rig.disc.capacity = 20;
+    rig.disc.dead = [19].into();
+    assert_eq!(rig.run(oscillate(deep())), HandlerOutcome::Remaining);
+    assert_eq!(rig.disc.past_end, 0);
+}
+
+#[test]
+fn prime_above_is_in_range_treats_an_unknown_capacity_as_no_bound() {
+    for (sector, capacity, in_range) in [(19, 0, true), (18, 20, true), (19, 20, false)] {
+        let got = prime_above_is_in_range(sector * SECTOR, capacity);
+        assert_eq!(got, in_range, "{sector} of {capacity}");
+    }
+}
+
+#[test]
+fn handler_names_carry_their_kind_and_read_params() {
+    let p = fast();
+    assert_eq!(jump(p).name(), format!("jump:{}", p.tag()));
+    assert_eq!(speed_sweep(p).name(), "speedsweep:maxmin:fast");
+    assert_eq!(cache_prime(p).name(), format!("cacheprime:{}", p.tag()));
+}
+
+// ── The chain ──
+
+// Linear leaves a failing batch whole (no per-sector grind); Bisect after it takes what reads.
+#[test]
+fn chain_recovers_readable_in_a_dead_batch_leaving_only_dead() {
+    let mut rig = rig(0, 16);
+    rig.disc.dead = [0, 15].into();
+    for linear in [reverse(deep()), forward(deep())] {
+        rig.run(linear);
+        assert_eq!(rig.left(), [(0, 16)], "linear leaves the batch whole");
+    }
+    let out = rig.chain([reverse(deep()), forward(deep()), bisect(fast())]);
+    assert_eq!(out, HandlerOutcome::Remaining);
+    assert_eq!(rig.left(), [(0, 1), (15, 1)]);
 }
 
 #[test]
 fn coordinator_completes_when_no_dead_sectors() {
-    // A clean section drains to Complete on the first handler.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 64 * SECTOR);
-    let mut handlers: Vec<Box<dyn SectionHandler>> = vec![Box::new(Linear {
-        direction: Direction::Forward,
-        params: ReadParams::fast(),
-    })];
-    let base = (ctx.now)();
-    let mut scoreboard = HandlerScoreboard::default();
-    let out = run_handlers(&mut ctx, &mut handlers, &mut bad, &mut scoreboard, |_| {
-        base + Duration::from_secs(30)
-    });
-    assert_eq!(out, HandlerOutcome::Complete);
-    assert!(bad.is_empty());
+    let mut rig = rig(0, 64);
+    assert_eq!(rig.chain([forward(fast())]), HandlerOutcome::Complete);
+    assert!(rig.bad.is_empty());
 }
 
+// The caller un-wedges the drive.
 #[test]
 fn transport_fault_short_circuits() {
-    // A transport fault mid-range returns TransportFault immediately so the
-    // caller can un-wedge the drive.
-    let (h, disc) = Harness::build(&[], Some(5), Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    // One 8-sector batch (shorter than BATCH_SECTORS) that contains the transport LBA.
-    let mut bad = SubRanges::from_section(0, 8 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(10);
-    let mut lin = Linear {
-        direction: Direction::Forward,
-        params: ReadParams::fast(),
-    };
-    let out = lin.recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::TransportFault);
-}
-
-#[test]
-fn wedged_drive_aborts_fast_instead_of_grinding() {
-    // Regression for the 2026-07-01 incident: a fast-fail wedge was classified
-    // as ordinary bad sectors, grinding a dead drive for 28 min. A wholly-wedged
-    // 1000-sector section must now bail after ~WEDGE_ABORT_STREAK reads.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    disc.wedge = (0..1000u32).collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 1000 * SECTOR);
-    // The full tier-0 chain: the wedge streak persists across handlers (only
-    // `unproductive` resets per handler), so it reaches the abort threshold
-    // even though each handler yields early on the dead streak.
-    let mut handlers: Vec<Box<dyn SectionHandler>> = vec![
-        Box::new(Bisect {
-            params: ReadParams::fast(),
-        }),
-        Box::new(Jump {
-            params: ReadParams::fast(),
-        }),
-        Box::new(Linear {
-            direction: Direction::Reverse,
-            params: ReadParams::fast(),
-        }),
-        Box::new(Linear {
-            direction: Direction::Forward,
-            params: ReadParams::fast(),
-        }),
-    ];
-    let mut scoreboard = HandlerScoreboard::default();
-    let out = run_handlers(&mut ctx, &mut handlers, &mut bad, &mut scoreboard, |_| {
-        (h.now_fn())() + Duration::from_secs(60)
-    });
-    assert_eq!(
-        out,
-        HandlerOutcome::TransportFault,
-        "a wholly-wedged section must escalate to TransportFault"
-    );
-    // The whole point: bailed after exactly the documented streak (16, derived
-    // from WEDGE_ABORT_STREAK), not after grinding all 1000 sectors. Used to
-    // read `< 100`, an arbitrary bound that stayed green even quartered.
-    assert_eq!(
-        h.read_count(),
-        16,
-        "wedge must abort on the 16th consecutive fast-fail — no sooner \
-             (that abandons a recoverable disc) and no later (that grinds a \
-             dead drive)"
-    );
-}
-
-#[test]
-fn slow_hardware_error_media_does_not_false_trip_wedge_abort() {
-    // A genuine uncorrectable sector reports a wedge-family sense but comes back
-    // slow (real ECC recovery), which must not count toward the abort. Each read
-    // costs 600ms (> WEDGE_FASTFAIL_MS), so it never escalates to TransportFault.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(600));
-    let mut disc = disc;
-    disc.wedge = (0..1000u32).collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 1000 * SECTOR);
-    let mut handlers: Vec<Box<dyn SectionHandler>> = vec![
-        Box::new(Bisect {
-            params: ReadParams::fast(),
-        }),
-        Box::new(Jump {
-            params: ReadParams::fast(),
-        }),
-        Box::new(Linear {
-            direction: Direction::Reverse,
-            params: ReadParams::fast(),
-        }),
-        Box::new(Linear {
-            direction: Direction::Forward,
-            params: ReadParams::fast(),
-        }),
-    ];
-    let mut scoreboard = HandlerScoreboard::default();
-    // Long per-handler deadline so the deadline (not the wedge) is never the
-    // reason a handler stops — we're isolating the wedge-escalation decision.
-    let out = run_handlers(&mut ctx, &mut handlers, &mut bad, &mut scoreboard, |_| {
-        (h.now_fn())() + Duration::from_secs(3600)
-    });
-    assert_ne!(
-        out,
-        HandlerOutcome::TransportFault,
-        "slow (ECC-recovery) Hardware-error reads must NOT trip the fast-fail wedge abort"
-    );
-    assert_eq!(
-        ctx.wedge_streak, 0,
-        "slow wedge-family reads must not accumulate the streak"
-    );
-}
-
-#[test]
-fn wedge_streak_persists_across_sections_for_tier1() {
-    // Tier 1 is only two handlers, so one section builds at most 8 streak (below
-    // WEDGE_ABORT_STREAK=16); caught only because wedge_streak persists across
-    // sections. Simulate PatchCtx by carrying it across run_handlers calls.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    disc.wedge = (0..4000u32).collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut carried = 0u32; // the pass-level wedge_streak
-    let mut caught_on: Option<usize> = None;
-    for section in 0..6usize {
-        let mut ctx = HandlerCtx {
-            reader: &mut disc,
-            sink: &mut sink,
-            now: &now,
-            halt: None,
-            tick: None,
-            unproductive: 0,
-            fatal: None,
-            wedge_streak: carried,
-            cur_speed: SPEED_MAX_KBS,
-            witness: None,
-        };
-        // Distinct 100-sector section per iteration, all within the wedge set.
-        let pos = (section as u64) * 100 * SECTOR;
-        let mut bad = SubRanges::from_section(pos, 100 * SECTOR);
-        // Tier-1 shape: two slow Linear handlers, nothing that reaches 16 alone.
-        let mut handlers: Vec<Box<dyn SectionHandler>> = vec![
-            Box::new(Linear {
-                direction: Direction::Reverse,
-                params: ReadParams::deep(),
-            }),
-            Box::new(Linear {
-                direction: Direction::Forward,
-                params: ReadParams::deep(),
-            }),
-        ];
-        let mut sb = HandlerScoreboard::default();
-        let out = run_handlers(&mut ctx, &mut handlers, &mut bad, &mut sb, |_| {
-            (h.now_fn())() + Duration::from_secs(60)
-        });
-        carried = ctx.wedge_streak;
-        if out == HandlerOutcome::TransportFault {
-            caught_on = Some(section);
-            break;
-        }
-    }
-    let caught = caught_on.expect("a two-handler tier must still catch the wedge");
-    assert!(
-        caught >= 1,
-        "one 2-handler section can't reach the streak alone; the wedge must be \
-             caught via cross-section accumulation, not on section 0 (caught on {caught})"
-    );
-}
-
-#[test]
-fn halt_token_returns_promptly() {
-    // Halt set before the call: the handler returns Halted on its first
-    // check, having done no reads.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let halt = AtomicBool::new(true);
-    let mut ctx = HandlerCtx {
-        reader: &mut disc,
-        sink: &mut sink,
-        now: &now,
-        halt: Some(&halt),
-        tick: None,
-        unproductive: 0,
-        fatal: None,
-        wedge_streak: 0,
-        cur_speed: SPEED_MAX_KBS,
-        witness: None,
-    };
-    let mut bad = SubRanges::from_section(0, 100 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(10);
-    let mut lin = Linear {
-        direction: Direction::Forward,
-        params: ReadParams::fast(),
-    };
-    let out = lin.recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Halted);
-    assert_eq!(h.read_count(), 0, "halt must precede any read");
-}
-
-/// A `SectorSource` wrapper that flips a shared halt flag right after the
-/// `after`-th underlying read completes — used to prove a handler observes
-/// `ctx.halted()` BETWEEN reads, not just once at the top of its loop.
-struct HaltAfterN<'a> {
-    inner: &'a mut FakeDisc,
-    halt: &'a AtomicBool,
-    after: u64,
-    seen: u64,
-}
-
-impl PatchReader for HaltAfterN<'_> {}
-
-impl SectorSource for HaltAfterN<'_> {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        self.read_sectors_fua(lba, count, buf, recovery, false)
-    }
-
-    fn capacity_sectors(&self) -> u32 {
-        self.inner.capacity_sectors()
-    }
-
-    fn read_sectors_fua(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-        fua: bool,
-    ) -> Result<usize> {
-        let r = self.inner.read_sectors_fua(lba, count, buf, recovery, fua);
-        self.seen += 1;
-        if self.seen == self.after {
-            self.halt.store(true, Ordering::Relaxed);
-        }
-        r
-    }
-
-    fn set_speed(&mut self, kbs: u16) {
-        self.inner.set_speed(kbs)
-    }
-}
-
-// Drives Oscillate::recover with the halt flag flipping after the flip_after-th read,
-// returns (outcome, total reads).
-fn oscillate_halt_after(flip_after: u64) -> (HandlerOutcome, u64) {
-    let dead = [5u32];
-    let (h, disc) = Harness::build(&dead, None, Duration::from_millis(1));
-    let mut disc = disc;
-    let halt = AtomicBool::new(false);
-    let mut wrapped = HaltAfterN {
-        inner: &mut disc,
-        halt: &halt,
-        after: flip_after,
-        seen: 0,
-    };
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = HandlerCtx {
-        reader: &mut wrapped,
-        sink: &mut sink,
-        now: &now,
-        halt: Some(&halt),
-        tick: None,
-        unproductive: 0,
-        fatal: None,
-        wedge_streak: 0,
-        cur_speed: SPEED_MAX_KBS,
-        witness: None,
-    };
-    let mut bad = SubRanges::from_section(5 * SECTOR, 2 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(10);
-    let mut osc = Oscillate {
-        params: ReadParams::fast(),
-    };
-    let out = osc.recover(&mut ctx, &mut bad, deadline);
-    (out, h.read_count())
-}
-
-#[test]
-fn oscillate_halts_promptly_after_prime_below() {
-    // Flag flips right after read 1 (prime-below lba4). A correct
-    // handler checks immediately after and returns Halted having issued
-    // NO further reads.
-    let (out, reads) = oscillate_halt_after(1);
-    assert_eq!(out, HandlerOutcome::Halted);
-    assert_eq!(
-        reads, 1,
-        "halt flipped after the prime-below read — the handler must \
-             check before the forward target read, not after it (got {reads} reads)"
-    );
-}
-
-#[test]
-fn oscillate_halts_promptly_after_forward_target() {
-    // Flag flips right after read 2 (forward target lba5, dead, so `recovered`
-    // stays false and reverse-into is entered). A correct handler checks
-    // immediately and returns Halted before the prime-above read.
-    let (out, reads) = oscillate_halt_after(2);
-    assert_eq!(out, HandlerOutcome::Halted);
-    assert_eq!(
-        reads, 2,
-        "halt flipped after the forward target read — the handler must \
-             check before the prime-above read, not after it (got {reads} reads)"
-    );
-}
-
-#[test]
-fn oscillate_halts_promptly_after_prime_above() {
-    // Flag flips right after read 3 (prime-above lba6). A correct
-    // handler checks immediately after and returns Halted before the
-    // final (reverse-into) target read.
-    let (out, reads) = oscillate_halt_after(3);
-    assert_eq!(out, HandlerOutcome::Halted);
-    assert_eq!(
-        reads, 3,
-        "halt flipped after the prime-above read — the handler must \
-             check before the reverse-into target read, not after it (got {reads} reads)"
-    );
-}
-
-// Drives SpeedSweep::recover with the halt flag flipping after the flip_after-th read,
-// returns (outcome, total reads).
-fn speed_sweep_halt_after(flip_after: u64) -> (HandlerOutcome, u64) {
-    let dead = [5u32];
-    let (h, disc) = Harness::build(&dead, None, Duration::from_millis(1));
-    let mut disc = disc;
-    let halt = AtomicBool::new(false);
-    let mut wrapped = HaltAfterN {
-        inner: &mut disc,
-        halt: &halt,
-        after: flip_after,
-        seen: 0,
-    };
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = HandlerCtx {
-        reader: &mut wrapped,
-        sink: &mut sink,
-        now: &now,
-        halt: Some(&halt),
-        tick: None,
-        unproductive: 0,
-        fatal: None,
-        wedge_streak: 0,
-        cur_speed: SPEED_MAX_KBS,
-        witness: None,
-    };
-    let mut bad = SubRanges::from_section(5 * SECTOR, 2 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(10);
-    let mut sweep = SpeedSweep {
-        params: ReadParams::fast(),
-    };
-    let out = sweep.recover(&mut ctx, &mut bad, deadline);
-    (out, h.read_count())
-}
-
-#[test]
-fn speed_sweep_halts_promptly_between_its_max_and_min_reads() {
-    // Flag flips right after read 1 (Max-speed read of dead lba 5). A correct
-    // handler checks immediately and returns Halted with no further reads — the
-    // Min-speed read is another whole deep-timeout read (up to a minute).
-    let (out, reads) = speed_sweep_halt_after(1);
-    assert_eq!(out, HandlerOutcome::Halted);
-    assert_eq!(
-        reads, 1,
-        "halt flipped after the max-speed read — the handler must check \
-             before dropping the spindle for the min-speed read, not after \
-             it (got {reads} reads)"
-    );
-}
-
-#[test]
-fn scorecard_decays_so_a_late_starter_overtakes_an_early_winner() {
-    // The whole point of the DECAYED rate: the residual hardens mid-pass, so
-    // leadership must hand off. A cumulative rate would freeze "early" in the
-    // lead forever; the EWMA re-prices continuously.
-    let mut sb = HandlerScoreboard::default();
-    let dt = Duration::from_secs(1);
-
-    // Round 1 — "early" cleans the easy bulk; "late" finds nothing yet.
-    sb.record("early", 1_000_000_000, dt);
-    sb.record("late", 0, dt);
-    assert!(
-        sb.rank("early") > sb.rank("late"),
-        "early must lead once it's the only one recovering"
-    );
-
-    // The bulk is gone. Now "early"'s technique no longer fits the hardened
-    // residual (barren attempts) while "late"'s specialist starts winning. By
-    // cumulative rate early still leads (1e9/13 s vs 12e6/13 s); decayed, it does not.
-    for _ in 0..12 {
-        sb.record("early", 0, dt);
-        sb.record("late", 1_000_000, dt);
-    }
-    assert!(
-        sb.rank("late") > sb.rank("early"),
-        "a handler that stops earning must LOSE its lead to a late starter \
-             (late={}, early={})",
-        sb.rank("late"),
-        sb.rank("early")
-    );
-
-    // Calibration invariants preserved: an untried handler still ranks top
-    // (one-shot calibration), and a handler attempted with no timed read
-    // (zero elapsed) ranks bottom rather than crowding out proven performers.
-    assert_eq!(sb.rank("never_tried"), u64::MAX, "untried → top");
-    sb.record("idle", 0, Duration::ZERO);
-    assert_eq!(sb.rank("idle"), 0, "attempted-but-zero-time → bottom");
-}
-
-fn min_deep() -> ReadParams {
-    ReadParams {
-        speed: SpeedPref::Min,
-        fua: false,
-        timeout: TimeoutPref::Deep,
-    }
-}
-
-#[test]
-fn min_speed_linear_recovers_a_min_speed_only_sector_that_max_linear_misses() {
-    // Sector 5 reads ONLY at min spindle speed (weak signal / servo drift):
-    // a max-speed deep Linear leaves it bad; Linear pinned to min speed
-    // recovers it. Single-sector residual so Linear reads it directly.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    disc.slow_only = [5u32].into_iter().collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(5 * SECTOR, SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-
-    // Max-speed deep Linear cannot read a min-only sector.
-    let out = Linear {
-        direction: Direction::Forward,
-        params: ReadParams::deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    assert_eq!(
-        bad.total_len(),
-        SECTOR,
-        "max-speed linear must leave it bad"
-    );
-
-    // Linear at min speed — recovers it.
-    let out = Linear {
-        direction: Direction::Forward,
-        params: min_deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Complete);
-    assert!(
-        bad.is_empty(),
-        "min-speed Linear must recover the min-only sector"
-    );
-    assert_eq!(sink.got.get(&(5 * SECTOR)).copied(), Some(SECTOR as usize));
-}
-
-#[test]
-fn speed_sweep_recovers_a_min_speed_only_sector() {
-    // SpeedSweep sweeps Max→Min per sector, so it reaches the min-only
-    // sector 7 that a max-only read never gets — proving the sweep actually
-    // drops the spindle when the fast read fails.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    disc.slow_only = [7u32].into_iter().collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(7 * SECTOR, SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-
-    let out = SpeedSweep {
-        params: ReadParams::deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Complete);
-    assert!(bad.is_empty(), "SpeedSweep must reach min and recover it");
-    assert_eq!(sink.got.get(&(7 * SECTOR)).copied(), Some(SECTOR as usize));
-    // It tried the fast (max) read first, then the min read — 2 reads.
-    assert_eq!(h.read_count(), 2, "swept max then min");
-}
-
-fn max_fua_deep() -> ReadParams {
-    ReadParams {
-        speed: SpeedPref::Max,
-        fua: true,
-        timeout: TimeoutPref::Deep,
-    }
-}
-
-#[test]
-fn fua_reads_recover_a_stochastic_sector_a_cached_read_keeps_missing() {
-    // Sector 9 lands only on its 2nd physical (FUA) read; a cached re-read
-    // never gets it. Linear fwd+rev + Bisect at FUA params: across
-    // its reads the sector gets enough physical attempts to land.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    disc.fua_need = [(9u32, 2u32)].into_iter().collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(9 * SECTOR, SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-
-    // Cached (non-FUA) reads keep missing — twice, and the sector stays bad
-    // (a cached miss never even counts as a physical attempt).
-    for _ in 0..2 {
-        let out = Linear {
-            direction: Direction::Forward,
-            params: ReadParams::deep(),
-        }
-        .recover(&mut ctx, &mut bad, deadline);
-        assert_eq!(out, HandlerOutcome::Remaining);
-        assert_eq!(bad.total_len(), SECTOR, "cached read must keep missing");
-    }
-
-    // FUA group: Linear fwd (FUA attempt 1) leaves it, Linear rev (FUA
-    // attempt 2) lands it.
-    let mut handlers: Vec<Box<dyn SectionHandler>> = vec![
-        Box::new(Linear {
-            direction: Direction::Forward,
-            params: max_fua_deep(),
-        }),
-        Box::new(Linear {
-            direction: Direction::Reverse,
-            params: max_fua_deep(),
-        }),
-        Box::new(Bisect {
-            params: max_fua_deep(),
-        }),
-    ];
-    let mut sb = HandlerScoreboard::default();
-    let out = run_handlers(&mut ctx, &mut handlers, &mut bad, &mut sb, |_| deadline);
-    assert_eq!(out, HandlerOutcome::Complete);
-    assert!(
-        bad.is_empty(),
-        "the FUA group must land the stochastic sector"
-    );
-    assert_eq!(sink.got.get(&(9 * SECTOR)).copied(), Some(SECTOR as usize));
-}
-
-#[test]
-fn min_speed_fua_linear_recovers_the_hardest_sector_needing_both() {
-    // Sector 11 is the hardest case: it reads ONLY at min speed AND ONLY on a
-    // physical (FUA) read. Neither lever alone works — Linear at
-    // {min, fua, deep} is the combination that recovers it.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    disc.slow_only = [11u32].into_iter().collect();
-    disc.fua_need = [(11u32, 1u32)].into_iter().collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(11 * SECTOR, SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-
-    // FUA but max speed → wrong speed, fails.
-    let out = Linear {
-        direction: Direction::Forward,
-        params: max_fua_deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    assert_eq!(
-        bad.total_len(),
-        SECTOR,
-        "max+fua must miss the min-only sector"
-    );
-
-    // Min speed but cached (no FUA) → no physical attempt, fails.
-    let out = Linear {
-        direction: Direction::Forward,
-        params: min_deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    assert_eq!(
-        bad.total_len(),
-        SECTOR,
-        "min+cached must miss the FUA-only sector"
-    );
-
-    // Both levers: min speed AND FUA → recovers.
-    let out = Linear {
-        direction: Direction::Forward,
-        params: ReadParams {
-            speed: SpeedPref::Min,
-            fua: true,
-            timeout: TimeoutPref::Deep,
-        },
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Complete);
-    assert!(
-        bad.is_empty(),
-        "min+fua Linear must recover the hardest sector"
-    );
-    assert_eq!(sink.got.get(&(11 * SECTOR)).copied(), Some(SECTOR as usize));
-}
-
-#[test]
-fn oscillate_recovers_a_direction_dependent_sector_forward_linear_misses() {
-    // Sector 13 reads ONLY when approached from ABOVE (reverse-into). A plain
-    // forward Linear (approaches from below) misses it; Oscillate's
-    // reverse-into pass recovers it.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    disc.dir_reverse_only = [13u32].into_iter().collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(13 * SECTOR, SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-
-    // Forward Linear approaches from below → misses the reverse-only sector.
-    let out = Linear {
-        direction: Direction::Forward,
-        params: ReadParams::deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    assert_eq!(bad.total_len(), SECTOR, "forward linear must miss it");
-
-    // Oscillate tries forward-into then reverse-into → the reverse-into pass
-    // approaches from above and lands it.
-    let out = Oscillate {
-        params: ReadParams::deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Complete);
-    assert!(
-        bad.is_empty(),
-        "Oscillate must recover the direction-dependent sector"
-    );
-    assert_eq!(sink.got.get(&(13 * SECTOR)).copied(), Some(SECTOR as usize));
-}
-
-// A sector already handed to the sink must never be left in the residual bad set
-// (Oscillate's prime reads, not just its target reads).
-#[test]
-fn oscillate_never_leaves_a_sector_it_recovered_in_the_bad_set() {
-    let (h, disc) = Harness::build(&[1u32], None, Duration::from_secs(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    // The residual is sectors 1 and 2 — a two-sector sub-range, so sector 1's
-    // prime-above target IS sector 2.
-    let mut bad = SubRanges::from_section(SECTOR, 2 * SECTOR);
-    // Four reads happen while processing sector 1 (prime below, target,
-    // prime above, target again) at 1 s each; the budget ends exactly there,
-    // so the loop yields before sector 2 is read on its own account.
-    let deadline = (ctx.now)() + Duration::from_secs(4);
-
-    let out = Oscillate {
-        params: ReadParams::deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-
-    // The fixture has to actually exercise the path, or the invariant below
-    // is vacuous: sector 2's bytes must have reached the sink via the prime.
-    assert_eq!(
-        sink.got.get(&(2 * SECTOR)).copied(),
-        Some(SECTOR as usize),
-        "fixture invalid: the prime-above read of sector 2 did not land"
-    );
-
-    // The invariant. Stated over every recovered span rather than over
-    // sector 2 alone, so the prime-below direction is covered too.
-    for &pos in sink.got.keys() {
-        let still_bad = bad
-            .ranges()
-            .iter()
-            .any(|&(p, l)| pos >= p && pos < p.saturating_add(l));
-        assert!(
-            !still_bad,
-            "sector at byte {pos} was recovered and handed to the sink, yet \
-                 is still in the residual bad set — the final tier will record \
-                 NonTrimmed over bytes we successfully read"
-        );
-    }
-}
-
-// Oscillate must not prime from past the end of the disc (reverse-into reads the sector
-// ABOVE the target).
-#[test]
-fn oscillate_does_not_prime_past_the_end_of_the_disc() {
-    const CAP: u32 = 20;
-    let (h, disc) = Harness::build(&[CAP - 1], None, Duration::from_millis(1));
-    let mut disc = disc;
-    disc.capacity = CAP;
-    let past_end = disc.past_end.clone();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    // The residual sector is the very last one on the disc.
-    let mut bad = SubRanges::from_section((CAP as u64 - 1) * SECTOR, SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-
-    let out = Oscillate {
-        params: ReadParams::deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-
-    assert_eq!(
-        out,
-        HandlerOutcome::Remaining,
-        "the sector is genuinely dead"
-    );
-    assert_eq!(
-        past_end.load(Ordering::Relaxed),
-        0,
-        "Oscillate asked the drive for a sector past the last LBA — that \
-             comes back ILLEGAL REQUEST and feeds the wedge detector"
-    );
-}
-
-// Pins prime_above_is_in_range at its three boundaries (named for the
-// helper — it is all this test drives).
-#[test]
-fn prime_above_is_in_range_treats_an_unknown_capacity_as_no_bound() {
-    assert!(
-        prime_above_is_in_range(19 * SECTOR, 0),
-        "an unknown capacity is not permission to invent a bound"
-    );
-    assert!(prime_above_is_in_range(18 * SECTOR, 20));
-    assert!(
-        !prime_above_is_in_range(19 * SECTOR, 20),
-        "the last sector of a 20-sector disc has nothing above it"
-    );
-}
-
-#[test]
-fn cache_prime_recovers_a_boundary_sector_that_needs_a_warm_channel() {
-    // Sector 15 reads only when the preceding sector was just read (servo
-    // primed) — a boundary the drive can't lock onto from a cold seek. Cold
-    // Linear misses it; CachePrime reads the preceding sector first, then lands it warm.
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    disc.prime_only = [15u32].into_iter().collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(15 * SECTOR, SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-
-    // Cold Linear read (never touches the preceding sector) → misses it.
-    let out = Linear {
-        direction: Direction::Forward,
-        params: ReadParams::deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    assert_eq!(
-        bad.total_len(),
-        SECTOR,
-        "cold linear must miss the boundary sector"
-    );
-
-    // CachePrime reads the preceding run first → warm channel → lands it.
-    let out = CachePrime {
-        params: ReadParams::deep(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Complete);
-    assert!(
-        bad.is_empty(),
-        "CachePrime must recover the primed boundary sector"
-    );
-    assert_eq!(sink.got.get(&(15 * SECTOR)).copied(), Some(SECTOR as usize));
-    assert!(
-        !sink.got.contains_key(&(14 * SECTOR)),
-        "a prime outside the bad set is never written"
-    );
-}
-
-/// A source whose every read fails with one fixed, non-read error.
-struct FailingSource(fn() -> Error);
-impl PatchReader for FailingSource {}
-
-impl SectorSource for FailingSource {
-    fn read_sectors(&mut self, _: u32, _: u16, _: &mut [u8], _: bool) -> Result<usize> {
-        Err((self.0)())
-    }
+    let mut rig = rig(0, 8);
+    rig.disc.refuse = Some((5, dead_bus));
+    assert_eq!(rig.run(forward(fast())), HandlerOutcome::TransportFault);
 }
 
 // A non-read error (here a key stop) ends the chain Fatal with the error kept,
 // never as a transport fault (which the pass reads as a dead bus to spin-cycle).
 #[test]
 fn a_non_read_error_ends_the_chain_fatal_not_as_a_transport_fault() {
-    let (h, _) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut src = FailingSource(|| Error::WholeDiscKeyMissing);
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(src, sink, now);
-    let mut bad = SubRanges::from_section(0, 64 * SECTOR);
-    let mut handlers: Vec<Box<dyn SectionHandler>> = vec![
-        Box::new(Linear {
-            direction: Direction::Forward,
-            params: ReadParams::fast(),
-        }),
-        Box::new(Bisect {
-            params: ReadParams::fast(),
-        }),
-    ];
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-    let mut sb = HandlerScoreboard::default();
-    let out = run_handlers(&mut ctx, &mut handlers, &mut bad, &mut sb, |_| deadline);
+    let mut rig = rig(0, 64);
+    rig.disc.refuse = Some((0, || Error::WholeDiscKeyMissing));
+    let out = rig.chain([forward(fast()), bisect(fast())]);
     assert_eq!(out, HandlerOutcome::Fatal);
-    assert!(
-        matches!(ctx.fatal, Some(Error::WholeDiscKeyMissing)),
-        "the error that ended the chain is kept for the caller: {:?}",
-        ctx.fatal
-    );
-    assert_eq!(bad.total_len(), 64 * SECTOR, "nothing claimed recovered");
+    let kept = matches!(rig.fatal, Some(Error::WholeDiscKeyMissing));
+    assert!(kept, "{:?}", rig.fatal);
+    assert_eq!(rig.left(), [(0, 64)], "nothing claimed recovered");
 }
 
 // A Stop landing mid-read comes back as `Error::Halted`: the read stays bad and the
 // halt check ends the chain Halted, never Fatal (which would fail a stopped pass).
 #[test]
 fn a_read_the_stop_interrupts_ends_the_chain_halted() {
-    struct HaltingSource(Arc<AtomicBool>);
-    impl PatchReader for HaltingSource {}
-    impl SectorSource for HaltingSource {
-        fn read_sectors(&mut self, _: u32, _: u16, _: &mut [u8], _: bool) -> Result<usize> {
-            self.0.store(true, Ordering::Relaxed);
-            Err(Error::Halted)
-        }
+    let mut rig = rig(0, 64);
+    rig.disc.halt_after = Some(1);
+    rig.disc.refuse = Some((0, || Error::Halted));
+    assert_eq!(rig.chain([forward(fast())]), HandlerOutcome::Halted);
+    assert!(rig.fatal.is_none(), "{:?}", rig.fatal);
+    assert_eq!(rig.left(), [(0, 64)], "nothing claimed recovered");
+}
+
+// A handler checks for a Stop between reads, not once per sector: each read may take a whole
+// deep timeout, up to a minute.
+#[test]
+fn a_stop_ends_a_handler_before_its_next_read() {
+    for (case, handler, after) in [
+        ("linear, before any read", forward(fast()), 0),
+        ("oscillate, after the prime below", oscillate(fast()), 1),
+        ("oscillate, after the forward target", oscillate(fast()), 2),
+        ("oscillate, after the prime above", oscillate(fast()), 3),
+        ("speed sweep, between max and min", speed_sweep(fast()), 1),
+    ] {
+        let mut rig = rig(5, 2);
+        rig.disc.dead = [5].into();
+        rig.disc.halt_after = Some(after);
+        rig.disc.halt.store(after == 0, Ordering::Relaxed);
+        assert_eq!(rig.run(handler), HandlerOutcome::Halted, "{case}");
+        assert_eq!(rig.disc.reads, after, "{case}");
     }
-    let (h, _) = Harness::build(&[], None, Duration::from_millis(1));
-    let flag = Arc::new(AtomicBool::new(false));
-    let mut src = HaltingSource(flag.clone());
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(src, sink, now);
-    ctx.halt = Some(flag.as_ref());
-    let mut bad = SubRanges::from_section(0, 64 * SECTOR);
-    let mut handlers: Vec<Box<dyn SectionHandler>> = vec![Box::new(Linear {
-        direction: Direction::Forward,
-        params: ReadParams::fast(),
-    })];
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-    let mut sb = HandlerScoreboard::default();
-    let out = run_handlers(&mut ctx, &mut handlers, &mut bad, &mut sb, |_| deadline);
-    assert_eq!(out, HandlerOutcome::Halted);
-    assert!(
-        ctx.fatal.is_none(),
-        "a stop is not a fatal error: {:?}",
-        ctx.fatal
-    );
-    assert_eq!(bad.total_len(), 64 * SECTOR, "nothing claimed recovered");
 }
 
 /// Refuses every span, as the patch sink does once its consumer is gone.
@@ -1406,695 +748,126 @@ impl RecoverySink for RefusingSink {
 // into a dead sink, and the refused span stays bad (it was never written).
 #[test]
 fn a_refusing_sink_stops_the_chain_and_keeps_the_span_bad() {
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RefusingSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 96 * SECTOR);
-    let mut handlers: Vec<Box<dyn SectionHandler>> = vec![
-        Box::new(Linear {
-            direction: Direction::Forward,
-            params: ReadParams::fast(),
-        }),
-        Box::new(Linear {
-            direction: Direction::Reverse,
-            params: ReadParams::fast(),
-        }),
-    ];
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-    let mut sb = HandlerScoreboard::default();
-    let out = run_handlers(&mut ctx, &mut handlers, &mut bad, &mut sb, |_| deadline);
+    let mut rig = rig_into(RefusingSink::default(), section(0, 96));
+    let out = rig.chain([forward(fast()), reverse(fast())]);
     assert_eq!(out, HandlerOutcome::Fatal);
-    assert!(matches!(ctx.fatal, Some(Error::PipelineConsumerGone)));
-    assert_eq!(h.read_count(), 1, "no read after the sink refused");
-    assert_eq!(sink.calls, 1);
-    assert_eq!(bad.total_len(), 96 * SECTOR, "an unwritten span stays bad");
+    assert!(matches!(rig.fatal, Some(Error::PipelineConsumerGone)));
+    assert_eq!(rig.disc.reads, 1, "no read after the sink refused");
+    assert_eq!(rig.sink.calls, 1);
+    assert_eq!(rig.left(), [(0, 96)], "an unwritten span stays bad");
 }
 
-// Pins the decayed rate itself: exact EWMA values (alpha 0.5) that a
-// cumulative bytes/second average does not produce.
-#[test]
-fn scorecard_rate_is_an_ewma_of_timed_samples() {
-    let mut sb = HandlerScoreboard::default();
-    let dt = Duration::from_secs(1);
-    sb.record("h", 1000, dt);
-    assert_eq!(sb.rank("h"), 1000, "seeded to the first sample");
-    sb.record("h", 0, dt);
-    sb.record("h", 0, dt);
-    assert_eq!(
-        sb.rank("h"),
-        250,
-        "halved per barren sample (cumulative: 333)"
-    );
-    sb.record("h", 400, dt);
-    assert_eq!(sb.rank("h"), 325, "0.5 * 400 + 0.5 * 250 (cumulative: 350)");
+// ── The wedge detector ──
+
+fn tier_0() -> [Box<dyn SectionHandler>; 4] {
+    let p = fast();
+    [bisect(p), jump(p), reverse(p), forward(p)]
 }
 
-// Jump: after JUMP_AFTER_FAILS dead batches it skips to the middle of what is
-// left, recovers the readable tail, and leaves the skipped span bad.
+// The 2026-07-01 incident: a fast-fail wedge taken for bad sectors, grinding a dead drive for
+// 28 minutes. The streak lives across handlers, each of which yields before it is full.
 #[test]
-fn jump_skips_half_the_remainder_and_recovers_the_tail() {
-    let dead: Vec<u32> = (0..64).collect();
-    let (h, disc) = Harness::build(&dead, None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 200 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-    let out = Jump {
-        params: ReadParams::fast(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    // Dead [0,32) and [32,64), then jump by half of the 168 sectors left
-    // from 32: resume at 116 and read the tail in batches.
-    assert_eq!(h.read_count(), 5);
-    assert_eq!(bad.ranges(), &[(0, 116 * SECTOR)], "skipped span stays bad");
-    let mut got: Vec<(u64, usize)> = sink.got.iter().map(|(&p, &l)| (p, l)).collect();
-    got.sort();
-    let s = SECTOR as usize;
-    assert_eq!(
-        got,
-        vec![
-            (116 * SECTOR, 32 * s),
-            (148 * SECTOR, 32 * s),
-            (180 * SECTOR, 20 * s)
-        ]
-    );
+fn wedged_drive_aborts_fast_instead_of_grinding() {
+    let mut rig = rig(0, 1000);
+    rig.disc.wedge = (0..1000).collect();
+    assert_eq!(rig.chain(tier_0()), HandlerOutcome::TransportFault);
+    // No sooner (that abandons a recoverable disc), no later (that grinds a dead drive).
+    assert_eq!(rig.disc.reads, 16, "WEDGE_ABORT_STREAK");
 }
 
-// Fast scouts ask for the short timeout, deep reads for the ECC budget, and
-// FUA reaches the drive only when the params ask for it.
+// An uncorrectable sector reports a wedge-family sense too, but slowly, after real ECC work.
 #[test]
-fn read_params_reach_the_drive_as_recovery_and_fua_flags() {
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let deadline = (now)() + Duration::from_secs(30);
-    let fua_fast = ReadParams {
-        speed: SpeedPref::Max,
-        fua: true,
-        timeout: TimeoutPref::Fast,
-    };
-    for params in [ReadParams::fast(), ReadParams::deep(), fua_fast] {
-        let mut ctx = ctx!(disc, sink, now);
-        let mut bad = SubRanges::from_section(0, SECTOR);
-        let out = Linear {
-            direction: Direction::Forward,
-            params,
-        }
-        .recover(&mut ctx, &mut bad, deadline);
-        assert_eq!(out, HandlerOutcome::Complete);
-    }
-    assert_eq!(
-        disc.modes,
-        vec![(false, false), (true, false), (false, true)]
-    );
+fn slow_hardware_error_media_does_not_false_trip_wedge_abort() {
+    let mut rig = rig(0, 1000);
+    rig.disc.per_read = 600 * MS;
+    rig.disc.wedge = (0..1000).collect();
+    assert_ne!(rig.chain(tier_0()), HandlerOutcome::TransportFault);
+    assert_eq!(rig.wedge_streak, 0);
 }
 
-// run_handlers restores max speed after a min-speed handler, and read_span
-// programs the spindle only when the wanted speed changes (not per read).
+// Two handlers build a streak of at most 8 in one section: only a streak carried from section
+// to section catches the wedge.
 #[test]
-fn spindle_speed_is_set_on_change_and_restored_after_a_handler() {
-    let dead: Vec<u32> = (0..96).collect();
-    let (h, disc) = Harness::build(&dead, None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 96 * SECTOR);
-    let mut handlers: Vec<Box<dyn SectionHandler>> = vec![
-        Box::new(Linear {
-            direction: Direction::Forward,
-            params: min_deep(),
-        }),
-        Box::new(Linear {
-            direction: Direction::Forward,
-            params: ReadParams::fast(),
-        }),
-    ];
-    let deadline = (ctx.now)() + Duration::from_secs(30);
-    let mut sb = HandlerScoreboard::default();
-    let out = run_handlers(&mut ctx, &mut handlers, &mut bad, &mut sb, |_| deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    assert_eq!(ctx.cur_speed, SPEED_MAX_KBS);
-    assert_eq!(h.read_count(), 6, "three batches per handler");
-    assert_eq!(
-        disc.speed_sets,
-        vec![SPEED_MIN_KBS, SPEED_MAX_KBS],
-        "one SET CD SPEED for three min-speed reads, one restore after"
-    );
-    assert_eq!(disc.speed, SPEED_MAX_KBS);
-}
-
-// The runtime guard's second half: a pos that is not a sector multiple is a
-// failed read, issued to no drive and never recorded as recovered.
-#[test]
-fn read_span_refuses_an_unaligned_pos_as_a_failed_read() {
-    let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut buf = [0u8; SECTOR as usize];
-    let hit = read_span(&mut ctx, &mut buf, 1024, 1, ReadParams::fast());
-    assert!(matches!(hit, ReadHit::Bad));
-    assert!(sink.got.is_empty());
-    assert_eq!(h.read_count(), 0, "the guard fires before any read");
+fn wedge_streak_persists_across_sections_for_tier1() {
+    let mut rig = rig(0, 100);
+    rig.disc.wedge = (0..4000).collect();
+    let caught = (0..6).find(|&n| {
+        rig.bad = section(n * 100, 100);
+        let out = rig.chain([reverse(deep()), forward(deep())]);
+        out == HandlerOutcome::TransportFault
+    });
+    assert!(caught.is_some_and(|n| n >= 1), "caught on {caught:?}");
 }
 
 // WEDGE_FASTFAIL_MS is exclusive: a wedge sense back in 499 ms counts toward
 // the abort streak, one back in exactly 500 ms does not.
 #[test]
 fn the_wedge_fast_fail_gate_is_strictly_below_500_ms() {
-    for (ms, want) in [(WEDGE_FASTFAIL_MS - 1, 1), (WEDGE_FASTFAIL_MS, 0)] {
-        let (h, disc) = Harness::build(&[], None, Duration::from_millis(ms));
-        let mut disc = disc;
-        disc.wedge = [0u32].into_iter().collect();
-        let mut sink = RecordSink::default();
-        let now = h.now_fn();
-        let mut ctx = ctx!(disc, sink, now);
-        let mut buf = [0u8; SECTOR as usize];
-        let hit = read_span(&mut ctx, &mut buf, 0, 1, ReadParams::fast());
-        assert!(matches!(hit, ReadHit::Bad));
-        assert_eq!(ctx.wedge_streak, want, "a wedge sense back in {ms} ms");
+    for (ms, want) in [(499, 1), (500, 0)] {
+        let mut rig = rig(0, 1);
+        rig.disc.per_read = Duration::from_millis(ms);
+        rig.disc.wedge = [0].into();
+        assert!(matches!(rig.read(0, 1), ReadHit::Bad));
+        assert_eq!(rig.wedge_streak, want, "a wedge sense back in {ms} ms");
     }
-    assert_eq!(WEDGE_FASTFAIL_MS, 500);
-}
-
-#[test]
-fn timed_out_ignores_the_stall_streak_and_follows_the_deadline() {
-    let (h, mut disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    ctx.unproductive = UNPRODUCTIVE_YIELD;
-    let t0 = (ctx.now)();
-    assert!(
-        ctx.past(t0 + Duration::from_secs(1)),
-        "past honours the streak"
-    );
-    assert!(ctx.timed_out(t0), "at the deadline");
-    assert!(!ctx.timed_out(t0 + Duration::from_secs(1)), "before it");
-}
-
-#[test]
-fn handler_names_carry_their_kind_and_read_params() {
-    let p = ReadParams::fast();
-    assert_eq!(Jump { params: p }.name(), format!("jump:{}", p.tag()));
-    assert_eq!(SpeedSweep { params: p }.name(), "speedsweep:maxmin:fast");
-    assert_eq!(
-        CachePrime { params: p }.name(),
-        format!("cacheprime:{}", p.tag())
-    );
-}
-
-#[test]
-fn scorecard_samples_are_bytes_per_second() {
-    let mut sb = HandlerScoreboard::default();
-    sb.record("h", 1000, Duration::from_secs(2));
-    assert_eq!(sb.rank("h"), 500);
-}
-
-#[test]
-fn a_span_is_handed_to_the_sink_only_when_committed_and_whole() {
-    let (h, mut disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut buf = [0u8; SECTOR as usize * 2];
-    {
-        let mut ctx = ctx!(disc, sink, now);
-        let hit = read_span_as(&mut ctx, &mut buf, 0, 2, ReadParams::fast(), false);
-        assert!(matches!(hit, ReadHit::Good));
-    }
-    assert!(sink.got.is_empty(), "an uncommitted read writes nothing");
-    {
-        let mut ctx = ctx!(disc, sink, now);
-        let hit = read_span_as(&mut ctx, &mut buf, 0, 2, ReadParams::fast(), true);
-        assert!(matches!(hit, ReadHit::Good));
-    }
-    assert_eq!(sink.got.get(&0), Some(&(2 * SECTOR as usize)));
-}
-
-// A source that always transfers one sector less than asked.
-struct Short;
-impl PatchReader for Short {}
-
-impl SectorSource for Short {
-    fn read_sectors(
-        &mut self,
-        _lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        let n = (count as usize - 1) * SECTOR as usize;
-        buf[..n].fill(7);
-        Ok(n)
-    }
-    fn capacity_sectors(&self) -> u32 {
-        0
-    }
-}
-
-#[test]
-fn a_short_transfer_is_a_failed_read_that_is_never_committed() {
-    let (h, _) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut disc = Short;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut buf = [0u8; SECTOR as usize * 2];
-    for commit in [false, true] {
-        let hit = read_span_as(&mut ctx, &mut buf, 0, 2, ReadParams::fast(), commit);
-        assert!(matches!(hit, ReadHit::Bad), "commit={commit}");
-    }
-    assert!(sink.got.is_empty());
-}
-
-fn bisect_remaining(sectors: u64, dead: &[u32]) -> u64 {
-    let (h, mut disc) = Harness::build(dead, None, Duration::from_millis(1));
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, sectors * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(60);
-    let out = Bisect {
-        params: ReadParams::fast(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Remaining);
-    bad.total_len()
-}
-
-#[test]
-fn bisect_searches_both_halves_around_a_dead_middle() {
-    assert_eq!(bisect_remaining(9, &[4]), SECTOR);
-}
-
-#[test]
-fn bisect_re_bisects_the_span_left_of_a_dead_edge_it_found_going_backward() {
-    assert_eq!(bisect_remaining(21, &[5]), SECTOR);
-}
-
-#[test]
-fn cache_prime_reads_an_island_in_whole_batches_inside_the_island() {
-    let (h, mut disc) = Harness::build(&[], None, Duration::from_millis(1));
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 4 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(10);
-    let out = CachePrime {
-        params: ReadParams::fast(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Complete);
-    assert_eq!(h.read_count(), 1, "one read for the 4-sector island");
-}
-
-#[test]
-fn cache_prime_never_reads_past_a_multi_batch_island() {
-    let island = BATCH_SECTORS + 10;
-    let (h, mut disc) = Harness::build(&[], None, Duration::from_millis(1));
-    disc.capacity = island as u32;
-    let past_end = disc.past_end.clone();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, island * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(10);
-    let out = CachePrime {
-        params: ReadParams::fast(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(out, HandlerOutcome::Complete);
-    assert_eq!(past_end.load(Ordering::Relaxed), 0);
-    assert_eq!(h.read_count(), 2);
-}
-
-// A good halved read must not go back to a full batch while the bad sector is still ahead:
-// that re-reads the sector just located, once per success.
-#[test]
-fn bisect_does_not_re_read_a_dead_edge_it_located() {
-    let (h, mut disc) = Harness::build(&[96], None, Duration::from_millis(1));
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 128 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(60);
-    Bisect {
-        params: ReadParams::fast(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert_eq!(bad.total_len(), SECTOR);
-    assert_eq!(h.read_count(), 26);
-}
-
-// The walk grows back to full batches once it is past the failed span.
-#[test]
-fn bisect_returns_to_full_batches_past_a_marginal_sector() {
-    let (h, mut disc) = Harness::build(&[], None, Duration::from_millis(1));
-    disc.fua_need = [(501u32, 6u32)].into_iter().collect();
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(0, 1000 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(60);
-    Bisect {
-        params: ReadParams {
-            fua: true,
-            ..ReadParams::fast()
-        },
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-    assert!(bad.is_empty());
-    assert!(h.read_count() <= 45, "{} reads", h.read_count());
 }
 
 // Only an unbroken run of wedge senses ends the pass: a good read, or an ordinary bad one,
 // starts the count again.
 #[test]
 fn a_read_that_is_not_a_wedge_resets_the_streak() {
-    for dead in [false, true] {
-        let second: &[u32] = if dead { &[1] } else { &[] };
-        let (h, mut disc) = Harness::build(second, None, Duration::from_millis(1));
-        disc.wedge = [0u32].into_iter().collect();
-        let mut sink = RecordSink::default();
-        let now = h.now_fn();
-        let mut ctx = ctx!(disc, sink, now);
-        let mut buf = [0u8; SECTOR as usize];
-        for (pos, count) in [(0, 15), (SECTOR, 1), (0, 15)] {
+    for dead in [vec![], vec![1]] {
+        let mut rig = rig(0, 2);
+        rig.disc.wedge = [0].into();
+        rig.disc.dead = dead.iter().copied().collect();
+        for (sector, count) in [(0, 15), (1, 1), (0, 15)] {
             for _ in 0..count {
-                let hit = read_span(&mut ctx, &mut buf, pos, 1, ReadParams::fast());
-                assert!(!matches!(hit, ReadHit::Transport), "dead={dead}");
+                let hit = rig.read(sector * SECTOR, 1);
+                assert!(!matches!(hit, ReadHit::Transport), "dead {dead:?}");
             }
         }
     }
 }
 
-// Sector 6 comes back as the prime above the dead sector 5: it is not read again.
-#[test]
-fn oscillate_does_not_reread_a_sector_its_prime_recovered() {
-    let (h, disc) = Harness::build(&[5u32], None, Duration::from_millis(1));
-    let mut disc = disc;
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(disc, sink, now);
-    let mut bad = SubRanges::from_section(5 * SECTOR, 3 * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(30);
+// ── A warm-up read that is refused ──
 
-    let out = Oscillate {
-        params: ReadParams::fast(),
-    }
-    .recover(&mut ctx, &mut bad, deadline);
-
-    assert_eq!(out, HandlerOutcome::Remaining);
-    assert_eq!(bad.ranges(), [(5 * SECTOR, SECTOR)]);
-    assert!(sink.got.contains_key(&(6 * SECTOR)));
-    assert!(sink.got.contains_key(&(7 * SECTOR)));
-    // 4, 5, 6, 5 for the dead sector, then 6 and 7 for the last one.
-    assert_eq!(h.read_count(), 6);
-}
-
-use crate::test_fixtures::{Answer, Calls, K1, bd_image_sized, resolve};
-
-// An image whose reads touching a `dead` LBA fail; `failed` holds each failed read's LBA.
-struct Logged {
-    inner: libfreemkv::test_util::MemSource,
-    dead: Vec<u32>,
-    failed: Vec<u32>,
-}
-
-impl SectorSource for Logged {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        let span = lba..lba + u32::from(count);
-        if self.dead.iter().any(|d| span.contains(d)) {
-            self.failed.push(lba);
-            assert!(
-                self.failed.len() < 100,
-                "the handler does not stop reading dead sectors"
-            );
-            return Err(bad_sector(lba));
-        }
-        self.inner.read_sectors(lba, count, buf, recovery)
-    }
-    fn capacity_sectors(&self) -> u32 {
-        self.inner.capacity_sectors()
-    }
-}
-
-// Runs `handler` over the first `len` sectors of an encrypted clip through the decrypting
-// reader, with the clip's sectors `dead` unreadable. Returns the bytes still bad and each
-// failed read's first sector in the clip.
-fn on_units(handler: &mut dyn SectionHandler, len: u32, dead: &[u32]) -> (u64, Vec<u32>) {
-    on_units_from(handler, 0, len, dead)
-}
-
-// `on_units` over the `len` sectors from the clip's sector `from`.
-fn on_units_from(
-    handler: &mut dyn SectionHandler,
-    from: u32,
-    len: u32,
-    dead: &[u32],
-) -> (u64, Vec<u32>) {
-    let fx = bd_image_sized(&[(Some(K1), 40)], 1);
-    let keys = resolve(
-        &fx,
-        libfreemkv::keys::KeyScope::WholeDisc,
-        &[(Answer::Keydb, &[K1])],
-        &Calls::default(),
-    )
-    .unwrap();
-    let (s, _) = fx.clip(0);
-    let mut logged = Logged {
-        inner: fx.source(),
-        dead: dead.iter().map(|d| s + d).collect(),
-        failed: Vec::new(),
-    };
-    let mut bad = SubRanges::from_section(u64::from(s + from) * SECTOR, u64::from(len) * SECTOR);
-    {
-        let mut reader = crate::recovery::whole_disc_decrypting_reader(
-            &fx.disc,
-            &mut logged,
-            true,
-            false,
-            None,
-            Some(&keys),
-        )
-        .unwrap();
-        let (h, _) = Harness::build(&[], None, Duration::ZERO);
-        let now = h.now_fn();
-        let mut sink = RecordSink::default();
-        let mut ctx = ctx!(reader, sink, now);
-        let deadline = (ctx.now)() + Duration::from_secs(30);
-        handler.recover(&mut ctx, &mut bad, deadline);
-    }
-    let failed = logged.failed.iter().map(|lba| lba - s).collect();
-    (bad.total_len(), failed)
-}
-
-fn linear(direction: Direction) -> Linear {
-    Linear {
-        direction,
-        params: ReadParams::fast(),
-    }
-}
-
-#[test]
-fn a_dead_sector_costs_a_linear_sweep_one_batch() {
-    let (bad, failed) = on_units(&mut linear(Direction::Forward), 64, &[31]);
-    assert_eq!((bad, failed.len()), (30 * SECTOR, 1), "{failed:?}");
-}
-
-#[test]
-fn a_dead_sector_costs_a_reverse_sweep_one_batch() {
-    let (bad, failed) = on_units(&mut linear(Direction::Reverse), 64, &[31]);
-    assert_eq!((bad, failed.len()), (30 * SECTOR, 1), "{failed:?}");
-}
-
-#[test]
-fn a_speed_sweep_tries_each_dead_unit_once_a_speed() {
-    let mut sweep = SpeedSweep {
-        params: ReadParams::deep(),
-    };
-    let (_, failed) = on_units(&mut sweep, 6, &[0, 3]);
-    assert_eq!(failed, vec![0, 0, 3, 3]);
-}
-
-#[test]
-fn a_bisect_does_not_probe_a_dead_unit_twice() {
-    let mut bisect = Bisect {
-        params: ReadParams::fast(),
-    };
-    let (_, failed) = on_units(&mut bisect, 3, &[1]);
-    assert_eq!(failed.len(), 1, "{failed:?}");
-}
-
-#[test]
-fn helpers_without_units_step_as_before() {
-    let (h, mut disc) = Harness::build(&[], None, Duration::ZERO);
-    let now = h.now_fn();
-    let mut sink = RecordSink::default();
-    let ctx = ctx!(disc, sink, now);
-    assert_eq!(ctx.block_end(0, 32 * SECTOR, 100 * SECTOR), 32 * SECTOR);
-    assert_eq!(ctx.block_start(100 * SECTOR, 32 * SECTOR, 0), 68 * SECTOR);
-    let p = 40 * SECTOR;
-    assert_eq!((ctx.unit_start(p), ctx.unit_end(p)), (p, p + SECTOR));
-}
-
-// Each handler steps, primes and backs off by whole decrypt units of three sectors: a
-// smaller step reads into a dead unit again.
-#[test]
-fn the_handlers_step_by_whole_units() {
-    let params = ReadParams::fast();
-
-    let (bad, _) = on_units(&mut Jump { params }, 64, &[5, 35]);
-    assert_eq!(bad, 45 * SECTOR, "the jump lands on a unit head");
-
-    let (_, failed) = on_units_from(&mut CachePrime { params }, 4, 2, &[5]);
-    assert_eq!(failed.len(), 1, "primed before the dead unit: {failed:?}");
-
-    let (_, failed) = on_units_from(&mut Oscillate { params }, 3, 3, &[4]);
-    assert_eq!(failed.len(), 2, "primed outside the dead unit: {failed:?}");
-
-    for dead in [7, 1] {
-        let (bad, failed) = on_units(&mut Bisect { params }, 9, &[dead]);
-        assert_eq!(bad, 3 * SECTOR, "dead {dead}");
-        assert_eq!(failed.len(), 2, "dead {dead}: {failed:?}");
-    }
-}
-
-// `disc`, but a read covering sector `at` answers `err`.
-struct Refusing {
-    disc: FakeDisc,
-    at: u32,
-    err: fn() -> Error,
-}
-
-impl PatchReader for Refusing {}
-
-impl SectorSource for Refusing {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        self.read_sectors_fua(lba, count, buf, recovery, false)
-    }
-
-    fn read_sectors_fua(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-        fua: bool,
-    ) -> Result<usize> {
-        if (lba..lba + u32::from(count)).contains(&self.at) {
-            return Err((self.err)());
-        }
-        self.disc.read_sectors_fua(lba, count, buf, recovery, fua)
-    }
-}
-
-// `handler` over the bad sectors `[first, first + count)`, with sector `at` refused with `err`
-// and `dead` unreadable. Returns the outcome and whether an error was left to fail the pass.
+// The bad sectors `(first, count)` with sector `at` refused with `error`: the outcome, and
+// whether an error was left to fail the pass.
 fn run_refused(
-    handler: &mut dyn SectionHandler,
+    handler: Box<dyn SectionHandler>,
     (first, count): (u64, u64),
     dead: &[u32],
-    at: u32,
-    err: fn() -> Error,
+    (at, error): (u32, fn() -> Error),
 ) -> (HandlerOutcome, bool) {
-    let (h, disc) = Harness::build(dead, None, Duration::from_millis(1));
-    let mut reader = Refusing { disc, at, err };
-    let mut sink = RecordSink::default();
-    let now = h.now_fn();
-    let mut ctx = ctx!(reader, sink, now);
-    let mut bad = SubRanges::from_section(first * SECTOR, count * SECTOR);
-    let deadline = (ctx.now)() + Duration::from_secs(10);
-    let out = handler.recover(&mut ctx, &mut bad, deadline);
-    (out, ctx.fatal.is_some())
+    let mut rig = rig(first, count);
+    rig.disc.dead = dead.iter().copied().collect();
+    rig.disc.refuse = Some((at, error));
+    (rig.run(handler), rig.fatal.is_some())
 }
 
 #[test]
 fn a_warm_up_sector_no_key_opens_does_not_end_the_chain() {
     let errors: [fn() -> Error; 2] = [|| Error::DecryptFailed, || Error::WholeDiscKeyMissing];
-    for err in errors {
-        let params = ReadParams::fast();
-        let below = run_refused(&mut CachePrime { params }, (16, 1), &[], 15, err);
-        assert_eq!(below, (HandlerOutcome::Complete, false), "{}", err());
-        let below = run_refused(&mut Oscillate { params }, (16, 1), &[], 15, err);
-        assert_eq!(below, (HandlerOutcome::Complete, false), "{}", err());
-        let above = run_refused(&mut Oscillate { params }, (16, 1), &[16], 17, err);
-        assert_eq!(above, (HandlerOutcome::Remaining, false), "{}", err());
+    for e in errors {
+        let below = run_refused(cache_prime(fast()), (16, 1), &[], (15, e));
+        assert_eq!(below, (HandlerOutcome::Complete, false), "{}", e());
+        let below = run_refused(oscillate(fast()), (16, 1), &[], (15, e));
+        assert_eq!(below, (HandlerOutcome::Complete, false), "{}", e());
+        let above = run_refused(oscillate(fast()), (16, 1), &[16], (17, e));
+        assert_eq!(above, (HandlerOutcome::Remaining, false), "{}", e());
     }
 }
 
 #[test]
 fn a_warm_up_read_still_ends_the_chain_on_other_faults() {
-    let params = ReadParams::fast();
-    let prime =
-        |set, err: fn() -> Error| run_refused(&mut CachePrime { params }, set, &[], 15, err);
+    let prime = |set, e: fn() -> Error| run_refused(cache_prime(fast()), set, &[], (15, e));
     let ended = prime((16, 1), || Error::SourceTerminated);
     assert_eq!(ended, (HandlerOutcome::Fatal, true));
-    let bus = prime((16, 1), || Error::ScsiError {
-        opcode: libfreemkv::scsi::SCSI_READ_10,
-        status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-        sense: None,
-    });
+    let bus = prime((16, 1), dead_bus);
     assert_eq!(bus.0, HandlerOutcome::TransportFault);
     // A sector that is itself being recovered is a real read.
     let bad = prime((15, 2), || Error::DecryptFailed);
     assert_eq!(bad, (HandlerOutcome::Fatal, true));
-}
-
-// `Refusing` with decrypt units of `unit` sectors.
-struct OnGrid {
-    inner: Refusing,
-    unit: u64,
-}
-
-impl PatchReader for OnGrid {
-    fn unit_block_end(&self, start: u64, end: u64) -> u64 {
-        let head = end - end % self.unit;
-        if head > start { head } else { end }
-    }
-}
-
-impl SectorSource for OnGrid {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        self.inner.read_sectors(lba, count, buf, recovery)
-    }
-
-    fn read_sectors_fua(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-        fua: bool,
-    ) -> Result<usize> {
-        self.inner.read_sectors_fua(lba, count, buf, recovery, fua)
-    }
 }
 
 // A refusal that followed a read shows the drive answers; a unit cut at its front is refused
@@ -2109,19 +882,144 @@ fn a_refused_warm_up_resets_the_wedge_streak_only_if_it_was_read() {
         (|| Error::DecryptFailed, 15, 3, 0),
         (|| Error::DecryptFailed, 14, 1, 15),
     ];
-    for (err, at, unit, want) in rows {
-        let (h, disc) = Harness::build(&[], None, Duration::from_millis(1));
-        let inner = Refusing { disc, at, err };
-        let mut reader = OnGrid { inner, unit };
-        let mut sink = RecordSink::default();
-        let now = h.now_fn();
-        let mut ctx = ctx!(reader, sink, now);
-        ctx.wedge_streak = 15;
+    for (e, at, unit, want) in rows {
+        let mut rig = rig(16, 1);
+        rig.disc.refuse = Some((at, e));
+        rig.disc.unit = unit;
+        rig.wedge_streak = 15;
         let mut buf = [0u8; SECTOR as usize];
-        let bad = SubRanges::from_section(16 * SECTOR, SECTOR);
         let pos = u64::from(at) * SECTOR;
-        let hit = prime_read(&mut ctx, &mut buf, pos, ReadParams::fast(), &bad);
-        assert!(matches!(hit, ReadHit::Bad), "{}", err());
-        assert_eq!(ctx.wedge_streak, want, "{} at {at} unit {unit}", err());
+        let hit = rig.with(|ctx, bad| prime_read(ctx, &mut buf, pos, fast(), bad));
+        assert!(matches!(hit, ReadHit::Bad), "{}", e());
+        assert_eq!(rig.wedge_streak, want, "{} at {at} unit {unit}", e());
+    }
+}
+
+// ── The scorecard ──
+
+// The residual hardens mid-pass, so leadership must hand off: a cumulative rate would keep the
+// early winner in front for ever.
+#[test]
+fn scorecard_decays_so_a_late_starter_overtakes_an_early_winner() {
+    let mut sb = HandlerScoreboard::default();
+    let dt = Duration::from_secs(1);
+    sb.record("early", 1_000_000_000, dt);
+    sb.record("late", 0, dt);
+    assert!(sb.rank("early") > sb.rank("late"));
+    // By cumulative rate early would still lead: 1e9/13 s to 12e6/13 s.
+    for _ in 0..12 {
+        sb.record("early", 0, dt);
+        sb.record("late", 1_000_000, dt);
+    }
+    let (early, late) = (sb.rank("early"), sb.rank("late"));
+    assert!(late > early, "late={late}, early={early}");
+
+    assert_eq!(sb.rank("never_tried"), u64::MAX, "untried → top");
+    sb.record("idle", 0, Duration::ZERO);
+    assert_eq!(sb.rank("idle"), 0, "attempted-but-zero-time → bottom");
+}
+
+// Exact EWMA values (alpha 0.5) that a cumulative bytes/second average does not produce.
+#[test]
+fn scorecard_rate_is_an_ewma_of_timed_samples() {
+    let mut sb = HandlerScoreboard::default();
+    for (case, bytes, secs, rank) in [
+        ("seeded to the first sample's rate", 2000, 2, 1000),
+        ("halved by a barren sample", 0, 1, 500),
+        ("and again (cumulative: 500)", 0, 1, 250),
+        ("0.5 * 400 + 0.5 * 250 (cumulative: 480)", 400, 1, 325),
+    ] {
+        sb.record("h", bytes, Duration::from_secs(secs));
+        assert_eq!(sb.rank("h"), rank, "{case}");
+    }
+}
+
+// ── Decrypt units ──
+
+// `handler` over the `len` sectors from sector `from` of an encrypted clip, through the
+// decrypting reader, with the clip's sectors `dead` unreadable: the sectors still bad, and each
+// failed read's first sector in the clip.
+fn on_units(
+    mut handler: Box<dyn SectionHandler>,
+    (from, len): (u32, u64),
+    dead: &[u32],
+) -> (u64, Vec<u32>) {
+    let fx = bd_image_sized(&[(Some(K1), 40)], 1);
+    let scope = libfreemkv::keys::KeyScope::WholeDisc;
+    let keys = [(Answer::Keydb, &[K1][..])];
+    let keys = resolve(&fx, scope, &keys, &Calls::default()).unwrap();
+    let (s, _) = fx.clip(0);
+    let (mut image, mut failed) = (fx.source(), Vec::new());
+    let mut disc = fn_reader(image.capacity_sectors(), |lba, count, buf: &mut [u8]| {
+        let span = lba..lba + u32::from(count);
+        if dead.iter().any(|d| span.contains(&(s + d))) {
+            failed.push(lba - s);
+            assert!(failed.len() < 100, "it does not stop reading dead sectors");
+            return Err(bad_sector(lba));
+        }
+        image.read_sectors(lba, count, buf, false).map(drop)
+    });
+    let mut bad = section(u64::from(s + from), len);
+    let mut reader = crate::recovery::whole_disc_decrypting_reader(
+        &fx.disc,
+        &mut disc,
+        true,
+        false,
+        None,
+        Some(&keys),
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    let (now, mut sink) = (|| t0, RecordSink::default());
+    let mut ctx = ctx_over(&mut reader, &mut sink, &now);
+    handler.recover(&mut ctx, &mut bad, t0 + Duration::from_secs(30));
+    drop(reader);
+    (bad.total_len() / SECTOR, failed)
+}
+
+#[test]
+fn a_dead_sector_costs_a_linear_sweep_one_batch() {
+    for handler in [forward(fast()), reverse(fast())] {
+        let name = handler.name();
+        let (bad, failed) = on_units(handler, (0, 64), &[31]);
+        assert_eq!((bad, failed.len()), (30, 1), "{name}: {failed:?}");
+    }
+}
+
+#[test]
+fn a_speed_sweep_tries_each_dead_unit_once_a_speed() {
+    let (_, failed) = on_units(speed_sweep(deep()), (0, 6), &[0, 3]);
+    assert_eq!(failed, [0, 0, 3, 3]);
+}
+
+// Each handler steps, primes and backs off by whole decrypt units of three sectors: a
+// smaller step reads into a dead unit again.
+#[test]
+fn the_handlers_step_by_whole_units() {
+    let (bad, _) = on_units(jump(fast()), (0, 64), &[5, 35]);
+    assert_eq!(bad, 45, "the jump lands on a unit head");
+
+    for (case, handler, span, dead, reads) in [
+        (
+            "primed before the dead unit",
+            cache_prime(fast()),
+            (4, 2),
+            5,
+            1,
+        ),
+        (
+            "primed outside the dead unit",
+            oscillate(fast()),
+            (3, 3),
+            4,
+            2,
+        ),
+        ("a dead unit is probed once", bisect(fast()), (0, 3), 1, 1),
+        ("bisect, dead 7", bisect(fast()), (0, 9), 7, 2),
+        ("bisect, dead 1", bisect(fast()), (0, 9), 1, 2),
+    ] {
+        let (bad, failed) = on_units(handler, span, &[dead]);
+        assert_eq!(failed.len(), reads, "{case}: {failed:?}");
+        assert!(span != (0, 9) || bad == 3, "{case}: {bad}");
     }
 }
