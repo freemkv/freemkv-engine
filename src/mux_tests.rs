@@ -525,12 +525,13 @@ fn build_keyspec_forwards_the_caller_credentials() {
 // The caller's `raw_copy` is handed on as given, though the scan no longer depends on it.
 #[test]
 fn raw_copy_reaches_the_scan_options() {
+    let halt = libfreemkv::Halt::new();
     assert!(
-        scan_options(true).raw_copy,
+        scan_options(true, &halt).raw_copy,
         "a raw copy must scan with raw_copy"
     );
     assert!(
-        !scan_options(false).raw_copy,
+        !scan_options(false, &halt).raw_copy,
         "a decrypting rip is not marked raw"
     );
 
@@ -546,8 +547,7 @@ fn raw_copy_reaches_the_scan_options() {
         src[start..end].to_string()
     };
     assert!(
-        body("fn open_scan_spec(").contains("scan_options_with(raw_copy, halt)")
-            && scan_options_with(true, &libfreemkv::Halt::new()).raw_copy,
+        body("fn open_scan_spec(").contains("scan_options(raw_copy, halt)"),
         "open_scan must hand its own raw_copy parameter to the scan, \
              not a hardcoded default"
     );
@@ -631,7 +631,7 @@ fn open_scan_with_threads_the_open_token_into_the_scan() {
     for wiring in [
         "DiscSession::open_with(target, spec, halt)",
         "session.attach_progress(progress);",
-        "let opts = scan_options_with(raw_copy, halt);",
+        "let opts = scan_options(raw_copy, halt);",
         "session.scan_with(opts)",
         "scan_then_lock(",
     ] {
@@ -1318,7 +1318,7 @@ fn a_skipped_title_says_whether_it_was_empty() {
 #[test]
 fn scan_options_carry_the_open_token() {
     let halt = libfreemkv::Halt::new();
-    let opts = scan_options_with(false, &halt);
+    let opts = scan_options(false, &halt);
     let carried = opts.halt.expect("the token is carried");
     assert!(!carried.is_cancelled());
     halt.cancel();

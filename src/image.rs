@@ -4,9 +4,13 @@
 //! of it ever asks a key source.
 
 use crate::image_scan::ImageScan;
-use crate::keys::{KeyParams, covers_scope, key_source_factory, log_status, scope_keyed};
+use crate::keys::{
+    Acquire, KeyParams, Traced, acquire, covers_scope, key_source_factory, log_status, scope_keyed,
+};
 use crate::multipass::SECTOR_BYTES;
+use crate::recovery::is_key_stop;
 use crate::recovery::mapfile::{DiscIdentity, Mapfile, check_identity, vid_fingerprint};
+use libfreemkv::aacs::trace::ResolutionTrace;
 use libfreemkv::keys::{KeyRing, KeyScope};
 use libfreemkv::{Error, KeySourceFactory};
 use std::path::{Path, PathBuf};
@@ -141,7 +145,7 @@ pub struct OpenedImage {
     /// the image was not scanned.
     pub prescanned: bool,
     /// Per-source walk of the key resolution, for a front-end to render.
-    pub trace: libfreemkv::aacs::trace::ResolutionTrace,
+    pub trace: ResolutionTrace,
     /// Label of the key source that keyed the first piece, if any.
     pub won: Option<String>,
     // The VID the caller gave, for a later top-up: memory only.
@@ -271,13 +275,7 @@ pub fn open_image_with(src: &ImageSource, opts: OpenImageOptions) -> crate::Resu
 /// [`open_image_with`], also returning the resolve's per-source walk (e.g. "keydb, matched
 /// disc, online") on success AND on a refusal: the operator's answer to "why no key". It
 /// holds source labels, node outcomes and counts only, never a key, VID or MKB byte.
-pub fn open_image_with_traced(
-    src: &ImageSource,
-    opts: OpenImageOptions,
-) -> (
-    crate::Result<OpenedImage>,
-    libfreemkv::aacs::trace::ResolutionTrace,
-) {
+pub fn open_image_with_traced(src: &ImageSource, opts: OpenImageOptions) -> Traced<OpenedImage> {
     open_scanned(src, opts, None)
 }
 
@@ -286,22 +284,14 @@ pub(crate) fn open_scanned(
     src: &ImageSource,
     opts: OpenImageOptions,
     scan: Option<ImageScan>,
-) -> (
-    crate::Result<OpenedImage>,
-    libfreemkv::aacs::trace::ResolutionTrace,
-) {
+) -> Traced<OpenedImage> {
     traced(|walk| key(probe(src, opts, scan)?, walk))
 }
 
 // Run an open with a fresh walk; a refusal is logged with the walk so far.
 fn traced(
-    open: impl FnOnce(
-        &std::sync::Mutex<libfreemkv::aacs::trace::ResolutionTrace>,
-    ) -> crate::Result<OpenedImage>,
-) -> (
-    crate::Result<OpenedImage>,
-    libfreemkv::aacs::trace::ResolutionTrace,
-) {
+    open: impl FnOnce(&std::sync::Mutex<ResolutionTrace>) -> crate::Result<OpenedImage>,
+) -> Traced<OpenedImage> {
     let trace = std::sync::Mutex::new(Default::default());
     let r = open(&trace);
     let trace = trace.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -350,13 +340,7 @@ impl Probed {
 
     /// The rest of the open: the keys of `scope` from the options' key input, checked against
     /// the sidecar again, with the resolve's walk (as [`open_image_with_traced`]).
-    pub(crate) fn key_traced(
-        self,
-        scope: KeyScope,
-    ) -> (
-        crate::Result<OpenedImage>,
-        libfreemkv::aacs::trace::ResolutionTrace,
-    ) {
+    pub(crate) fn key_traced(self, scope: KeyScope) -> Traced<OpenedImage> {
         let probed = Probed {
             scope: Some(scope),
             ..self
@@ -437,10 +421,7 @@ fn forensic_unseen(disc: &libfreemkv::Disc, set: &KeyRing) -> bool {
         && set.status().forensic == libfreemkv::keys::ForensicState::None
 }
 
-fn key(
-    probed: Probed,
-    walk: &std::sync::Mutex<libfreemkv::aacs::trace::ResolutionTrace>,
-) -> crate::Result<OpenedImage> {
+fn key(probed: Probed, walk: &std::sync::Mutex<ResolutionTrace>) -> crate::Result<OpenedImage> {
     let Probed {
         source,
         sidecar,
@@ -458,7 +439,12 @@ fn key(
         _ => KeyScope::Titles(crate::keys::main_scope(&disc)),
     });
     let scope_log = format!("{scope:?}");
-    let halt = halt.as_ref();
+    let req = Acquire {
+        seed: None,
+        vid,
+        halt: halt.as_ref(),
+        progress: None,
+    };
     let (set, sources, trace) = match keys {
         KeyInput::Known(set) => (known(&disc, set, &scope)?, None, Default::default()),
         KeyInput::Seeded(f, seed)
@@ -469,14 +455,15 @@ fn key(
             (seed, Some(f), Default::default())
         }
         KeyInput::Seeded(f, seed) => {
-            let r = resolve(
+            let r = acquire(
                 &disc,
                 reader.as_mut(),
                 &scope,
                 &f,
-                Some(&seed),
-                vid,
-                halt,
+                Acquire {
+                    seed: Some(&seed),
+                    ..req
+                },
                 walk,
             );
             // A set without forensic keys that covers the scope serves on its own: only those keys
@@ -505,7 +492,7 @@ fn key(
             }
         }
         KeyInput::Resolve(f) => {
-            let r = resolve(&disc, reader.as_mut(), &scope, &f, None, vid, halt, walk);
+            let r = acquire(&disc, reader.as_mut(), &scope, &f, req, walk);
             let r = r.map_err(|e| vid_needs_disc(e, vid_in_hand, sidecar.as_ref()))?;
             (r.keys, Some(f), r.trace)
         }
@@ -569,8 +556,7 @@ impl Remembered {
     // Any refusal of a top-up that made a request, but Missing (a later call's own verdict)
     // and a Stop (it belongs to the call that was stopped).
     fn of(e: &Error) -> Option<Self> {
-        let missing = matches!(e, Error::NoDiscKey { .. } | Error::WholeDiscKeyMissing);
-        if missing || matches!(e, Error::Halted) {
+        if is_key_stop(e) || matches!(e, Error::Halted) {
             return None;
         }
         let text = e.to_string();
@@ -660,17 +646,13 @@ impl OpenedImage {
         let mut reader = raw_reader(&self.source)?;
         let vid_in_hand = in_hand_vid_fingerprint(&self.disc, self.vid, Some(&held.keys));
         let walk = std::sync::Mutex::new(Default::default());
-        let seed = Some(&held.keys);
-        let r = resolve(
-            &self.disc,
-            reader.as_mut(),
-            &scope,
-            factory,
-            seed,
-            self.vid,
+        let req = Acquire {
+            seed: Some(&held.keys),
+            vid: self.vid,
             halt,
-            &walk,
-        );
+            progress: None,
+        };
+        let r = acquire(&self.disc, reader.as_mut(), &scope, factory, req, &walk);
         let walk = walk.into_inner().unwrap_or_else(|e| e.into_inner());
         let requested = ask && !walk.keys.is_empty();
         held.asked |= requested;
@@ -683,7 +665,7 @@ impl OpenedImage {
             }
             Err((e, help)) => {
                 tracing::info!(target: "freemkv::keys", error = %e, walk = ?walk.keys, "top-up refused");
-                let missing = matches!(e, Error::NoDiscKey { .. } | Error::WholeDiscKeyMissing);
+                let missing = is_key_stop(&e);
                 if let (false, true, Some(kept)) = (ask, missing, &held.failure) {
                     return Err(kept.rebuild());
                 }
@@ -957,28 +939,8 @@ fn known(disc: &libfreemkv::Disc, set: KeyRing, scope: &KeyScope) -> crate::Resu
     Ok(set)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
-    scope: &KeyScope,
-    sources: &KeySourceFactory,
-    seed: Option<&KeyRing>,
-    vid: Option<[u8; 16]>,
-    halt: Option<&libfreemkv::Halt>,
-    walk: &std::sync::Mutex<libfreemkv::aacs::trace::ResolutionTrace>,
-) -> Result<libfreemkv::keys::KeyResolution, (Error, bool)> {
-    let req = crate::keys::Acquire {
-        seed,
-        vid,
-        halt,
-        progress: None,
-    };
-    crate::keys::acquire(disc, reader, scope, sources, req, walk)
-}
-
 /// KU §4.2 J11, J23: a Missing piece (E7022/E7032) becomes E7034 when no VID is in hand,
-/// the sidecar has a `vidfp`, and `resolve` found that the VID would help (a Km path or a
+/// the sidecar has a `vidfp`, and `acquire` found that the VID would help (a Km path or a
 /// VID-consuming source): only then could the disc's VID derive the key ("Kvu = AES-G(Km,
 /// IDv)", KS-16), read only from the disc (KS-29). Any other error is unchanged.
 pub(crate) fn vid_needs_disc(
@@ -986,9 +948,8 @@ pub(crate) fn vid_needs_disc(
     vid_in_hand: Option<[u8; 32]>,
     sidecar: Option<&Mapfile>,
 ) -> Error {
-    let missing = matches!(e, Error::NoDiscKey { .. } | Error::WholeDiscKeyMissing);
     let disc_has_vid = sidecar.is_some_and(|m| m.vid_fingerprint().is_some());
-    if missing && vid_in_hand.is_none() && disc_has_vid && vid_would_help {
+    if is_key_stop(&e) && vid_in_hand.is_none() && disc_has_vid && vid_would_help {
         tracing::info!(
             target: "freemkv::keys",
             code = libfreemkv::error::E_AACS_VID_NEEDS_DISC,

@@ -603,9 +603,10 @@ fn build_keyspec(credentials: Option<libfreemkv::DriveCredentials>) -> libfreemk
 
 // `raw_copy` is handed on but changes nothing in the scan: an unreadable AACS key file never
 // fails it (E7031 is recorded and keys are refused later).
-fn scan_options(raw_copy: bool) -> libfreemkv::ScanOptions {
+fn scan_options(raw_copy: bool, halt: &libfreemkv::Halt) -> libfreemkv::ScanOptions {
     libfreemkv::ScanOptions {
         raw_copy,
+        halt: Some(halt.clone()),
         ..Default::default()
     }
 }
@@ -666,21 +667,13 @@ fn open_scan_spec(
 ) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
     let mut session = libfreemkv::DiscSession::open_with(target, spec, halt)?;
     session.attach_progress(progress);
-    let opts = scan_options_with(raw_copy, halt);
+    let opts = scan_options(raw_copy, halt);
     scan_then_lock(
         session,
         |session| session.scan_with(opts).map(drop),
         // Lock the tray so the disc can't eject mid-rip; Drive::drop unlocks it.
         libfreemkv::DiscSession::lock_tray,
     )
-}
-
-// `scan_options` under the open's token (the `ScanOptions.halt` alias of `open_with`'s).
-fn scan_options_with(raw_copy: bool, halt: &libfreemkv::Halt) -> libfreemkv::ScanOptions {
-    libfreemkv::ScanOptions {
-        halt: Some(halt.clone()),
-        ..scan_options(raw_copy)
-    }
 }
 
 // Stop design v5 §4.2: `open_scan` "locks the tray after the scan (ET9)", so a scan that

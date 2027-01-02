@@ -12,6 +12,9 @@
 use libfreemkv::aacs::trace::ResolutionTrace;
 use libfreemkv::keys::{AcquireOptions, DecryptStatus, KeyRing, KeyScope};
 
+/// A result with the per-source walk of its key resolution.
+pub type Traced<T> = (crate::Result<T>, ResolutionTrace);
+
 /// Already-resolved key configuration, boundary-normalized by the calling
 /// shell. Each field's doc says what it means and does NOT mean.
 #[derive(Clone, Default)]
@@ -157,7 +160,7 @@ pub fn resolve_for_rip_observed(
     seed: Option<&KeyRing>,
     halt: Option<&libfreemkv::Halt>,
     progress: &libfreemkv::halt::Liveness,
-) -> (crate::Result<KeyRing>, ResolutionTrace) {
+) -> Traced<KeyRing> {
     resolve_traced(disc, reader, scope, sources, seed, halt, Some(progress))
 }
 
@@ -171,7 +174,7 @@ pub fn resolve_for_rip_traced(
     sources: &libfreemkv::KeySourceFactory,
     seed: Option<&KeyRing>,
     halt: Option<&libfreemkv::Halt>,
-) -> (crate::Result<KeyRing>, ResolutionTrace) {
+) -> Traced<KeyRing> {
     resolve_traced(disc, reader, scope, sources, seed, halt, None)
 }
 
@@ -201,7 +204,7 @@ pub fn resolve_loose_clip(
     clip: &std::path::Path,
     sources: &libfreemkv::KeySourceFactory,
     halt: Option<&libfreemkv::Halt>,
-) -> (crate::Result<Option<KeyRing>>, ResolutionTrace) {
+) -> Traced<Option<KeyRing>> {
     let Some(root) = libfreemkv::disc_root_of(clip) else {
         return (Ok(None), ResolutionTrace::new());
     };
@@ -259,7 +262,7 @@ fn resolve_traced(
     seed: Option<&KeyRing>,
     halt: Option<&libfreemkv::Halt>,
     progress: Option<&libfreemkv::halt::Liveness>,
-) -> (crate::Result<KeyRing>, ResolutionTrace) {
+) -> Traced<KeyRing> {
     let scope_log = format!("{scope:?}");
     let walk = std::sync::Mutex::new(ResolutionTrace::new());
     let req = Acquire {
