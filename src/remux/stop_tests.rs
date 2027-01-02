@@ -154,9 +154,9 @@ impl FakeIo {
                 op.cancel();
                 let t0 = Instant::now();
                 while t0.elapsed() < STOP_LATENCY {
-                    if let Err(e) = halt.check() {
+                    if halt.is_cancelled() {
                         self.dir_halted.store(true, Ordering::SeqCst);
-                        return Err(e.into());
+                        return Err(libfreemkv::Error::Halted.into());
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -197,7 +197,9 @@ impl RemuxIo for FakeIo {
             let start = Instant::now();
             let stalled = self.sync.stall_at.is_some_and(|k| i >= k);
             while stalled || start.elapsed() < self.sync.gap {
-                halt.check()?;
+                if halt.is_cancelled() {
+                    return Err(libfreemkv::Error::Halted.into());
+                }
                 if timer.poll(&p) == Stall::Expired {
                     return Err(libfreemkv::Error::SyncTimeout.into());
                 }

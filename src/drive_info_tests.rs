@@ -194,10 +194,10 @@ impl libfreemkv::ScsiTransport for FakeScsi {
         _direction: libfreemkv::scsi::DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> libfreemkv::Result<libfreemkv::scsi::ScsiResult> {
+    ) -> libfreemkv::scsi::Result<libfreemkv::scsi::ScsiResult> {
         self.seen.lock().unwrap().push(cdb.to_vec());
         if self.fail {
-            return Err(libfreemkv::Error::IoError {
+            return Err(libfreemkv::scsi::Error::IoError {
                 source: std::io::Error::other("gone"),
             });
         }
@@ -275,7 +275,7 @@ impl libfreemkv::ScsiTransport for Vendor {
         _direction: libfreemkv::scsi::DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> libfreemkv::Result<libfreemkv::scsi::ScsiResult> {
+    ) -> libfreemkv::scsi::Result<libfreemkv::scsi::ScsiResult> {
         self.seen.lock().unwrap().push(cdb.to_vec());
         data.fill(0x5A);
         if cdb.starts_with(&[0x3C, 0x02, 0xF1]) && self.sat {
@@ -339,8 +339,8 @@ impl libfreemkv::ScsiTransport for Refusing {
         _direction: libfreemkv::scsi::DataDirection,
         _data: &mut [u8],
         _timeout_ms: u32,
-    ) -> libfreemkv::Result<libfreemkv::scsi::ScsiResult> {
-        Err(libfreemkv::Error::ScsiError {
+    ) -> libfreemkv::scsi::Result<libfreemkv::scsi::ScsiResult> {
+        Err(libfreemkv::scsi::Error::ScsiError {
             opcode: cdb[0],
             status: self.status,
             sense: self.sense,

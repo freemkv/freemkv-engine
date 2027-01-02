@@ -7,7 +7,8 @@ use std::path::Path;
 
 /// Open the drive at `path` (no bring-up, no scan).
 pub fn open(path: &Path) -> crate::Result<libfreemkv::Drive> {
-    libfreemkv::Drive::open(path)
+    let drive = libfreemkv::Drive::open(path)?;
+    Ok(drive)
 }
 
 /// Open and bring up the drive `target` as a session under `spec`'s credentials, ready to
