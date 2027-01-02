@@ -73,12 +73,8 @@ fn sources_quiet(p: &KeyParams) -> Vec<Box<dyn freemkv_keysources::KeySource>> {
 
 // Neither the URL nor the check's text: a URL may carry credentials.
 fn warn_dropped_url(p: &KeyParams) {
-    if let Some(r) = key_url_rejection(p) {
-        tracing::warn!(
-            target: "freemkv::keys",
-            fault = ?r.fault,
-            "key_url dropped by the static check"
-        );
+    if key_url_rejection(p).is_some() {
+        tracing::warn!(target: "freemkv::keys", "key_url dropped by the static check");
     }
 }
 
