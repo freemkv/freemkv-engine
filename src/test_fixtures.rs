@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex};
 #[path = "../tests/common/disc.rs"]
 mod disc;
 pub(crate) use disc::blank_disc;
+#[path = "../tests/common/fn_reader.rs"]
+mod fn_reader;
+pub(crate) use fn_reader::{FnReader, fn_reader};
 
 pub(crate) const K1: [u8; 16] = *b"\xA1KU-E1 key one!!";
 pub(crate) const K2: [u8; 16] = *b"\xB2KU-E1 key two!!";
@@ -846,6 +849,100 @@ pub(crate) fn branch_titles() -> Vec<libfreemkv::DiscTitle> {
             title
         })
         .collect()
+}
+
+/// A disc of `sectors` sectors of `marker`, each starting with its own LBA (zeros alone for
+/// marker 0). A read `fail` answers with an error fails.
+pub(crate) fn marked(
+    sectors: u32,
+    marker: u8,
+    mut fail: impl FnMut(u32, u16) -> Option<libfreemkv::Error> + Send,
+) -> FnReader<impl FnMut(u32, u16, &mut [u8]) -> libfreemkv::Result<()> + Send> {
+    fn_reader(sectors, move |lba, count, buf: &mut [u8]| {
+        if let Some(e) = fail(lba, count) {
+            return Err(e);
+        }
+        buf.fill(marker);
+        if marker != 0 {
+            for (at, sector) in (lba..).zip(buf.chunks_mut(2048)) {
+                sector[..4].copy_from_slice(&at.to_le_bytes());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A disc of `sectors` zeroed sectors that all read.
+pub(crate) fn clean(sectors: u32) -> impl SectorSource {
+    marked(sectors, 0, |_, _| None)
+}
+
+/// A marginal (RECOVERED) read error at `lba`: a sweep skips it without its damage cooldown.
+pub(crate) fn marginal(lba: u32) -> libfreemkv::Error {
+    libfreemkv::Error::DiscRead {
+        sector: lba.into(),
+        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+        sense: Some(libfreemkv::scsi::ScsiSense {
+            sense_key: libfreemkv::scsi::SENSE_KEY_RECOVERED_ERROR,
+            asc: 0x17,
+            ascq: 0x01,
+        }),
+    }
+}
+
+/// Fails the first `times` reads that touch sector `bad` as [`marginal`].
+pub(crate) fn heals_after(
+    bad: u32,
+    mut times: u32,
+) -> impl FnMut(u32, u16) -> Option<libfreemkv::Error> + Send {
+    move |lba, count| {
+        let hit = lba <= bad && bad < lba + u32::from(count) && times > 0;
+        times -= u32::from(hit);
+        hit.then(|| marginal(bad))
+    }
+}
+
+/// A read the bus lost.
+pub(crate) fn dead_bus() -> libfreemkv::Error {
+    libfreemkv::Error::ScsiError {
+        opcode: libfreemkv::scsi::SCSI_READ_10,
+        status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+        sense: None,
+    }
+}
+
+/// Runs of sectors and their status, as a test writes a mapfile down.
+pub(crate) type Runs<'a> = &'a [(std::ops::Range<u64>, crate::SectorStatus)];
+
+/// An earlier rip at `iso`: an image of `image_sectors` of `fill` (0 sectors: no image), and a map
+/// of `disc` naming the `raw` mode that holds `runs`.
+pub(crate) fn plant(
+    disc: &Disc,
+    iso: &Path,
+    (fill, image_sectors): (u8, u32),
+    raw: Option<bool>,
+    runs: Runs<'_>,
+) {
+    if image_sectors > 0 {
+        std::fs::write(iso, vec![fill; image_sectors as usize * 2048]).unwrap();
+    }
+    let (path, total) = (disc.mapfile_for(iso), disc.capacity_bytes);
+    let mut map = crate::Mapfile::create(&path, total, "t").unwrap();
+    if let Some(raw) = raw {
+        map.set_raw(raw);
+    }
+    for (sectors, status) in runs {
+        let (pos, len) = (sectors.start * 2048, (sectors.end - sectors.start) * 2048);
+        map.record(pos, len, *status).unwrap();
+    }
+    map.flush().unwrap();
+}
+
+/// Changes the map at `path`.
+pub(crate) fn edit_map(path: &Path, edit: impl FnOnce(&mut crate::Mapfile)) {
+    let mut map = crate::Mapfile::load(path).unwrap();
+    edit(&mut map);
+    map.flush().unwrap();
 }
 
 /// A clear disc of `titles`.
