@@ -21,6 +21,7 @@ project follows semantic versioning.
 - `KeySource`, `ResolveCtx` and `UnitKeyResolution` are those of `freemkv_keysources::source`. A source of your own returns `freemkv_keysources::Error`; the error codes a run reports are the same.
 - `USING_THE_ENGINE.md` is rewritten around `Plan`, `run` and `run_with`, which is how the freemkv programs use the engine.
 - The engine builds with a libfreemkv whose file-system calls return an error type of their own, and whose `ContentFormat` may gain formats. A title of a format it does not know is timed like a DVD where its size or length is missing.
+- **The key trace tells when a disc that the keydb does not list lacks only its Volume ID.** The keydb can open such a disc with its processing and device keys. The step is then `NoEntry`, `NoVid` with the outcome `MissingVid`; `NoEntry` alone still means that the keydb has nothing for the disc.
 
 ### Removed
 

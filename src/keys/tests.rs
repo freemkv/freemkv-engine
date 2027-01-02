@@ -3024,6 +3024,49 @@ fn a_matched_miss_keeps_its_reason_in_the_trace() {
     );
 }
 
+/// A keydb can open a disc that it does not list, with its processing keys and the disc's VID.
+/// When only the VID is missing, the trace says so, and not just that there is no entry.
+#[test]
+fn an_unlisted_disc_that_lacks_only_its_vid_says_so_in_the_trace() {
+    use crate::aacs::trace::{KeyNode, KeyOutcome};
+    let mut fx = two_units();
+    let aacs = fx.disc.aacs.as_mut().unwrap();
+    aacs.volume_id = [0u8; 16];
+    aacs.mkb = crate::test_util::mkb(1, &[0x07; 16], &[0x09; 16]).into();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keydb.cfg");
+    let other = format!(
+        "0x{} = Other | V | 0x{}\n",
+        "11".repeat(20),
+        "22".repeat(16)
+    );
+    let steps = |pk: &str| {
+        std::fs::write(&path, format!("| PK | 0x{}\n{other}", pk.repeat(16))).unwrap();
+        let path = path.clone();
+        let sources: KeySourceFactory = Arc::new(move || {
+            vec![Box::new(freemkv_keysources::KeydbSource::new(path.clone())) as Box<dyn KeySource>]
+        });
+        let scope = KeyScope::Titles(vec![0]);
+        let (r, trace) =
+            resolve_for_rip_traced(&fx.disc, &mut fx.source(), scope, &sources, None, None);
+        assert_eq!(code(r), E7022);
+        trace.keys
+    };
+    for (pk, path, outcome) in [
+        (
+            "07",
+            vec![KeyNode::NoEntry, KeyNode::NoVid],
+            KeyOutcome::MissingVid,
+        ),
+        ("08", vec![KeyNode::NoEntry], KeyOutcome::NoKey),
+    ] {
+        let steps = steps(pk);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!((&steps[0].path, steps[0].outcome), (&path, outcome));
+        assert_eq!(steps[0].store_entries, Some(1));
+    }
+}
+
 /// J23: a keydb entry with partial stored unit keys plus a Km but no VID still reports the
 /// Km path (`NoVid`), so the VID would help the unit keys it lacks.
 #[test]
