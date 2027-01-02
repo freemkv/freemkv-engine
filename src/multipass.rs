@@ -55,7 +55,7 @@ use loss::{end_of_recovery_lost_ms, interrupted_severity, loss_is_unscopable};
 use titles::{titles_abort_lost_bytes, titles_lost_ms};
 
 /// Bytes in one optical sector — the unit damage is scored in.
-pub(crate) const SECTOR_BYTES: u64 = 2048;
+pub(crate) use libfreemkv::consts::SECTOR_BYTES_U64 as SECTOR_BYTES;
 
 /// The mapfile sector statuses that count as "still bad" (not yet recovered)
 /// for the muxable-scope convergence check.

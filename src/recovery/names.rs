@@ -13,12 +13,12 @@
 
 use super::image_file::open_as_is;
 use super::mapfile::{self, Mapfile, SectorStatus};
+use super::section_recover::SECTOR;
 use crate::if_found;
 use libfreemkv::whole_disc::{DecryptedNames, ImageNames, NamesKept};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const SECTOR: u64 = 2048;
 const MAGIC: &[u8; 8] = b"FMKVUND4";
 // Header: magic, state, image length, record count, FNV-1a of all but the state byte; then
 // per record lba, fill flag, mapfile status at plan time, planned bytes, original bytes.

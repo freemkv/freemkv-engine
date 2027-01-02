@@ -15,7 +15,7 @@ use libfreemkv::scsi::SenseFamily;
 use libfreemkv::sector::SectorSource;
 
 /// One 2048-byte sector.
-pub(super) const SECTOR: u64 = 2048;
+pub(super) use libfreemkv::consts::SECTOR_BYTES_U64 as SECTOR;
 /// Batch size a linear handler reads at once (sectors). A failed batch is left
 /// bad whole (no per-sector re-read); Bisect salvages readable islands in it.
 const BATCH_SECTORS: u64 = 32;
