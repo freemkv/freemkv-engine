@@ -1,52 +1,72 @@
-//! Recovery regression tests relocated from `libfreemkv`'s `src/disc/mod.rs`
-//! inline test module when the recovery strategy moved into this crate.
-//!
-//! They drive the public `copy` / `sweep` / `patch` verbs end-to-end against a
-//! synthetic `SectorSource`, so they live in `tests/` rather than inline: they
-//! guard the copy-dispatch tree, the resume/mapfile reconciliation matrix, the
-//! pre-flight decrypt gate, and the Pass-1 damage-jump bookkeeping.
+//! The public `copy` / `sweep` / `patch` verbs end-to-end against a synthetic `SectorSource`: the
+//! copy-dispatch tree, the resume/mapfile reconciliation matrix, the pre-flight decrypt gate, and
+//! the Pass-1 damage-jump bookkeeping.
 
 #[path = "common/disc.rs"]
 mod disc;
 
 use disc::blank_disc;
-use freemkv_engine::{
-    CopyOptions, DamageSeverity, Mapfile, SectorStatus, SweepOptions, classify_damage,
-};
+use freemkv_engine::{CopyOptions, Mapfile, SectorStatus, SweepOptions};
 use libfreemkv::disc::AacsState;
 use libfreemkv::{ContentFormat, Disc, DiscFormat};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-// ─── classify_damage severity thresholds ────────────────────────────────────
-
-#[test]
-fn clean_when_no_damage() {
-    assert_eq!(classify_damage(0, 0.0), DamageSeverity::Clean);
-}
-#[test]
-fn cosmetic_for_a_handful() {
-    assert_eq!(classify_damage(1, 5.0), DamageSeverity::Cosmetic);
-    assert_eq!(classify_damage(50, 999.0), DamageSeverity::Cosmetic);
-}
-#[test]
-fn moderate_threshold_by_sectors() {
-    assert_eq!(classify_damage(51, 0.0), DamageSeverity::Moderate);
-}
-#[test]
-fn moderate_threshold_by_time() {
-    assert_eq!(classify_damage(10, 1_000.0), DamageSeverity::Moderate);
-}
-#[test]
-fn serious_threshold_by_sectors() {
-    assert_eq!(classify_damage(500, 0.0), DamageSeverity::Serious);
-}
-#[test]
-fn serious_threshold_by_time() {
-    assert_eq!(classify_damage(10, 30_000.0), DamageSeverity::Serious);
+// What a pass asked of the drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriveEvent {
+    /// A read, and the `recovery` (in-drive retry) flag it carried.
+    Read {
+        lba: u32,
+        count: u16,
+        ok: bool,
+        recovery: bool,
+    },
+    /// A `SET CD SPEED`.
+    Speed(u16),
 }
 
+// A drive whose sectors each hold `lba_byte`. A read over a sector of `bad` fails whole.
 struct MockReader {
-    total_sectors: u32,
-    bad_sectors: std::collections::HashSet<u32>,
+    sectors: u32,
+    bad: HashSet<u32>,
+    /// A halt flag to raise once this many reads were asked for.
+    halt_after: Option<(usize, Arc<AtomicBool>)>,
+    events: Vec<DriveEvent>,
+}
+
+impl MockReader {
+    fn clean(sectors: u32) -> Self {
+        Self::with_bad(sectors, [])
+    }
+
+    fn with_bad(sectors: u32, bad: impl IntoIterator<Item = u32>) -> Self {
+        MockReader {
+            sectors,
+            bad: bad.into_iter().collect(),
+            halt_after: None,
+            events: Vec::new(),
+        }
+    }
+
+    // The sectors asked for, per read, and whether it was served.
+    fn reads(&self) -> Vec<(std::ops::Range<u32>, bool)> {
+        let read = |e: &DriveEvent| match *e {
+            DriveEvent::Read { lba, count, ok, .. } => Some((lba..lba + u32::from(count), ok)),
+            DriveEvent::Speed(_) => None,
+        };
+        self.events.iter().filter_map(read).collect()
+    }
+
+    // Every sector asked for.
+    fn lbas(&self) -> HashSet<u32> {
+        self.reads()
+            .into_iter()
+            .flat_map(|(lbas, _)| lbas)
+            .collect()
+    }
 }
 
 impl libfreemkv::sector::SectorSource for MockReader {
@@ -55,30 +75,45 @@ impl libfreemkv::sector::SectorSource for MockReader {
         lba: u32,
         count: u16,
         buf: &mut [u8],
-        _recovery: bool,
+        recovery: bool,
     ) -> libfreemkv::error::Result<usize> {
-        let n = count as usize * 2048;
-        for i in 0..count {
-            if self.bad_sectors.contains(&(lba + i as u32)) {
-                return Err(libfreemkv::error::Error::DiscRead {
-                    sector: (lba + i as u32) as u64,
-                    status: Some(0x02),
-                    sense: Some(libfreemkv::ScsiSense {
-                        sense_key: 0x02,
-                        asc: 0x04,
-                        ascq: 0x3E,
-                    }),
-                });
-            }
+        let bad = (lba..lba + u32::from(count)).find(|l| self.bad.contains(l));
+        let ok = bad.is_none();
+        self.events.push(DriveEvent::Read {
+            lba,
+            count,
+            ok,
+            recovery,
+        });
+        if let Some((after, halt)) = &self.halt_after
+            && self.reads().len() >= *after
+        {
+            halt.store(true, Ordering::Relaxed);
         }
-        for i in 0..count as usize {
-            buf[i * 2048..(i + 1) * 2048].fill(lba_byte(lba + i as u32));
+        if let Some(bad) = bad {
+            return Err(libfreemkv::error::Error::DiscRead {
+                sector: bad.into(),
+                status: Some(0x02),
+                sense: Some(libfreemkv::ScsiSense {
+                    sense_key: 0x02,
+                    asc: 0x04,
+                    ascq: 0x3E,
+                }),
+            });
+        }
+        let n = count as usize * 2048;
+        for (at, sector) in (lba..).zip(buf[..n].chunks_mut(2048)) {
+            sector.fill(lba_byte(at));
         }
         Ok(n)
     }
 
     fn capacity_sectors(&self) -> u32 {
-        self.total_sectors
+        self.sectors
+    }
+
+    fn set_speed(&mut self, kbs: u16) {
+        self.events.push(DriveEvent::Speed(kbs));
     }
 }
 
@@ -100,6 +135,18 @@ fn assert_lba_stamped(img: &[u8], lbas: std::ops::Range<u32>) {
     }
 }
 
+const SEC: u64 = libfreemkv::consts::SECTOR_BYTES_U64;
+
+// The mapfile of `disc`'s image at `iso`: `runs` of sectors, and the rest NonTried.
+fn plant_map(disc: &Disc, iso: &Path, runs: &[(std::ops::Range<u32>, SectorStatus)]) {
+    let mut map = Mapfile::create(&disc.mapfile_for(iso), disc.capacity_bytes, "test").unwrap();
+    for (lbas, status) in runs {
+        map.record(lbas.start as u64 * SEC, lbas.len() as u64 * SEC, *status)
+            .unwrap();
+    }
+    map.flush().unwrap();
+}
+
 fn make_test_disc(sectors: u32, name: &str) -> Disc {
     Disc {
         volume_id: name.into(),
@@ -112,7 +159,7 @@ fn make_test_disc(sectors: u32, name: &str) -> Disc {
 // never mistaken for this run's.
 #[cfg(unix)]
 fn unique_title(prefix: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -139,16 +186,9 @@ fn multipass_copy_over_bad_sectors_returns_a_damage_report_not_an_error() {
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("test.iso");
     let sectors: u32 = 1000;
-    let bad: std::collections::HashSet<u32> = [500u32, 501, 502].into_iter().collect();
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: bad,
-    };
+    let mut reader = MockReader::with_bad(sectors, [500, 501, 502]);
     let disc = make_test_disc(sectors, "T1");
-    let opts = CopyOptions {
-        multipass: true,
-        ..Default::default()
-    };
+    let opts = multipass_copy_opts();
     let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts)
         .expect("a multipass copy over bad sectors is a reported result, not an Err");
     // `is_ok()` alone constrained nothing. Three bad sectors must show up as
@@ -176,10 +216,7 @@ fn copy_decrypting_aacs_no_key_errors_and_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("garbage.iso");
     let sectors: u32 = 999; // 3-aligned for AACS units
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let mut disc = make_test_disc(sectors, "UHD");
     disc.encrypted = true;
     disc.aacs = Some(aacs_v2()); // encrypted, no unit key → None
@@ -211,16 +248,11 @@ fn copy_raw_aacs_no_key_proceeds() {
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("raw.iso");
     let sectors: u32 = 999;
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let mut disc = make_test_disc(sectors, "UHD");
     disc.encrypted = true;
     disc.aacs = Some(aacs_v2());
-    let opts = CopyOptions {
-        ..Default::default()
-    };
+    let opts = CopyOptions::default();
     let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts)
         .expect("--raw copy of an encrypted disc must proceed (the encrypted image is the goal)");
     // Mirror of the blocked case above (checks the ISO is EMPTY). `is_ok()`
@@ -243,18 +275,11 @@ fn copy_raw_aacs_no_key_proceeds() {
 #[test]
 fn sweep_to_dev_null_real() {
     let sectors: u32 = 1000;
-    let bad: std::collections::HashSet<u32> = [500u32, 501, 502].into_iter().collect();
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: bad,
-    };
+    let mut reader = MockReader::with_bad(sectors, [500, 501, 502]);
     let disc = make_test_disc(sectors, &unique_title("T2"));
-    let _cleanup = CleanupGuard(disc.mapfile_for(std::path::Path::new("/dev/null")));
-    let opts = CopyOptions {
-        multipass: true,
-        ..Default::default()
-    };
-    let result = freemkv_engine::copy(&disc, &mut reader, std::path::Path::new("/dev/null"), &opts)
+    let _cleanup = CleanupGuard(disc.mapfile_for(Path::new("/dev/null")));
+    let opts = multipass_copy_opts();
+    let result = freemkv_engine::copy(&disc, &mut reader, Path::new("/dev/null"), &opts)
         .expect("sweep to /dev/null must not fail with ENODEV");
     // `is_ok()` alone constrained nothing. Like the regular-file multipass test,
     // accounting must show the damage: a sink swallowing bytes excuses nothing.
@@ -280,24 +305,16 @@ fn sweep_marks_bad_region_nontrimmed_and_engages_damage_jump() {
     let sectors: u32 = 1000;
     // One bad sector at LBA 320 fails the entire ECC batch [320,352).
     // batch=32 for UHD, so [0,320) = 10 clean batches before the failure.
-    let bad: std::collections::HashSet<u32> = [320u32].into_iter().collect();
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: bad,
-    };
+    let mut reader = MockReader::with_bad(sectors, [320]);
     let disc = make_test_disc(sectors, "DJ");
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("dj.iso");
-    let opts = SweepOptions {
-        skip_on_error: true, // multipass → damage-jump engaged
-        ..Default::default()
-    };
+    let opts = plain_sweep_opts(false, true);
     freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts).expect("sweep");
 
     let mf = Mapfile::load(&disc.mapfile_for(&iso_path)).expect("load mapfile");
     let good = mf.ranges_with(&[SectorStatus::Finished]);
     let bad_ranges = mf.ranges_with(&[SectorStatus::NonTrimmed]);
-    const SEC: u64 = libfreemkv::consts::SECTOR_BYTES_U64;
     let disc_bytes = sectors as u64 * SEC;
 
     // The first failing batch starts at LBA 320; everything before it read
@@ -377,15 +394,9 @@ fn sweep_resume_downgrades_on_size_mismatch() {
 
     // First sweep: a small disc → mapfile sized to small_sectors.
     let small_sectors: u32 = 500;
-    let mut small_reader = MockReader {
-        total_sectors: small_sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut small_reader = MockReader::clean(small_sectors);
     let small_disc = make_test_disc(small_sectors, "SMALL");
-    let opts0 = SweepOptions {
-        skip_on_error: true,
-        ..Default::default()
-    };
+    let opts0 = plain_sweep_opts(false, true);
     freemkv_engine::sweep(&small_disc, &mut small_reader, &iso_path, &opts0)
         .expect("initial small sweep");
     let mf = small_disc.mapfile_for(&iso_path);
@@ -398,10 +409,7 @@ fn sweep_resume_downgrades_on_size_mismatch() {
     // Now a LARGER disc resumes against that stale (under-cover) mapfile.
     // The reconciliation must force a fresh full sweep of the big disc.
     let big_sectors: u32 = 2000;
-    let mut big_reader = MockReader {
-        total_sectors: big_sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut big_reader = MockReader::clean(big_sectors);
     let big_disc = make_test_disc(big_sectors, "BIG");
     let opts_resume = SweepOptions {
         resume: true,
@@ -439,14 +447,8 @@ fn sweep_resume_downgrades_on_zero_iso_with_progress_mapfile() {
     let disc = make_test_disc(sectors, "ZEROED");
 
     // First sweep: clean disc → ISO fully written, mapfile all-Finished.
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-    let opts0 = SweepOptions {
-        skip_on_error: true,
-        ..Default::default()
-    };
+    let mut reader = MockReader::clean(sectors);
+    let opts0 = plain_sweep_opts(false, true);
     freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts0).expect("initial clean sweep");
     let mf = disc.mapfile_for(&iso_path);
     let loaded = Mapfile::load(&mf).unwrap();
@@ -471,10 +473,7 @@ fn sweep_resume_downgrades_on_zero_iso_with_progress_mapfile() {
 
     // Resume sweep: must downgrade to a fresh FULL sweep, re-reading every
     // range (including the formerly-Finished ones).
-    let mut reader2 = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader2 = MockReader::clean(sectors);
     let opts_resume = SweepOptions {
         resume: true,
         ..opts0
@@ -522,15 +521,8 @@ fn sweep_resume_downgrades_on_corrupt_mapfile() {
         "precondition: the planted mapfile must be unparseable"
     );
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-    let opts = SweepOptions {
-        resume: true,
-        skip_on_error: true,
-        ..Default::default()
-    };
+    let mut reader = MockReader::clean(sectors);
+    let opts = plain_sweep_opts(true, true);
     let result = freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts)
         .expect("resume sweep on corrupt mapfile");
 
@@ -567,14 +559,8 @@ fn sweep_fresh_aborts_when_stale_mapfile_unremovable() {
     std::fs::create_dir_all(&mf).unwrap();
     std::fs::write(mf.join("occupant"), b"x").unwrap();
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-    let opts = SweepOptions {
-        skip_on_error: true,
-        ..Default::default()
-    };
+    let mut reader = MockReader::clean(sectors);
+    let opts = plain_sweep_opts(false, true);
     let result = freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts);
     assert!(
         result.is_err(),
@@ -595,13 +581,7 @@ fn sweep_fresh_refuses_to_inherit_a_stale_mapfile_it_cannot_remove() {
     let iso_path = dir.join("stale.iso");
     let sectors: u32 = 64;
     let disc = make_test_disc(sectors, "STALE");
-    let mf_path = disc.mapfile_for(&iso_path);
-    {
-        let mut mf = Mapfile::create(&mf_path, sectors as u64 * 2048, "test").unwrap();
-        mf.record(0, sectors as u64 * 2048, SectorStatus::Finished)
-            .unwrap();
-        mf.flush().unwrap();
-    }
+    plant_map(&disc, &iso_path, &[(0..sectors, SectorStatus::Finished)]);
     let sentinel = vec![0x55u8; sectors as usize * 2048];
     std::fs::write(&iso_path, &sentinel).unwrap();
     struct Restore(std::path::PathBuf);
@@ -617,10 +597,7 @@ fn sweep_fresh_refuses_to_inherit_a_stale_mapfile_it_cannot_remove() {
         return;
     }
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let r = freemkv_engine::sweep(
         &disc,
         &mut reader,
@@ -653,16 +630,11 @@ impl Drop for CleanupGuard {
 #[test]
 fn sweep_dev_null_full_good() {
     let sectors: u32 = 2000;
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let disc = make_test_disc(sectors, &unique_title("T3"));
-    let _cleanup = CleanupGuard(disc.mapfile_for(std::path::Path::new("/dev/null")));
-    let opts = CopyOptions {
-        ..Default::default()
-    };
-    let result = freemkv_engine::copy(&disc, &mut reader, std::path::Path::new("/dev/null"), &opts);
+    let _cleanup = CleanupGuard(disc.mapfile_for(Path::new("/dev/null")));
+    let opts = CopyOptions::default();
+    let result = freemkv_engine::copy(&disc, &mut reader, Path::new("/dev/null"), &opts);
     assert!(
         result.is_ok(),
         "full-good sweep to /dev/null should succeed: {:?}",
@@ -677,203 +649,76 @@ fn sweep_dev_null_full_good() {
 // (NonTrimmed) bytes also remain; it must route to a resume sweep first.
 #[test]
 fn resume_sweeps_nontried_tail_even_with_retryable_present() {
-    use std::collections::HashSet;
-    use std::sync::{Arc, Mutex};
-
-    // Reader that records every LBA it is asked to read.
-    struct TrackingReader {
-        total_sectors: u32,
-        reads: Arc<Mutex<HashSet<u32>>>,
-    }
-    impl libfreemkv::sector::SectorSource for TrackingReader {
-        fn read_sectors(
-            &mut self,
-            lba: u32,
-            count: u16,
-            buf: &mut [u8],
-            _recovery: bool,
-        ) -> libfreemkv::error::Result<usize> {
-            {
-                let mut r = self.reads.lock().unwrap();
-                for i in 0..count as u32 {
-                    r.insert(lba + i);
-                }
-            }
-            let n = count as usize * 2048;
-            buf[..n].fill(0xAA);
-            Ok(n)
-        }
-        fn capacity_sectors(&self) -> u32 {
-            self.total_sectors
-        }
-    }
-
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("test.iso");
     let sectors: u32 = 200;
     let disc = make_test_disc(sectors, "T6Tail");
-
-    // Pre-build a mapfile covering the whole disc: [0..100) Finished,
-    // [100..150) NonTrimmed (retryable), [150..200) NonTried (un-swept tail).
-    let mf_path = disc.mapfile_for(&iso_path);
-    {
-        let mut mf = Mapfile::create(&mf_path, sectors as u64 * 2048, "test").unwrap();
-        mf.record(0, 100 * 2048, SectorStatus::Finished).unwrap();
-        mf.record(100 * 2048, 50 * 2048, SectorStatus::NonTrimmed)
-            .unwrap();
-        // [150..200) stays NonTried from create()'s initial region.
-        mf.flush().unwrap();
-
-        // Sanity on the constructed state.
-        let st = mf.stats();
-        assert!(st.bytes_nontried > 0, "must have a NonTried tail");
-        assert!(st.bytes_retryable > 0, "must have retryable bytes too");
-        assert_eq!(mf.total_size(), sectors as u64 * 2048);
-    }
-    // The ISO file must exist for the sweep to write into.
+    // [150..200) stays NonTried: the un-swept tail.
+    let runs = [
+        (0..100, SectorStatus::Finished),
+        (100..150, SectorStatus::NonTrimmed),
+    ];
+    plant_map(&disc, &iso_path, &runs);
     std::fs::write(&iso_path, vec![0u8; sectors as usize * 2048]).unwrap();
 
-    let reads = Arc::new(Mutex::new(HashSet::new()));
-    let mut reader = TrackingReader {
-        total_sectors: sectors,
-        reads: reads.clone(),
-    };
-    let opts = CopyOptions {
-        multipass: true,
-        ..Default::default()
-    };
-    let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts);
-    assert!(result.is_ok(), "resume copy failed: {:?}", result.err());
+    let mut reader = MockReader::clean(sectors);
+    freemkv_engine::copy(&disc, &mut reader, &iso_path, &multipass_copy_opts())
+        .expect("resume copy");
 
-    // The un-swept tail [150..200) MUST have been read by the resume sweep —
-    // ALL of it. `.any()` here accepted one sector of fifty, which is the
-    // shape of a resume that starts the tail and stops.
-    let got = reads.lock().unwrap();
-    let missed: Vec<u32> = (150u32..200).filter(|lba| !got.contains(lba)).collect();
+    // ALL of the un-swept tail was read, and none of the Finished prefix.
+    let got = reader.lbas();
+    let missed: Vec<u32> = (150..200).filter(|lba| !got.contains(lba)).collect();
     assert!(
         missed.is_empty(),
         "resume must sweep the WHOLE NonTried tail; these sectors were never read: {missed:?}"
     );
-    // And it must not have re-read the Finished prefix.
-    let refetched: Vec<u32> = (0u32..100).filter(|lba| got.contains(lba)).collect();
+    let refetched: Vec<u32> = (0..100).filter(|lba| got.contains(lba)).collect();
     assert!(
         refetched.is_empty(),
         "the Finished prefix must not be re-read on a resume: {refetched:?}"
     );
 }
 
-// Regression (rc.6): a PLAIN (non-`--multipass`) copy interrupted by Ctrl-C must RESUME on
-// re-issue, not restart from sector 0 (CLI promises this).
+// A copy interrupted by a Stop resumes when it is issued again, in either mode: it sweeps the
+// NonTried tail, and neither reads the Finished prefix again nor truncates it.
 #[test]
-fn plain_copy_resumes_nontried_tail_after_interrupt() {
-    use std::collections::HashSet;
-    use std::sync::{Arc, Mutex};
+fn a_copy_resumes_the_nontried_tail_after_an_interrupt() {
+    for multipass in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso_path = tmp.path().join("test.iso");
+        let sectors: u32 = 200;
+        let disc = make_test_disc(sectors, "Resume");
+        plant_map(&disc, &iso_path, &[(0..100, SectorStatus::Finished)]);
+        // What the interrupted run wrote.
+        let mut prior = vec![0u8; sectors as usize * 2048];
+        prior[..100 * 2048].fill(0xFF);
+        std::fs::write(&iso_path, prior).unwrap();
 
-    // Reader that records every LBA it is asked to read.
-    struct TrackingReader {
-        total_sectors: u32,
-        reads: Arc<Mutex<HashSet<u32>>>,
+        let mut reader = MockReader::clean(sectors);
+        let opts = CopyOptions {
+            multipass,
+            ..Default::default()
+        };
+        let r = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).expect("resume copy");
+
+        assert_eq!(
+            reader.lbas(),
+            (100..200).collect::<HashSet<_>>(),
+            "multipass={multipass}: the whole NonTried tail is read, and nothing else"
+        );
+        assert_eq!(r.bytes_good, sectors as u64 * 2048);
+        let map = Mapfile::load(&disc.mapfile_for(&iso_path)).unwrap();
+        assert_eq!(map.stats().bytes_nontried, 0);
+
+        // The tail carries the reader's data; the prefix keeps what was there.
+        let img = std::fs::read(&iso_path).unwrap();
+        assert_eq!(img.len(), sectors as usize * 2048);
+        assert_lba_stamped(&img, 100..200);
+        assert!(
+            img[..100 * 2048].iter().all(|&b| b == 0xFF),
+            "multipass={multipass}: the Finished prefix must be left untouched"
+        );
     }
-    impl libfreemkv::sector::SectorSource for TrackingReader {
-        fn read_sectors(
-            &mut self,
-            lba: u32,
-            count: u16,
-            buf: &mut [u8],
-            _recovery: bool,
-        ) -> libfreemkv::error::Result<usize> {
-            {
-                let mut r = self.reads.lock().unwrap();
-                for i in 0..count as u32 {
-                    r.insert(lba + i);
-                }
-            }
-            let n = count as usize * 2048;
-            buf[..n].fill(0xAA);
-            Ok(n)
-        }
-        fn capacity_sectors(&self) -> u32 {
-            self.total_sectors
-        }
-    }
-
-    let tmp = tempfile::tempdir().unwrap();
-    let iso_path = tmp.path().join("test.iso");
-    let sectors: u32 = 200;
-    let disc = make_test_disc(sectors, "PlainResume");
-
-    // Pre-build a mapfile mimicking an interrupted plain sweep:
-    //   [0..100)   Finished  (already written before Ctrl-C)
-    //   [100..200) NonTried  (un-swept tail)
-    let mf_path = disc.mapfile_for(&iso_path);
-    {
-        let mut mf = Mapfile::create(&mf_path, sectors as u64 * 2048, "test").unwrap();
-        mf.record(0, 100 * 2048, SectorStatus::Finished).unwrap();
-        // [100..200) stays NonTried from create()'s initial region.
-        mf.flush().unwrap();
-
-        let st = mf.stats();
-        assert!(st.bytes_nontried > 0, "must have a NonTried tail");
-        assert_eq!(st.bytes_retryable, 0, "plain interrupt leaves no retryable");
-        assert_eq!(mf.total_size(), sectors as u64 * 2048);
-    }
-    // The ISO file must already exist (it was being written before the
-    // interrupt) so the resume opens it rather than recreating it.
-    let mut prior = vec![0u8; sectors as usize * 2048];
-    prior[..100 * 2048].fill(0x55);
-    std::fs::write(&iso_path, prior).unwrap();
-
-    let reads = Arc::new(Mutex::new(HashSet::new()));
-    let mut reader = TrackingReader {
-        total_sectors: sectors,
-        reads: reads.clone(),
-    };
-    // PLAIN copy — multipass: false. This is the path the bug broke.
-    let opts = CopyOptions {
-        ..Default::default()
-    };
-    let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts);
-    assert!(
-        result.is_ok(),
-        "plain resume copy failed: {:?}",
-        result.err()
-    );
-
-    let got = reads.lock().unwrap();
-    // The NonTried tail [100..200) MUST have been read by the resume sweep.
-    let tail_unread: Vec<u32> = (100u32..200).filter(|lba| !got.contains(lba)).collect();
-    assert!(
-        tail_unread.is_empty(),
-        "plain copy must resume-sweep the whole NonTried tail; never read: {tail_unread:?}"
-    );
-    // The Finished prefix [0..100) must NOT be re-read — that would mean a
-    // restart-from-zero (the bug), not a resume.
-    let prefix_reread = (0u32..100).any(|lba| got.contains(&lba));
-    assert!(
-        !prefix_reread,
-        "plain copy must NOT re-read the already-Finished prefix (it restarted from sector 0)"
-    );
-
-    // The mapfile must now be fully Finished (disc fully swept on resume).
-    let reloaded = Mapfile::load(&mf_path).unwrap();
-    assert_eq!(
-        reloaded.stats().bytes_nontried,
-        0,
-        "resume sweep must clear the NonTried tail"
-    );
-
-    // The bytes must land too: the tail carries the reader's data, the
-    // already-Finished prefix keeps what the interrupted run left there.
-    let img = std::fs::read(&iso_path).unwrap();
-    assert_eq!(img.len(), sectors as usize * 2048);
-    assert!(
-        img[100 * 2048..].iter().all(|&b| b == 0xAA),
-        "the resumed tail must hold the data the sweep read"
-    );
-    assert!(
-        img[..100 * 2048].iter().all(|&b| b == 0x55),
-        "the Finished prefix must be left untouched"
-    );
 }
 
 #[test]
@@ -881,17 +726,10 @@ fn a_second_copy_pass_clears_the_damage_a_sweep_left() {
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("test.iso");
     let sectors: u32 = 500;
-    let bad: std::collections::HashSet<u32> = [100u32, 200, 300].into_iter().collect();
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: bad.clone(),
-    };
+    let mut reader = MockReader::with_bad(sectors, [100, 200, 300]);
     let disc = make_test_disc(sectors, "T4");
 
-    let sweep_opts = CopyOptions {
-        multipass: true,
-        ..Default::default()
-    };
+    let sweep_opts = multipass_copy_opts();
     let sweep_result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &sweep_opts)
         .expect("a sweep over bad sectors is a result, not an Err");
     // Without this the second pass could "complete" a rip that never had damage.
@@ -904,14 +742,8 @@ fn a_second_copy_pass_clears_the_damage_a_sweep_left() {
         "the first pass must leave damage for the second to clear"
     );
 
-    let mut reader2 = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-    let patch_opts = CopyOptions {
-        multipass: true,
-        ..Default::default()
-    };
+    let mut reader2 = MockReader::clean(sectors);
+    let patch_opts = multipass_copy_opts();
     let patch_result = freemkv_engine::copy(&disc, &mut reader2, &iso_path, &patch_opts);
     assert!(
         patch_result.is_ok(),
@@ -937,9 +769,8 @@ fn a_second_copy_pass_clears_the_damage_a_sweep_left() {
 #[cfg(unix)]
 #[test]
 fn patch_dev_null_direct() {
-    let dev_null = std::path::Path::new("/dev/null");
+    let dev_null = Path::new("/dev/null");
     let sectors: u32 = 500;
-    let bad: std::collections::HashSet<u32> = [100u32, 200, 300].into_iter().collect();
     let disc = make_test_disc(sectors, &unique_title("T5"));
     // Own the shared temp mapfile path for the whole test: removed up front so
     // a leftover from an earlier run cannot be resumed, and on the way out so
@@ -948,17 +779,9 @@ fn patch_dev_null_direct() {
     let _ = std::fs::remove_file(&map_path);
     let _cleanup = CleanupGuard(map_path.clone());
 
-    let opts = || CopyOptions {
-        multipass: true,
-        ..Default::default()
-    };
-
     // Pass 1: three dead sectors, so the sweep leaves real damage behind.
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: bad.clone(),
-    };
-    let sweep = freemkv_engine::copy(&disc, &mut reader, dev_null, &opts())
+    let mut reader = MockReader::with_bad(sectors, [100, 200, 300]);
+    let sweep = freemkv_engine::copy(&disc, &mut reader, dev_null, &multipass_copy_opts())
         .expect("a sweep to /dev/null must not fail with ENODEV");
     assert!(
         !sweep.complete,
@@ -976,11 +799,8 @@ fn patch_dev_null_direct() {
 
     // Pass 2: the same disc on a drive that can now read everything. The patch
     // resumes from that mapfile and must clear the damage.
-    let mut reader2 = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-    let patched = freemkv_engine::copy(&disc, &mut reader2, dev_null, &opts())
+    let mut reader2 = MockReader::clean(sectors);
+    let patched = freemkv_engine::copy(&disc, &mut reader2, dev_null, &multipass_copy_opts())
         .expect("a patch pass to /dev/null must not fail");
     assert!(
         patched.complete,
@@ -1000,14 +820,9 @@ fn sweep_pipeline_full_good_100_batches() {
     // 6000 sectors / 60-sector default batch = exactly 100
     // produce/consume cycles through the pipeline.
     let sectors: u32 = 6000;
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let disc = make_test_disc(sectors, "TPipeline100");
-    let opts = CopyOptions {
-        ..Default::default()
-    };
+    let opts = CopyOptions::default();
     let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts);
     let r = result.expect("100-batch clean sweep should succeed");
     assert!(r.complete, "complete=true expected");
@@ -1027,66 +842,6 @@ fn sweep_pipeline_full_good_100_batches() {
     assert_eq!(meta.len(), sectors as u64 * 2048);
 }
 
-// copy() dispatch with covers_disc=true, retryable=0, nontried>0 must route
-// to a resumed sweep so NonTried ranges are read, not abandoned.
-#[test]
-fn copy_dispatch_routes_to_sweep_when_nontried_gt_zero() {
-    let tmp = tempfile::tempdir().unwrap();
-    let iso_path = tmp.path().join("test.iso");
-    let sectors: u32 = 200;
-    let disc = make_test_disc(sectors, "DispatchNonTried");
-    let disc_size = sectors as u64 * 2048;
-
-    // Mapfile covers the disc: [0, half_bytes) Finished, [half_bytes,
-    // disc_size) NonTried — gives covers_disc=true, bytes_retryable=0, bytes_nontried>0.
-    let mf_path = disc.mapfile_for(&iso_path);
-    let half_bytes = disc_size / 2;
-    {
-        let mut map = Mapfile::create(&mf_path, disc_size, "test").expect("create mapfile");
-        map.record(0, half_bytes, SectorStatus::Finished)
-            .expect("record Finished");
-        map.flush().expect("flush");
-    }
-
-    // Pre-size the ISO to the full disc so resume-sweep can open it and
-    // write NonTried regions at their offsets (len > 0 selects the
-    // resume-open branch; full pre-size avoids short-seek writes past EOF).
-    {
-        let f = std::fs::File::create(&iso_path).expect("create iso");
-        f.set_len(disc_size).expect("pre-size iso");
-    }
-
-    // All sectors are readable in this reader.
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-
-    let opts = CopyOptions {
-        multipass: true,
-        ..Default::default()
-    };
-
-    let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts);
-    assert!(
-        result.is_ok(),
-        "copy with nontried>0 should succeed: {:?}",
-        result.err()
-    );
-    let r = result.unwrap();
-    // The sweep must have read the NonTried half — bytes_good should be
-    // the whole disc, not just the already-Finished half.
-    assert_eq!(
-        r.bytes_good, disc_size,
-        "all sectors must be good after resume sweep reads the NonTried half \
-         (before fix: terminal returned with bytes_good={}, skipping {} NonTried bytes)",
-        half_bytes, half_bytes
-    );
-    // The NonTried half must hold the data at its own LBAs.
-    let img = std::fs::read(&iso_path).unwrap();
-    assert_lba_stamped(&img, sectors / 2..sectors);
-}
-
 // `copy()`'s "already complete, don't re-read a finished ISO" shortcut must verify the ISO is
 // still THERE, not trust the mapfile alone (else deleting the ISO still reports success).
 #[test]
@@ -1098,24 +853,12 @@ fn complete_mapfile_with_a_missing_iso_re_reads_instead_of_claiming_success() {
     let disc_size = sectors as u64 * 2048;
 
     // A mapfile from a rip that genuinely finished: every byte Finished.
-    let mf_path = disc.mapfile_for(&iso_path);
-    {
-        let mut mf = Mapfile::create(&mf_path, disc_size, "test").unwrap();
-        mf.record(0, disc_size, SectorStatus::Finished).unwrap();
-        mf.flush().unwrap();
-    }
+    plant_map(&disc, &iso_path, &[(0..sectors, SectorStatus::Finished)]);
     // ...but the ISO it describes is gone.
     assert!(!iso_path.exists(), "fixture: the ISO must be absent");
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-    let opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-        ..Default::default()
-    };
+    let mut reader = MockReader::clean(sectors);
+    let opts = multipass_copy_opts();
     let r = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).unwrap();
 
     // The claim and the artifact have to agree. Asserting on bytes_good alone
@@ -1145,25 +888,13 @@ fn resume_against_a_truncated_iso_re_reads_instead_of_leaving_a_hole() {
 
     // The mapfile says the first half is already written and the rest is
     // un-swept.
-    let mf_path = disc.mapfile_for(&iso_path);
-    {
-        let mut mf = Mapfile::create(&mf_path, disc_size, "test").unwrap();
-        mf.record(0, 100 * 2048, SectorStatus::Finished).unwrap();
-        mf.flush().unwrap();
-    }
+    plant_map(&disc, &iso_path, &[(0..100, SectorStatus::Finished)]);
     // ...but the ISO on disk is far shorter than the Finished prefix claims.
     // Non-zero, so the old `iso_len == 0` guard did not fire.
     std::fs::write(&iso_path, vec![0xAAu8; 10 * 2048]).unwrap();
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-    let opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-        ..Default::default()
-    };
+    let mut reader = MockReader::clean(sectors);
+    let opts = multipass_copy_opts();
     let r = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).unwrap();
 
     // Assert CONTENT, not length: writing the NonTried tail extends the file
@@ -1192,31 +923,19 @@ fn resume_with_pre_existing_unreadable_is_not_complete() {
     let sectors: u32 = 200;
     let disc = make_test_disc(sectors, "Lossy");
 
-    // [0..100)   Finished
-    // [100..150) Unreadable  (permanently lost on a previous run)
-    // [150..200) NonTried    (tail this resume will clear)
-    let mf_path = disc.mapfile_for(&iso_path);
-    {
-        let mut mf = Mapfile::create(&mf_path, sectors as u64 * 2048, "test").unwrap();
-        mf.record(0, 100 * 2048, SectorStatus::Finished).unwrap();
-        mf.record(100 * 2048, 50 * 2048, SectorStatus::Unreadable)
-            .unwrap();
-        mf.flush().unwrap();
-    }
+    // [150..200) stays NonTried: the tail this resume will clear.
+    let runs = [
+        (0..100, SectorStatus::Finished),
+        (100..150, SectorStatus::Unreadable),
+    ];
+    plant_map(&disc, &iso_path, &runs);
     // The ISO must already exist at full length: sweep's inconsistent-resume
     // guard forces a FRESH sweep (dropping the mapfile) when the mapfile
     // claims progress but the ISO is missing or zero-length.
     std::fs::write(&iso_path, vec![0u8; sectors as usize * 2048]).unwrap();
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-    let opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-        ..Default::default()
-    };
+    let mut reader = MockReader::clean(sectors);
+    let opts = multipass_copy_opts();
     let r = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).unwrap();
 
     assert!(
@@ -1237,49 +956,8 @@ fn resume_with_pre_existing_unreadable_is_not_complete() {
 // polls `should_cancel()`; it used to discard the answer.
 #[test]
 fn cancelling_reporter_stops_the_patch_chain_promptly() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct CountingReader {
-        total_sectors: u32,
-        bad: std::collections::HashSet<u32>,
-        reads: Arc<AtomicUsize>,
-        served: Arc<AtomicUsize>,
-    }
-    impl libfreemkv::sector::SectorSource for CountingReader {
-        fn read_sectors(
-            &mut self,
-            lba: u32,
-            count: u16,
-            buf: &mut [u8],
-            _recovery: bool,
-        ) -> libfreemkv::error::Result<usize> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            for i in 0..count {
-                if self.bad.contains(&(lba + i as u32)) {
-                    return Err(libfreemkv::error::Error::DiscRead {
-                        sector: (lba + i as u32) as u64,
-                        status: Some(0x02),
-                        sense: Some(libfreemkv::ScsiSense {
-                            sense_key: 0x02,
-                            asc: 0x04,
-                            ascq: 0x3E,
-                        }),
-                    });
-                }
-            }
-            let n = count as usize * 2048;
-            buf[..n].fill(0xAA);
-            self.served.fetch_add(n, Ordering::Relaxed);
-            Ok(n)
-        }
-        fn capacity_sectors(&self) -> u32 {
-            self.total_sectors
-        }
-    }
-
     // A front end that stops on the very first tick, through the pass's halt flag.
-    struct CancelNow(Arc<std::sync::atomic::AtomicBool>);
+    struct CancelNow(Arc<AtomicBool>);
     impl libfreemkv::Events for CancelNow {
         fn event(&self, e: &libfreemkv::Event<'_>) {
             if let libfreemkv::Event::Pass(_) = e {
@@ -1291,38 +969,20 @@ fn cancelling_reporter_stops_the_patch_chain_promptly() {
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("cancel.iso");
     let sectors: u32 = 500;
-    let bad: std::collections::HashSet<u32> = (100u32..160).collect();
     let disc = make_test_disc(sectors, "Cancel");
 
     // Pass 1: lay down a mapfile with a real bad range.
-    {
-        let mut reader = MockReader {
-            total_sectors: sectors,
-            bad_sectors: bad.clone(),
-        };
-        let opts = CopyOptions {
-            decrypt: false,
-            multipass: true,
-            ..Default::default()
-        };
-        freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).unwrap();
-    }
+    let mut reader = MockReader::with_bad(sectors, 100..160);
+    freemkv_engine::copy(&disc, &mut reader, &iso_path, &multipass_copy_opts()).unwrap();
 
     // Pass N: patch that bad range with a reporter that cancels immediately.
-    let reads = Arc::new(AtomicUsize::new(0));
-    let served = Arc::new(AtomicUsize::new(0));
-    let mut reader = CountingReader {
-        total_sectors: sectors,
-        bad: bad.clone(),
-        reads: Arc::clone(&reads),
-        served: Arc::clone(&served),
-    };
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut reader = MockReader::with_bad(sectors, 100..160);
+    let stop = Arc::new(AtomicBool::new(false));
     let reporter = CancelNow(stop.clone());
     let popts = freemkv_engine::PatchOptions::for_patch_pass(false, Some(&reporter), Some(stop));
     let out = freemkv_engine::patch(&disc, &mut reader, &iso_path, &popts).unwrap();
 
-    let n = reads.load(Ordering::Relaxed);
+    let n = reader.reads().len();
     assert!(out.halted, "a cancelling reporter must halt the pass");
     // The first read ticks at once and the reporter cancels there, so the
     // handler's next inter-read check must end the chain: exactly one read.
@@ -1360,9 +1020,10 @@ fn cancelling_reporter_stops_the_patch_chain_promptly() {
     );
     // The damage-jump gap around the bad set holds readable sectors, so the
     // one read may land data; the pass must report exactly what was served.
+    let served = reader.reads().into_iter().filter(|&(_, ok)| ok);
     assert_eq!(
         out.bytes_recovered_this_pass,
-        served.load(Ordering::Relaxed) as u64,
+        served.map(|(lbas, _)| lbas.len() as u64 * SEC).sum::<u64>(),
         "a halted pass must report exactly the bytes the drive served, no more \
          and no less"
     );
@@ -1414,10 +1075,7 @@ fn unaligned_mapfile_ranges_never_produce_unaligned_records() {
     }
     std::fs::write(&iso_path, vec![0u8; sectors as usize * 2048]).unwrap();
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let popts = freemkv_engine::PatchOptions::for_patch_pass(false, None, None);
     freemkv_engine::patch(&disc, &mut reader, &iso_path, &popts).unwrap();
 
@@ -1464,10 +1122,7 @@ fn encrypted_disc_with_no_cipher_state_is_refused_not_written_as_ciphertext() {
     disc.aacs = None;
     disc.css = None;
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let opts = CopyOptions {
         decrypt: true,
         multipass: true,
@@ -1519,15 +1174,8 @@ fn mapfile_from_a_different_disc_is_refused() {
     // Same capacity, so the size gate alone would let this through.
     assert_eq!(disc_a.capacity_bytes, disc_b.capacity_bytes);
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-    let opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-        ..Default::default()
-    };
+    let mut reader = MockReader::clean(sectors);
+    let opts = multipass_copy_opts();
     let r = freemkv_engine::copy(&disc_b, &mut reader, &iso_path, &opts);
     assert!(
         matches!(
@@ -1557,23 +1205,15 @@ fn mapfile_from_a_different_disc_is_refused() {
     );
 }
 
-// ── Survivors from the full-crate mutation run, killed here ────────────────
-
 // A PLAIN copy must ABORT on the first unreadable sector, not zero-fill and carry on.
 #[test]
 fn a_plain_copy_aborts_on_the_first_bad_sector_instead_of_holing_the_iso() {
     let sectors: u32 = 1000;
-    let bad: std::collections::HashSet<u32> = [320u32].into_iter().collect();
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: bad,
-    };
+    let mut reader = MockReader::with_bad(sectors, [320]);
     let disc = make_test_disc(sectors, "PLAIN");
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("plain.iso");
-    let opts = SweepOptions {
-        ..Default::default()
-    };
+    let opts = SweepOptions::default();
 
     let err = freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts)
         .expect_err("a plain copy must fail on an unreadable sector");
@@ -1590,176 +1230,6 @@ fn a_plain_copy_aborts_on_the_first_bad_sector_instead_of_holing_the_iso() {
         "a plain copy must not damage-jump; it aborts"
     );
 }
-
-// A RESUME must not truncate the image it is resuming into (zeroing bytes the mapfile still
-// records Finished). Fills the recovered prefix with a recognisable pattern so truncation is
-// visible.
-#[test]
-fn a_resume_does_not_truncate_the_already_recovered_prefix() {
-    const SEC: u64 = libfreemkv::consts::SECTOR_BYTES_U64;
-    let sectors: u32 = 400;
-    let recovered_sectors: u32 = 100;
-
-    let disc = make_test_disc(sectors, "RESUME");
-    let tmp = tempfile::tempdir().unwrap();
-    let iso_path = tmp.path().join("resume.iso");
-
-    // A full-length ISO whose recovered prefix is 0xCC, not zeros.
-    let total = sectors as u64 * SEC;
-    let mut img = vec![0u8; total as usize];
-    for b in img
-        .iter_mut()
-        .take((recovered_sectors as u64 * SEC) as usize)
-    {
-        *b = 0xCC;
-    }
-    std::fs::write(&iso_path, &img).unwrap();
-
-    // A mapfile saying the prefix is Finished and the rest is NonTried.
-    let mf_path = disc.mapfile_for(&iso_path);
-    {
-        let mut mf = Mapfile::create(&mf_path, total, "test").expect("create mapfile");
-        mf.record(0, recovered_sectors as u64 * SEC, SectorStatus::Finished)
-            .expect("record");
-        mf.flush().expect("flush");
-    }
-
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
-    let opts = SweepOptions {
-        resume: true,
-        skip_on_error: true,
-        ..Default::default()
-    };
-    freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts).expect("resume sweep");
-
-    let after = std::fs::read(&iso_path).expect("read iso");
-    assert_eq!(after.len() as u64, total, "the ISO was resized");
-    assert!(
-        after[..(recovered_sectors as u64 * SEC) as usize]
-            .iter()
-            .all(|&b| b == 0xCC),
-        "the already-recovered prefix was overwritten — the resume truncated it"
-    );
-}
-
-// ─── Instrumented readers for the sweep's drive-facing decisions ────────────
-// One thing the sweep did to the DRIVE, in order. Neither lever shows up in
-// the ISO/mapfile; order matters ("restored" vs "restored after 16 batches").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DriveEvent {
-    /// A read, and the `recovery` (in-drive retry) flag it carried.
-    Read { ok: bool, recovery: bool },
-    /// A `SET CD SPEED`.
-    Speed(u16),
-}
-
-/// A `MockReader` that records the drive-facing side of the sweep.
-struct InstrumentedReader {
-    total_sectors: u32,
-    bad_sectors: std::collections::HashSet<u32>,
-    events: std::sync::Arc<std::sync::Mutex<Vec<DriveEvent>>>,
-}
-
-impl libfreemkv::sector::SectorSource for InstrumentedReader {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> libfreemkv::error::Result<usize> {
-        for i in 0..count {
-            if self.bad_sectors.contains(&(lba + i as u32)) {
-                self.events.lock().unwrap().push(DriveEvent::Read {
-                    ok: false,
-                    recovery,
-                });
-                return Err(libfreemkv::error::Error::DiscRead {
-                    sector: (lba + i as u32) as u64,
-                    status: Some(0x02),
-                    sense: Some(libfreemkv::ScsiSense {
-                        sense_key: 0x02,
-                        asc: 0x04,
-                        ascq: 0x3E,
-                    }),
-                });
-            }
-        }
-        self.events
-            .lock()
-            .unwrap()
-            .push(DriveEvent::Read { ok: true, recovery });
-        let n = count as usize * 2048;
-        buf[..n].fill(0xAA);
-        Ok(n)
-    }
-    fn capacity_sectors(&self) -> u32 {
-        self.total_sectors
-    }
-    fn set_speed(&mut self, kbs: u16) {
-        self.events.lock().unwrap().push(DriveEvent::Speed(kbs));
-    }
-}
-
-/// A clean reader that raises a halt flag once it has served `after` reads, so
-/// a test can stop a sweep partway through deterministically.
-struct HaltingReader {
-    total_sectors: u32,
-    reads: u32,
-    after: u32,
-    halt: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl libfreemkv::sector::SectorSource for HaltingReader {
-    fn read_sectors(
-        &mut self,
-        _lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> libfreemkv::error::Result<usize> {
-        let n = count as usize * 2048;
-        buf[..n].fill(0xAA);
-        self.reads += 1;
-        if self.reads >= self.after {
-            self.halt.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(n)
-    }
-    fn capacity_sectors(&self) -> u32 {
-        self.total_sectors
-    }
-}
-
-/// A reader that must never be asked for a sector.
-struct NoReadsReader {
-    total_sectors: u32,
-    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl libfreemkv::sector::SectorSource for NoReadsReader {
-    fn read_sectors(
-        &mut self,
-        _lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> libfreemkv::error::Result<usize> {
-        self.reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let n = count as usize * 2048;
-        buf[..n].fill(0xAA);
-        Ok(n)
-    }
-    fn capacity_sectors(&self) -> u32 {
-        self.total_sectors
-    }
-}
-
-const SEC: u64 = libfreemkv::consts::SECTOR_BYTES_U64;
 
 fn plain_sweep_opts(resume: bool, skip_on_error: bool) -> SweepOptions<'static> {
     SweepOptions {
@@ -1789,16 +1259,12 @@ fn a_fresh_sweep_truncates_the_image_left_by_a_previous_run() {
     // The previous disc's image, every byte recognisable.
     std::fs::write(&iso_path, vec![0xFFu8; total as usize]).unwrap();
 
-    let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut reader = HaltingReader {
-        total_sectors: sectors,
-        reads: 0,
-        after: 2,
-        halt: halt.clone(),
-    };
+    let halt = Arc::new(AtomicBool::new(false));
+    let mut reader = MockReader::clean(sectors);
+    reader.halt_after = Some((2, halt.clone()));
     let opts = SweepOptions {
         resume: false,
-        halt: Some(halt.clone()),
+        halt: Some(halt),
         ..plain_sweep_opts(false, true)
     };
     let r = freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts).expect("fresh sweep");
@@ -1834,20 +1300,13 @@ fn a_resume_into_an_empty_image_pre_sizes_it_to_the_disc() {
 
     // Zero-length image + an all-NonTried mapfile (claims no progress).
     std::fs::write(&iso_path, b"").unwrap();
-    {
-        let mf = Mapfile::create(&disc.mapfile_for(&iso_path), total, "test").unwrap();
-        drop(mf);
-    }
+    plant_map(&disc, &iso_path, &[]);
 
-    let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut reader = HaltingReader {
-        total_sectors: sectors,
-        reads: 0,
-        after: 2,
-        halt: halt.clone(),
-    };
+    let halt = Arc::new(AtomicBool::new(false));
+    let mut reader = MockReader::clean(sectors);
+    reader.halt_after = Some((2, halt.clone()));
     let opts = SweepOptions {
-        halt: Some(halt.clone()),
+        halt: Some(halt),
         ..plain_sweep_opts(true, true)
     };
     let r = freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts).expect("resume sweep");
@@ -1872,17 +1331,10 @@ fn a_resume_whose_image_was_deleted_starts_over_instead_of_erroring() {
     let iso_path = tmp.path().join("gone.iso");
 
     // A mapfile claiming real progress, and NO image at all.
-    {
-        let mut mf = Mapfile::create(&disc.mapfile_for(&iso_path), total, "test").unwrap();
-        mf.record(0, 100 * SEC, SectorStatus::Finished).unwrap();
-        mf.flush().unwrap();
-    }
+    plant_map(&disc, &iso_path, &[(0..100, SectorStatus::Finished)]);
     assert!(!iso_path.exists());
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     freemkv_engine::sweep(&disc, &mut reader, &iso_path, &plain_sweep_opts(true, true))
         .expect("a resume with no image self-heals into a fresh sweep");
 
@@ -1935,7 +1387,7 @@ fn the_mapfile_header_never_carries_the_unit_keys() {
     );
     let mut reader = fx.source();
     let factory: libfreemkv::KeySourceFactory =
-        std::sync::Arc::new(|| vec![Box::new(Pool(KEY)) as Box<dyn libfreemkv::KeySource>]);
+        Arc::new(|| vec![Box::new(Pool(KEY)) as Box<dyn libfreemkv::KeySource>]);
     let keys = KeyRing::acquire_for_disc(
         &disc,
         &mut reader,
@@ -1984,10 +1436,7 @@ fn the_mapfile_header_carries_only_the_vid_fingerprint() {
     disc.aacs = Some(aacs);
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("unkeyed.iso");
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let opts = plain_sweep_opts(false, true);
     freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts).expect("sweep");
 
@@ -2014,12 +1463,7 @@ fn the_drive_retry_lever_is_the_inverse_of_skip_on_error() {
     let tmp = tempfile::tempdir().unwrap();
 
     for (skip_on_error, want) in [(true, false), (false, true)] {
-        let events: std::sync::Arc<std::sync::Mutex<Vec<DriveEvent>>> = Default::default();
-        let mut reader = InstrumentedReader {
-            total_sectors: sectors,
-            bad_sectors: std::collections::HashSet::new(),
-            events: events.clone(),
-        };
+        let mut reader = MockReader::clean(sectors);
         let iso_path = tmp.path().join(format!("lever-{skip_on_error}.iso"));
         freemkv_engine::sweep(
             &disc,
@@ -2029,9 +1473,8 @@ fn the_drive_retry_lever_is_the_inverse_of_skip_on_error() {
         )
         .expect("sweep");
 
-        let seen: Vec<bool> = events
-            .lock()
-            .unwrap()
+        let seen: Vec<bool> = reader
+            .events
             .iter()
             .filter_map(|e| match e {
                 DriveEvent::Read { recovery, .. } => Some(*recovery),
@@ -2054,13 +1497,7 @@ fn damage_drops_the_drive_speed_and_a_clean_run_restores_it() {
     // One-sector batches keep the damage-jump at 1024 sectors, so a clean tail
     // long enough for 16 good batches fits in a small disc.
     let sectors: u32 = 4_000;
-    let bad: std::collections::HashSet<u32> = [320u32].into_iter().collect();
-    let events: std::sync::Arc<std::sync::Mutex<Vec<DriveEvent>>> = Default::default();
-    let mut reader = InstrumentedReader {
-        total_sectors: sectors,
-        bad_sectors: bad,
-        events: events.clone(),
-    };
+    let mut reader = MockReader::with_bad(sectors, [320]);
     let disc = make_test_disc(sectors, "SLOW");
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("slow.iso");
@@ -2075,7 +1512,7 @@ fn damage_drops_the_drive_speed_and_a_clean_run_restores_it() {
     )
     .expect("sweep");
 
-    let seen = events.lock().unwrap().clone();
+    let seen = &reader.events;
     // The sweep asks for max speed once up front (riplock removal).
     assert_eq!(
         seen.first(),
@@ -2120,23 +1557,14 @@ fn re_issuing_a_finished_copy_reads_nothing_and_rewrites_nothing() {
 
     // A complete mapfile and a full-length image with recognisable content.
     std::fs::write(&iso_path, vec![0x5Au8; total as usize]).unwrap();
-    {
-        let mut mf = Mapfile::create(&disc.mapfile_for(&iso_path), total, "test").unwrap();
-        mf.record(0, total, SectorStatus::Finished).unwrap();
-        mf.flush().unwrap();
-    }
+    plant_map(&disc, &iso_path, &[(0..sectors, SectorStatus::Finished)]);
 
-    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut reader = NoReadsReader {
-        total_sectors: sectors,
-        reads: reads.clone(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let r = freemkv_engine::copy(&disc, &mut reader, &iso_path, &multipass_copy_opts())
         .expect("a finished copy is a no-op, not an error");
 
-    assert_eq!(
-        reads.load(std::sync::atomic::Ordering::Relaxed),
-        0,
+    assert!(
+        reader.reads().is_empty(),
         "a finished rip must not touch the disc again"
     );
     assert_eq!(r.bytes_good, total);
@@ -2159,25 +1587,18 @@ fn a_disc_whose_damage_is_all_permanent_is_not_patched_again() {
     let iso_path = tmp.path().join("terminal.iso");
 
     std::fs::write(&iso_path, vec![0u8; total as usize]).unwrap();
-    {
-        let mut mf = Mapfile::create(&disc.mapfile_for(&iso_path), total, "test").unwrap();
-        mf.record(0, 150 * SEC, SectorStatus::Finished).unwrap();
-        mf.record(150 * SEC, 50 * SEC, SectorStatus::Unreadable)
-            .unwrap();
-        mf.flush().unwrap();
-    }
+    let runs = [
+        (0..150, SectorStatus::Finished),
+        (150..200, SectorStatus::Unreadable),
+    ];
+    plant_map(&disc, &iso_path, &runs);
 
-    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut reader = NoReadsReader {
-        total_sectors: sectors,
-        reads: reads.clone(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let r = freemkv_engine::copy(&disc, &mut reader, &iso_path, &multipass_copy_opts())
         .expect("a terminal result, not an error");
 
-    assert_eq!(
-        reads.load(std::sync::atomic::Ordering::Relaxed),
-        0,
+    assert!(
+        reader.reads().is_empty(),
         "permanently lost sectors must not be re-read"
     );
     assert_eq!(r.bytes_unreadable, 50 * SEC);
@@ -2196,17 +1617,13 @@ fn equal_pending_and_unreadable_counts_still_route_to_a_patch_pass() {
     let iso_path = tmp.path().join("equal.iso");
 
     std::fs::write(&iso_path, vec![0u8; total as usize]).unwrap();
-    {
-        // 50 sectors Unreadable and 50 NonTrimmed: pending == unreadable, so a
-        // subtraction gives zero.
-        let mut mf = Mapfile::create(&disc.mapfile_for(&iso_path), total, "test").unwrap();
-        mf.record(0, 100 * SEC, SectorStatus::Finished).unwrap();
-        mf.record(100 * SEC, 50 * SEC, SectorStatus::Unreadable)
-            .unwrap();
-        mf.record(150 * SEC, 50 * SEC, SectorStatus::NonTrimmed)
-            .unwrap();
-        mf.flush().unwrap();
-    }
+    // 50 sectors Unreadable and 50 NonTrimmed: pending == unreadable, so a subtraction gives zero.
+    let runs = [
+        (0..100, SectorStatus::Finished),
+        (100..150, SectorStatus::Unreadable),
+        (150..200, SectorStatus::NonTrimmed),
+    ];
+    plant_map(&disc, &iso_path, &runs);
     {
         let mf = Mapfile::load(&disc.mapfile_for(&iso_path)).unwrap();
         let st = mf.stats();
@@ -2218,10 +1635,7 @@ fn equal_pending_and_unreadable_counts_still_route_to_a_patch_pass() {
         assert!(st.bytes_nontried == 0);
     }
 
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     let r =
         freemkv_engine::copy(&disc, &mut reader, &iso_path, &multipass_copy_opts()).expect("copy");
 
@@ -2250,10 +1664,7 @@ fn a_fresh_sweep_over_a_different_discs_mapfile_starts_over() {
     // Disc A finished here; the mapfile path is the same for both discs.
     assert_eq!(disc_a.mapfile_for(&iso_path), disc_b.mapfile_for(&iso_path));
     {
-        let mut reader = MockReader {
-            total_sectors: sectors,
-            bad_sectors: std::collections::HashSet::new(),
-        };
+        let mut reader = MockReader::clean(sectors);
         // A's volume id goes into the mapfile header — that is what makes the
         // leftover mapfile identifiably A's rather than anonymous.
         let mut aacs = aacs_v2();
@@ -2270,10 +1681,7 @@ fn a_fresh_sweep_over_a_different_discs_mapfile_starts_over() {
 
     // Now disc B, fresh. It must drop A's mapfile rather than compare against
     // it.
-    let mut reader = MockReader {
-        total_sectors: sectors,
-        bad_sectors: std::collections::HashSet::new(),
-    };
+    let mut reader = MockReader::clean(sectors);
     freemkv_engine::sweep(
         &disc_b,
         &mut reader,
@@ -2485,32 +1893,6 @@ fn a_short_read_is_a_failed_read_and_never_reaches_the_image() {
     );
 }
 
-// Records the LBA of every sector read, each stamped with its own data.
-struct RecordingReader {
-    lbas: Vec<u32>,
-}
-
-impl libfreemkv::sector::SectorSource for RecordingReader {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> libfreemkv::error::Result<usize> {
-        for i in 0..count as usize {
-            let at = lba + i as u32;
-            self.lbas.push(at);
-            buf[i * 2048..(i + 1) * 2048].fill(lba_byte(at));
-        }
-        Ok(count as usize * 2048)
-    }
-
-    fn capacity_sectors(&self) -> u32 {
-        200
-    }
-}
-
 // Damage recorded and the image gone or cut: the lost part is read again, and what the image
 // still holds is kept.
 #[test]
@@ -2522,17 +1904,13 @@ fn a_fully_attempted_map_without_its_image_is_read_again() {
                 let tmp = tempfile::tempdir().unwrap();
                 let iso = tmp.path().join("gone.iso");
                 let disc = make_test_disc(200, "GONE");
-                let mut map = Mapfile::create(&disc.mapfile_for(&iso), 200 * SEC, "test").unwrap();
-                map.record(0, 150 * SEC, SectorStatus::Finished).unwrap();
-                map.record(150 * SEC, 50 * SEC, status).unwrap();
-                map.flush().unwrap();
-                drop(map);
+                let runs = [(0..150, SectorStatus::Finished), (150..200, status)];
+                plant_map(&disc, &iso, &runs);
                 if cut {
                     std::fs::write(&iso, vec![0x5Au8; 100 * 2048]).unwrap();
                 }
-                let mut reader = RecordingReader { lbas: Vec::new() };
+                let mut reader = MockReader::clean(200);
                 let opts = CopyOptions {
-                    decrypt: false,
                     multipass,
                     ..Default::default()
                 };
@@ -2542,7 +1920,7 @@ fn a_fully_attempted_map_without_its_image_is_read_again() {
                 let img = std::fs::read(&iso).unwrap();
                 assert_eq!(img.len() as u64, 200 * SEC, "{case}");
                 if cut {
-                    assert!(reader.lbas.iter().all(|&l| l >= 100), "{case}");
+                    assert!(reader.lbas().iter().all(|&l| l >= 100), "{case}");
                     assert!(img[..100 * 2048].iter().all(|&b| b == 0x5A), "{case}");
                     assert_lba_stamped(&img, 100..200);
                 } else {
@@ -2553,26 +1931,17 @@ fn a_fully_attempted_map_without_its_image_is_read_again() {
     }
 }
 
-// A finished map and image of `sectors` beside `disc`'s image path.
-fn finished_image(disc: &Disc, iso: &std::path::Path, sectors: u32, done: u32) {
-    let total = sectors as u64 * SEC;
-    let mut map = Mapfile::create(&disc.mapfile_for(iso), total, "test").unwrap();
-    map.record(0, done as u64 * SEC, SectorStatus::Finished)
-        .unwrap();
-    map.flush().unwrap();
-    std::fs::write(iso, vec![0u8; total as usize]).unwrap();
-}
-
 #[test]
 fn a_copy_over_a_smaller_disc_s_map_reads_the_whole_disc() {
     for multipass in [true, false] {
         let tmp = tempfile::tempdir().unwrap();
         let iso = tmp.path().join("small.iso");
         let disc = make_test_disc(200, "SMALLMAP");
-        finished_image(&disc, &iso, 100, 100);
-        let mut reader = RecordingReader { lbas: Vec::new() };
+        let small = make_test_disc(100, "SMALLMAP");
+        plant_map(&small, &iso, &[(0..100, SectorStatus::Finished)]);
+        std::fs::write(&iso, vec![0u8; 100 * 2048]).unwrap();
+        let mut reader = MockReader::clean(200);
         let opts = CopyOptions {
-            decrypt: false,
             multipass,
             ..Default::default()
         };
@@ -2589,8 +1958,10 @@ fn a_resume_over_a_larger_map_starts_over_at_the_disc_s_size() {
     let tmp = tempfile::tempdir().unwrap();
     let iso = tmp.path().join("large.iso");
     let disc = make_test_disc(200, "LARGEMAP");
-    finished_image(&disc, &iso, 300, 100);
-    let mut reader = RecordingReader { lbas: Vec::new() };
+    let large = make_test_disc(300, "LARGEMAP");
+    plant_map(&large, &iso, &[(0..100, SectorStatus::Finished)]);
+    std::fs::write(&iso, vec![0u8; 300 * 2048]).unwrap();
+    let mut reader = MockReader::clean(200);
     freemkv_engine::sweep(&disc, &mut reader, &iso, &plain_sweep_opts(true, true))
         .expect("resume sweep");
     let map = Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
@@ -2600,57 +1971,28 @@ fn a_resume_over_a_larger_map_starts_over_at_the_disc_s_size() {
     assert_lba_stamped(&img, 0..200);
 }
 
-// A cut image whose map still has a NonTried tail, as an interrupted repair leaves it: what the
-// image holds is kept and only the rest is read.
+// A cut image, its map finished or still with a NonTried tail (as an interrupted repair leaves
+// it): what the image holds may have been recovered from a damaged disc, so only the rest is read.
 #[test]
-fn a_cut_image_with_an_unread_tail_keeps_what_it_holds() {
-    for multipass in [true, false] {
+fn a_cut_image_keeps_what_it_holds() {
+    for (multipass, done) in [(true, 150), (false, 150), (true, 200), (false, 200)] {
+        let case = format!("multipass={multipass} done={done}");
         let tmp = tempfile::tempdir().unwrap();
         let iso = tmp.path().join("cut.iso");
-        let disc = make_test_disc(200, "CUTTAIL");
-        let mut map = Mapfile::create(&disc.mapfile_for(&iso), 200 * SEC, "test").unwrap();
-        map.record(0, 150 * SEC, SectorStatus::Finished).unwrap();
-        map.flush().unwrap();
-        drop(map);
-        std::fs::write(&iso, vec![0x5Au8; 100 * 2048]).unwrap();
-        let mut reader = RecordingReader { lbas: Vec::new() };
+        let disc = make_test_disc(200, "CUT");
+        plant_map(&disc, &iso, &[(0..done, SectorStatus::Finished)]);
+        std::fs::write(&iso, vec![0xFFu8; 100 * 2048]).unwrap();
+        let mut reader = MockReader::clean(200);
         let opts = CopyOptions {
-            decrypt: false,
             multipass,
             ..Default::default()
         };
         let res = freemkv_engine::copy(&disc, &mut reader, &iso, &opts).expect("copy");
-        assert_eq!(res.bytes_good, 200 * SEC);
-        assert!(reader.lbas.iter().all(|&l| l >= 100), "{multipass}");
+        assert_eq!(res.bytes_good, 200 * SEC, "{case}");
+        assert!(reader.lbas().iter().all(|&l| l >= 100), "{case}");
         let img = std::fs::read(&iso).unwrap();
-        assert_eq!(img.len() as u64, 200 * SEC);
-        assert!(img[..100 * 2048].iter().all(|&b| b == 0x5A), "{multipass}");
-        assert_lba_stamped(&img, 100..200);
-    }
-}
-
-// A finished map with a cut image: what the image still holds may have been recovered from a
-// damaged disc, so only the lost part is read again.
-#[test]
-fn a_finished_map_with_a_cut_image_keeps_what_the_image_holds() {
-    for multipass in [true, false] {
-        let tmp = tempfile::tempdir().unwrap();
-        let iso = tmp.path().join("cut.iso");
-        let disc = make_test_disc(200, "CUTDONE");
-        finished_image(&disc, &iso, 200, 200);
-        std::fs::write(&iso, vec![0x5Au8; 100 * 2048]).unwrap();
-        let mut reader = RecordingReader { lbas: Vec::new() };
-        let opts = CopyOptions {
-            decrypt: false,
-            multipass,
-            ..Default::default()
-        };
-        let res = freemkv_engine::copy(&disc, &mut reader, &iso, &opts).expect("copy");
-        assert_eq!(res.bytes_good, 200 * SEC);
-        assert!(reader.lbas.iter().all(|&l| l >= 100), "{multipass}");
-        let img = std::fs::read(&iso).unwrap();
-        assert_eq!(img.len() as u64, 200 * SEC);
-        assert!(img[..100 * 2048].iter().all(|&b| b == 0x5A), "{multipass}");
+        assert_eq!(img.len() as u64, 200 * SEC, "{case}");
+        assert!(img[..100 * 2048].iter().all(|&b| b == 0xFF), "{case}");
         assert_lba_stamped(&img, 100..200);
     }
 }
