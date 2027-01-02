@@ -149,7 +149,7 @@ fn patch_refuses_invalid_inputs_before_source_reads() {
         }
         if gate == "no-key" {
             let aacs = libfreemkv::test_util::aacs_state();
-            disc.aacs = Some(aacs.disc_hash(&"1".repeat(40)).build());
+            disc.aacs = Some(aacs.disc_hash("1".repeat(40)).build());
         }
         disc.encrypted = gate == "no-key";
         let (full, rip) = (disc.capacity_bytes, Rip::of(disc));
