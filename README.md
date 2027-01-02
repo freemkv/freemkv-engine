@@ -1,6 +1,6 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![CI](https://github.com/freemkv/freemkv-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/freemkv/freemkv-engine/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/freemkv/freemkv-engine/branch/dev/graph/badge.svg)](https://codecov.io/gh/freemkv/freemkv-engine)
+[![codecov](https://codecov.io/gh/freemkv/freemkv-engine/branch/qa/graph/badge.svg)](https://codecov.io/gh/freemkv/freemkv-engine)
 
 # freemkv-engine
 
