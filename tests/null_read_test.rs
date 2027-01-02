@@ -3,32 +3,15 @@
 
 #[path = "common/disc.rs"]
 mod disc;
+#[path = "common/fn_reader.rs"]
+mod fn_reader;
 
 use disc::blank_disc;
+use fn_reader::fn_reader;
 use freemkv_engine::{Held, NoopSink, Plan, RunWith, run_with};
 use libfreemkv::{Disc, DiscFormat};
 
 const SECTORS: u32 = 4096;
-
-// A clean drive that counts the sectors read from it.
-struct Counted(u64);
-impl libfreemkv::SectorSource for Counted {
-    fn capacity_sectors(&self) -> u32 {
-        SECTORS
-    }
-    fn read_sectors(
-        &mut self,
-        _lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> libfreemkv::Result<usize> {
-        self.0 += u64::from(count);
-        let n = usize::from(count) * 2048;
-        buf[..n].fill(0);
-        Ok(n)
-    }
-}
 
 fn disc() -> Disc {
     Disc {
@@ -48,7 +31,12 @@ fn every_null_read_test_reads_the_disc() {
         if run == 3 {
             std::fs::remove_dir_all(folder).unwrap();
         }
-        let mut drive = Counted(0);
+        let mut sectors_read = 0;
+        let mut drive = fn_reader(SECTORS, |_, count, buf| {
+            sectors_read += u32::from(count);
+            buf.fill(0);
+            Ok(())
+        });
         let plan = Plan {
             source: "disc://".into(),
             dest: "null://".into(),
@@ -63,7 +51,7 @@ fn every_null_read_test_reads_the_disc() {
             ..RunWith::default()
         };
         run_with(&plan, with, &NoopSink).unwrap_or_else(|e| panic!("run {run}: {e}"));
-        assert!(drive.0 >= u64::from(SECTORS), "run {run} read {}", drive.0);
+        assert!(sectors_read >= SECTORS, "run {run} read {sectors_read}");
     }
     std::fs::remove_dir_all(folder).unwrap();
 }
