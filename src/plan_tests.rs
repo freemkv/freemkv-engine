@@ -467,7 +467,7 @@ fn image_title_run(
             Keying::RawAll | Keying::HeldAll => Default::default(),
             _ => filtered,
         },
-        ..plan(source, &url(scheme, &out))
+        ..plan(source, &url(scheme, out))
     };
     let keys =
         matches!(keying, Keying::HeldFilter | Keying::HeldAll).then(|| held_keys(fx, source));
@@ -1350,7 +1350,7 @@ fn a_run_over_its_own_source_is_refused() {
     std::fs::hard_link(&src, &link).unwrap();
     for dest in [&src, &link] {
         for passes in [None, Some(crate::MultipassOpts::default())] {
-            let p = plan(&url("iso", &src), &url("iso", &dest));
+            let p = plan(&url("iso", &src), &url("iso", dest));
             let run = RunWith {
                 passes,
                 ..keydb(&[K1])
