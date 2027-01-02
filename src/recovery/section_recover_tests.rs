@@ -974,7 +974,6 @@ fn on_units(
     let mut ctx = ctx_over(&mut reader, &mut sink, &now);
     handler.recover(&mut ctx, &mut bad, t0 + Duration::from_secs(30));
     drop(reader);
-    drop(disc);
     (bad.total_len() / SECTOR, failed)
 }
 
