@@ -860,15 +860,15 @@ fn verified_landing() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (dir, target, landing)
 }
 
-// Every keep through `rio` fails: the file then at the first kept name is returned; no other
-// placeholder is left and the output stays.
-fn failed_keep(rio: &dyn RemuxIo) -> Vec<u8> {
+// Every keep through `rio` fails and the output stays. Returns the file then at the first kept
+// name, and how many of the other names still hold one.
+fn failed_keep(rio: &dyn RemuxIo) -> (Vec<u8>, usize) {
     let (_dir, target, landing) = verified_landing();
     assert_eq!(keep_unpublished(&landing, &target, &NoopSink, rio), None);
-    let left: Vec<_> = kept_names(&target).skip(1).filter(|n| n.exists()).collect();
-    assert!(left.is_empty(), "{left:?}");
     assert_eq!(read(&landing), b"verified");
-    std::fs::read(verified_path(&target)).expect("the first kept name stays")
+    let first = std::fs::read(verified_path(&target)).expect("the first kept name stays");
+    let others = kept_names(&target).skip(1).filter(|n| n.exists());
+    (first, others.count())
 }
 
 // A move that fails never removes an empty file another writer renamed over the placeholder:
@@ -881,7 +881,7 @@ fn a_failed_keep_leaves_a_foreign_empty_file_at_its_name() {
         std::fs::write(&other, b"").unwrap();
         std::fs::rename(&other, name).unwrap();
     };
-    assert_eq!(failed_keep(&KeepRace::new(&swap, true)), b"");
+    assert_eq!(failed_keep(&KeepRace::new(&swap, true)), (vec![], 0));
 }
 
 // A move that fails never removes its own placeholder once another writer wrote into it:
@@ -893,7 +893,7 @@ fn a_failed_keep_leaves_its_placeholder_once_written_into() {
         f.write_all(b"written in place").unwrap();
     };
     let rio = KeepRace::new(&write_in, true);
-    assert_eq!(failed_keep(&rio), b"written in place");
+    assert_eq!(failed_keep(&rio), (b"written in place".to_vec(), 0));
 }
 
 // A symlink left at the kept name, pointing at our moved-aside empty placeholder, is never
@@ -907,14 +907,14 @@ fn a_failed_keep_leaves_a_symlink_to_its_placeholder() {
         std::fs::rename(name, &aside).unwrap();
         std::os::unix::fs::symlink(&aside, name).unwrap();
     };
-    assert_eq!(failed_keep(&KeepRace::new(&link, true)), b"");
+    assert_eq!(failed_keep(&KeepRace::new(&link, true)), (vec![], 0));
 }
 
 // A placeholder whose identity could not be read is never removed: nothing proves it is ours.
 #[test]
 fn a_failed_keep_leaves_a_placeholder_with_no_readable_identity() {
     let rio = BlindKeep(KeepRace::new(&|_| {}, true));
-    assert_eq!(failed_keep(&rio), b"");
+    assert_eq!(failed_keep(&rio), (vec![], 2 * KEPT_NAMES - 1));
 }
 
 // OS primitives as `KeepRace`, but the identity of a file can never be read.
