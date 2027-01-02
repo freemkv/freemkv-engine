@@ -1,6 +1,6 @@
 use super::*;
-use libfreemkv::disc::ContentSegment;
-use libfreemkv::{
+use crate::disc::ContentSegment;
+use crate::{
     AudioChannels, AudioStream, Clip, Codec, ColorSpace, ContentFormat, Extent, FrameRate,
     HdrFormat, LabelPurpose, Resolution, SampleRate, Stream, VideoStream,
 };

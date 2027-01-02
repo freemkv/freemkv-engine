@@ -1,19 +1,19 @@
 //! Producer / consumer split for `recovery::patch`.
 //!
-//! A consumer thread owns the [`libfreemkv::io::WritebackFile`] and the
+//! A consumer thread owns the [`crate::io::WritebackFile`] and the
 //! [`super::mapfile::Mapfile`]. The producer thread (`recovery::patch`) keeps
-//! the [`libfreemkv::sector::SectorSource`], the wedge streak and decrypt, so the
+//! the [`crate::sector::SectorSource`], the wedge streak and decrypt, so the
 //! channel carries clean cleartext bytes, at depth 1 for immediate back-pressure
-//! ([`libfreemkv::io::pipeline::WRITE_THROUGH_DEPTH`]).
+//! ([`crate::io::pipeline::WRITE_THROUGH_DEPTH`]).
 
 #[cfg(test)]
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use libfreemkv::error::{Error, Result};
+use crate::error::{Error, Result};
 #[cfg(test)]
-use libfreemkv::io::pipeline::{Flow, Sink};
+use crate::io::pipeline::{Flow, Sink};
 
 use super::mapfile;
 #[cfg(test)]
@@ -26,8 +26,8 @@ use super::section_recover::{
 };
 use super::{PatchOptions, PatchOutcome};
 use crate::engine_halt::EngineHalt;
-use libfreemkv::io::pipeline::Pipeline;
-use libfreemkv::sector::SectorSource;
+use crate::io::pipeline::Pipeline;
+use crate::sector::SectorSource;
 
 mod disc_check;
 mod plan_state;
@@ -91,7 +91,7 @@ pub(super) fn recovery_read<R: SectorSource + ?Sized>(
 // Per-pass coordination state for one `recovery::patch` run. `state` carries
 // ACROSS ranges; per-range scratch is reset at the top of `recover_section`.
 struct PatchCtx<'a, 'o> {
-    disc: &'a libfreemkv::Disc,
+    disc: &'a crate::Disc,
     reader: &'a mut dyn PatchReader,
     pipe: &'a Pipeline<PatchItem, PatchSummary>,
     // Recycled span buffers the consumer returns.
@@ -100,9 +100,9 @@ struct PatchCtx<'a, 'o> {
     opts: &'a PatchOptions<'o>,
     // Index into `disc.titles` of the title progress reports as the main one; `None`: title 0.
     main_title: Option<usize>,
-    // The op's cancellation and the libfreemkv token that follows it.
+    // The op's cancellation and the `Halt` that follows it.
     halt: &'a EngineHalt<'a>,
-    lib: &'a libfreemkv::halt::Halt,
+    lib: &'a crate::halt::Halt,
     total_bytes: u64,
     state: PatchLoopState,
     /// Per-pass handler scorecard: grades handlers by recovery rate so the coordinator runs the
@@ -140,11 +140,11 @@ pub(super) fn initial_batch_of(opts: &PatchOptions) -> u16 {
 
 // The pass label the front end renders: a single-sector batch is a SCRAPE
 // pass, anything larger a TRIM pass; `reverse` decorates whichever it is.
-pub(super) fn pass_kind(initial_batch: u16, reverse: bool) -> libfreemkv::progress::PassKind {
+pub(super) fn pass_kind(initial_batch: u16, reverse: bool) -> crate::progress::PassKind {
     if initial_batch == 1 {
-        libfreemkv::progress::PassKind::Scrape { reverse }
+        crate::progress::PassKind::Scrape { reverse }
     } else {
-        libfreemkv::progress::PassKind::Trim { reverse }
+        crate::progress::PassKind::Trim { reverse }
     }
 }
 
@@ -264,7 +264,7 @@ impl PatchCtx<'_, '_> {
         let pass_halt = if self.halt.is_wired() {
             self.lib.clone()
         } else {
-            libfreemkv::halt::Halt::from_arc(pass_cancel.clone())
+            crate::halt::Halt::from_arc(pass_cancel.clone())
         };
 
         let mut sink = PatchRecoverySink {
@@ -432,7 +432,7 @@ impl PatchCtx<'_, '_> {
 // pipeline-shared mapfile snapshot. `true` once `halt` is cancelled at this report
 // (outer loop should set `state.halted` and break).
 pub(super) fn report_patch_progress(
-    main_title: Option<&libfreemkv::DiscTitle>,
+    main_title: Option<&crate::DiscTitle>,
     state: &PatchLoopState,
     opts: &PatchOptions,
     total_bytes: u64,
@@ -466,7 +466,7 @@ pub(super) fn report_patch_progress(
         main_title,
         damage,
     );
-    reporter.event(&libfreemkv::Event::Pass(&pp));
+    reporter.event(&crate::event::Event::Pass(&pp));
     halt.is_cancelled()
 }
 
@@ -476,7 +476,7 @@ pub(super) fn report_patch_progress(
 /// not known either.
 pub fn bytes_bad_in_title_from_mapfile(
     mapfile_path: &std::path::Path,
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
 ) -> u64 {
     let map = match mapfile::Mapfile::load(mapfile_path) {
         Ok(m) => m,
@@ -516,7 +516,7 @@ pub fn bytes_bad_in_title_from_mapfile(
 /// Progress names `main_title` (an index into `disc.titles`; `None`: 0) as the main one. `scope`
 /// limits it to a staging's sectors when the map records none (see `scope_of_pass`).
 pub(crate) fn patch_titled(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &std::path::Path,
     opts: &PatchOptions,
@@ -528,19 +528,19 @@ pub(crate) fn patch_titled(
     halt.linked(|lib| patch_linked(disc, reader, path, opts, halt, lib, main_title, scope))
 }
 
-// `patch_titled` with `lib`, the libfreemkv token that follows `halt`.
+// `patch_titled` with `lib`, the `Halt` that follows `halt`.
 #[allow(clippy::too_many_arguments)]
 fn patch_linked(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &std::path::Path,
     opts: &PatchOptions,
     halt: &EngineHalt<'_>,
-    lib: &libfreemkv::halt::Halt,
+    lib: &crate::halt::Halt,
     main_title: Option<usize>,
     scope: Option<&[(u64, u64)]>,
 ) -> Result<PatchOutcome> {
-    use libfreemkv::io::pipeline::{Pipeline, WRITE_THROUGH_DEPTH};
+    use crate::io::pipeline::{Pipeline, WRITE_THROUGH_DEPTH};
 
     // Pre-flight decrypt gate (also enforced in `copy`; re-checked here so a
     // direct `patch` caller can't bypass it): a decrypting pass with no usable
@@ -573,7 +573,7 @@ fn patch_linked(
     // AACS BD Pre-recorded 0.953 §3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV
     // stream file". A scoped (MKV-staging) pass only re-reads its scope, where none is lost.
     if pass_scope.is_none() {
-        libfreemkv::sector::bus_removal::ensure_image_debussable(reader)?;
+        crate::sector::bus_removal::ensure_image_debussable(reader)?;
     }
     // Same reasoning as the decrypt gate: `copy`/`sweep` verify the mapfile
     // describes THIS disc, and `patch` must not skip that — otherwise a leftover

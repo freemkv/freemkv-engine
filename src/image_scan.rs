@@ -16,21 +16,21 @@ use std::time::SystemTime;
 /// A scan that recorded a read error is not used again either.
 pub struct ImageScan {
     source: ImageSource,
-    disc: libfreemkv::Disc,
+    disc: crate::Disc,
     // `None`: never used again without a new scan.
     stamp: Option<FileStamp>,
 }
 
 impl ImageScan {
     /// Scan `source` with no key call, stopped by `halt`.
-    pub fn scan(source: &ImageSource, halt: Option<&libfreemkv::Halt>) -> crate::Result<Self> {
+    pub fn scan(source: &ImageSource, halt: Option<&crate::Halt>) -> crate::Result<Self> {
         Self::scan_at(source, halt, SystemTime::now())
     }
 
     // [`Self::scan`] at `now` (the clock, but for tests).
     pub(crate) fn scan_at(
         source: &ImageSource,
-        halt: Option<&libfreemkv::Halt>,
+        halt: Option<&crate::Halt>,
         now: SystemTime,
     ) -> crate::Result<Self> {
         let before = FileStamp::of(source).filter(|s| s.settled(now));
@@ -39,10 +39,9 @@ impl ImageScan {
     }
 
     // `disc` as scanned from `source`, whose file was as `before` when the scan began.
-    fn keep(source: &ImageSource, disc: libfreemkv::Disc, before: Option<FileStamp>) -> Self {
+    fn keep(source: &ImageSource, disc: crate::Disc, before: Option<FileStamp>) -> Self {
         // A read error may be gone by the next open; a verdict on the disc is not.
-        let failed =
-            |e: &Option<libfreemkv::Error>| matches!(e, Some(libfreemkv::Error::IoError { .. }));
+        let failed = |e: &Option<crate::Error>| matches!(e, Some(crate::Error::IoError { .. }));
         let before = before.filter(|_| !failed(&disc.aacs_error) && !failed(&disc.css_error));
         ImageScan {
             source: source.clone(),
@@ -56,12 +55,12 @@ impl ImageScan {
         &self.source
     }
 
-    pub fn disc(&self) -> &libfreemkv::Disc {
+    pub fn disc(&self) -> &crate::Disc {
         &self.disc
     }
 
     /// This scan while the file is the one it was made from, else a new one.
-    pub fn refreshed(self, halt: Option<&libfreemkv::Halt>) -> crate::Result<Self> {
+    pub fn refreshed(self, halt: Option<&crate::Halt>) -> crate::Result<Self> {
         match self.stands() {
             true => Ok(self),
             false => Self::scan(&self.source, halt),
@@ -82,7 +81,7 @@ impl ImageScan {
 
     // The disc and a raw reader over the file it was scanned from, or `None` to scan again. The
     // file is checked after the reader is open: a file put there later is not the one it reads.
-    pub(crate) fn reopened(self) -> Option<(libfreemkv::Disc, Box<dyn libfreemkv::SectorSource>)> {
+    pub(crate) fn reopened(self) -> Option<(crate::Disc, Box<dyn crate::SectorSource>)> {
         let reader = raw_reader(&self.source).ok()?;
         self.stands().then_some((self.disc, reader))
     }

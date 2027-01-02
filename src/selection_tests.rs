@@ -1,6 +1,6 @@
 use super::*;
+use crate::disc::ContentSegment;
 use crate::test_fixtures::clip_title as title;
-use libfreemkv::disc::ContentSegment;
 
 // Rescan a fixture title after editing its clips.
 fn rescan(title: &mut DiscTitle) {
@@ -378,7 +378,7 @@ fn a_version_is_judged_by_its_own_tracks_not_the_unlisted_ones() {
     let first_audio = |t: &DiscTitle| t.streams[0].clone();
     let others = [first_audio(&titles[1]), first_audio(&titles[0])];
     for (title, mut other) in titles.iter_mut().zip(others) {
-        if let libfreemkv::Stream::Audio(audio) = &mut other {
+        if let crate::Stream::Audio(audio) = &mut other {
             audio.pid = 0x1101;
         }
         title.streams.push(other);

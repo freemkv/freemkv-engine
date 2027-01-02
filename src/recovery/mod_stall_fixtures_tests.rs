@@ -1,5 +1,5 @@
-use libfreemkv::error::Error;
-use libfreemkv::io::pipeline::{Flow, Sink};
+use crate::error::Error;
+use crate::io::pipeline::{Flow, Sink};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 

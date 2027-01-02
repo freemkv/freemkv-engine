@@ -9,10 +9,10 @@
 mod disc;
 
 use disc::blank_disc;
+use freemkv_engine::error::{Error, Result};
 use freemkv_engine::test_api::{CopyOptions, PatchOptions, SweepOptions};
+use freemkv_engine::{Disc, DiscFormat};
 use freemkv_engine::{Mapfile, SectorStatus};
-use libfreemkv::error::{Error, Result};
-use libfreemkv::{Disc, DiscFormat};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -38,7 +38,7 @@ struct KeyStopReader {
     stop_reads: Arc<AtomicUsize>,
 }
 
-impl libfreemkv::sector::SectorSource for KeyStopReader {
+impl freemkv_engine::sector::SectorSource for KeyStopReader {
     fn capacity_sectors(&self) -> u32 {
         CAPACITY
     }

@@ -1,7 +1,7 @@
 //! Drive data capture — read hardware information via SCSI.
 
+use crate::Drive;
 use anyhow::Result;
-use libfreemkv::Drive;
 
 /// Raw data captured from a drive's SCSI responses.
 #[derive(Clone, Default)]
@@ -137,8 +137,8 @@ pub fn capture_drive_data(session: &mut Drive) -> Result<DriveCapture> {
     // Vendor-specific READ_BUFFER queries, through `raw`: a fault here also skips the Renesas
     // windows below, so it is logged.
     capture.rb_f1 = read_window(session, RB_F1).filter(|b| !b.is_empty()); // Pioneer
-    let mode6 = libfreemkv::scsi::build_read_buffer(0x06, 0x00, 0, 32); // MTK
-    let from_device = libfreemkv::scsi::DataDirection::FromDevice;
+    let mode6 = crate::scsi::build_read_buffer(0x06, 0x00, 0, 32); // MTK
+    let from_device = crate::scsi::DataDirection::FromDevice;
     capture.rb_mode6 = raw(session, &mode6, from_device, 32).filter(|b| !b.is_empty());
 
     // Renesas "SAT" signature (RB 0xF1 [16..19]). --share reads both vendor
@@ -150,7 +150,7 @@ pub fn capture_drive_data(session: &mut Drive) -> Result<DriveCapture> {
         capture.rb_b0_500000 = read_window(session, RB_B0_500000);
         capture.rb_f4 = read_window(session, RB_F4);
         // KNOCK: the universal enable (payload-less write). `Some(empty)` = GOOD.
-        capture.wb_41 = raw(session, &KNOCK, libfreemkv::scsi::DataDirection::None, 0);
+        capture.wb_41 = raw(session, &KNOCK, crate::scsi::DataDirection::None, 0);
         // AFTER: re-read both windows to observe the knock's effect.
         capture.rb_b0_04_postknock = read_window(session, RB_B0_04);
         capture.rb_b0_500000_postknock = read_window(session, RB_B0_500000);
@@ -174,11 +174,11 @@ const KNOCK: [u8; 10] = [0x3B, 0x02, 0x41, 0xA5, 0xAA, 0xAA, 0, 0, 0, 0];
 
 /// Read one vendor window; the CDB's length and the buffer size come from one value.
 fn read_window(session: &mut Drive, (id, offset, len): Window) -> Option<Vec<u8>> {
-    let cdb = libfreemkv::scsi::build_read_buffer(0x02, id, offset, len);
+    let cdb = crate::scsi::build_read_buffer(0x02, id, offset, len);
     raw(
         session,
         &cdb,
-        libfreemkv::scsi::DataDirection::FromDevice,
+        crate::scsi::DataDirection::FromDevice,
         len as usize,
     )
 }
@@ -192,7 +192,7 @@ fn is_renesas_sat(rb_f1: &[u8]) -> bool {
 fn raw(
     session: &mut Drive,
     cdb: &[u8],
-    dir: libfreemkv::scsi::DataDirection,
+    dir: crate::scsi::DataDirection,
     len: usize,
 ) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; len];

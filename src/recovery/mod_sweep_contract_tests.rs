@@ -2,10 +2,10 @@ use super::*;
 use crate::test_api::{EngineOutcome, copy, copy_with, sweep, sweep_scoped, sweep_with};
 use crate::test_fixtures::{
     Before, PassTicks, Rip, Runs, all_reads, assert_err, attention_then_lost, audio_title,
-    dead_bus, dead_from, filled, fn_reader, image_of_a, labelled, logged, medium_error, plant, pvd,
+    dead_bus, dead_from, filled, fn_reader, image_of_a, labelled, logged, medium_error, pvd,
     sense_error,
 };
-use libfreemkv::{Disc, Halt};
+use crate::{Disc, Halt};
 use mapfile::SectorStatus::{self, Finished, NonTried, NonTrimmed, Unreadable};
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +31,7 @@ fn titled(sectors: u32, extents: &[(u32, u32)]) -> Disc {
 
 /// `disc`, and the AACS disc hash `b…b`.
 fn hashed(disc: Disc) -> Disc {
-    let mut aacs = libfreemkv::test_util::aacs_state().version(2).build();
+    let mut aacs = crate::test_util::aacs_state().version(2).build();
     aacs.disc_hash = "b".repeat(40);
     Disc {
         aacs: Some(aacs),
@@ -282,7 +282,7 @@ fn another_disc_s_map_without_an_image_warns_once_and_starts_fresh() {
 fn a_fresh_sweep_that_cannot_open_its_image_keeps_the_map() {
     let rip = Rip::of(disc(64));
     std::fs::create_dir(&rip.iso).unwrap();
-    plant(&rip.disc, &rip.iso, (0, 0), None, &[(0..64, Finished)]);
+    crate::test_fixtures::plant(&rip.disc, &rip.iso, (0, 0), None, &[(0..64, Finished)]);
     let map = rip.map_path();
     let undo = names::names_undo_path(&rip.iso);
     std::fs::write(&undo, b"x").unwrap();
@@ -676,7 +676,7 @@ fn a_sweep_reports_progress_at_a_tick_not_per_batch() {
 fn a_sweep_reports_the_damage_in_its_title_and_scope_on_every_tick() {
     const SECTORS: u32 = 32 * 600;
     let extentless = || {
-        let mut title = libfreemkv::DiscTitle::empty();
+        let mut title = crate::DiscTitle::empty();
         title.size_bytes = u64::from(SECTORS) * 2048;
         Disc {
             titles: vec![title],
@@ -758,7 +758,7 @@ fn damage_before_the_first_snapshot_stays_pending() {
         domain: t,
         total_bytes: t,
     };
-    let located = libfreemkv::progress::LocatedProgress::default();
+    let located = crate::progress::LocatedProgress::default();
     let p = bar.tick(None, None, 0, &located, 64 << 20, 0);
     assert_eq!(p.bytes_pending_total, t);
     let p = bar.tick(None, None, 0, &located, 64 << 20, 16 << 20);
@@ -1024,7 +1024,7 @@ fn a_drive_reset_ends_only_a_sweep_that_reads() {
             }
         };
         let code = r.as_ref().err().map(|e| e.code());
-        let want = fails.then_some(libfreemkv::error::E_SCSI_ERROR);
+        let want = fails.then_some(crate::error::E_SCSI_ERROR);
         assert_eq!(code, want, "{case}: {r:?}");
     }
 }

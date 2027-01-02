@@ -1,7 +1,7 @@
 use super::stall_fixtures::{Gate, StalledSink};
 use super::*;
-use libfreemkv::halt::Halt;
-use libfreemkv::io::pipeline::{Flow, Pipeline, Sink, WRITE_THROUGH_DEPTH};
+use crate::halt::Halt;
+use crate::io::pipeline::{Flow, Pipeline, Sink, WRITE_THROUGH_DEPTH};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

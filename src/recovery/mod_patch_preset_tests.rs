@@ -17,7 +17,7 @@ fn for_patch_pass_carries_the_shipped_tuning() {
 /// REVERSE TRIM pass; `Some(1)` would relabel the same pass as a scrape.
 #[test]
 fn the_preset_reports_a_reverse_trim_pass() {
-    use libfreemkv::progress::PassKind;
+    use crate::progress::PassKind;
     let o = PatchOptions::for_patch_pass(false, None);
 
     let kind = patch::pass_kind(patch::initial_batch_of(&o), o.reverse);

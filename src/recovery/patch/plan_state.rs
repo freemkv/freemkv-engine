@@ -1,7 +1,7 @@
 //! A patch pass's state: what it starts from, each range's still-bad set, the loop's counters
 //! and the outcome built from them.
 
-use libfreemkv::error::Result;
+use crate::error::Result;
 
 use super::super::PatchOutcome;
 use super::super::mapfile::{self, MapEntry, MapStats, Mapfile, range_bytes};

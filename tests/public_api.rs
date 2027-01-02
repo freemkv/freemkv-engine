@@ -26,8 +26,7 @@ fn returned_types_are_nameable() {
     fn _holds_event(_: freemkv_engine::Event<'_>) {}
 }
 
-/// The library types in the engine's own API are the engine's too: a front end names them without
-/// depending on libfreemkv.
+/// A front end names every type of the engine's API without depending on another crate.
 #[test]
 fn library_types_of_the_api_are_nameable_through_the_engine() {
     use freemkv_engine as e;
@@ -76,10 +75,10 @@ fn library_types_of_the_api_are_nameable_through_the_engine() {
 #[test]
 fn documented_free_functions_are_callable() {
     let _: fn(
-        &libfreemkv::DiscTitle,
+        &freemkv_engine::DiscTitle,
         &freemkv_engine::StreamFilter,
         &freemkv_engine::StreamFilter,
-    ) -> Result<libfreemkv::StreamSelection, freemkv_engine::StreamSelError> =
+    ) -> Result<freemkv_engine::StreamSelection, freemkv_engine::StreamSelError> =
         freemkv_engine::resolve_stream_selection;
 }
 
@@ -110,7 +109,7 @@ fn forced_subtitle_selection_is_nameable_and_constructible() {
 
     // The forced-aware resolver is reachable by name.
     let _f: fn(
-        &libfreemkv::DiscTitle,
+        &freemkv_engine::DiscTitle,
         &freemkv_engine::StreamFilter,
         &SubtitleFilter,
     ) -> Result<freemkv_engine::StreamSelection, freemkv_engine::StreamSelError> =
@@ -143,48 +142,51 @@ fn sweep_and_patch_options_are_default() {
 /// both shells call it.
 #[test]
 fn key_front_door_is_nameable() {
-    use libfreemkv::keys::{KeyRing, KeyScope};
+    use freemkv_engine::keys::{KeyRing, KeyScope};
     type ResolveForRip = fn(
-        &libfreemkv::Disc,
-        &mut dyn libfreemkv::SectorSource,
+        &freemkv_engine::Disc,
+        &mut dyn freemkv_engine::SectorSource,
         KeyScope,
-        &libfreemkv::KeySourceFactory,
+        &freemkv_engine::KeySourceFactory,
         Option<&KeyRing>,
-        Option<&libfreemkv::Halt>,
-    ) -> Result<KeyRing, libfreemkv::Error>;
+        Option<&freemkv_engine::Halt>,
+    ) -> Result<KeyRing, freemkv_engine::Error>;
     let _: ResolveForRip = freemkv_engine::keys::resolve_for_rip;
-    let _: fn(&libfreemkv::Disc, &[usize], freemkv_engine::keys::RipOutput) -> KeyScope =
+    let _: fn(&freemkv_engine::Disc, &[usize], freemkv_engine::keys::RipOutput) -> KeyScope =
         freemkv_engine::keys::rip_scope;
-    let _: fn(&libfreemkv::Disc, &KeyRing) -> libfreemkv::keys::DecryptStatus =
+    let _: fn(&freemkv_engine::Disc, &KeyRing) -> freemkv_engine::keys::DecryptStatus =
         freemkv_engine::keys::key_status;
-    let _: fn(&freemkv_engine::KeyParams) -> libfreemkv::KeySourceFactory =
+    let _: fn(&freemkv_engine::KeyParams) -> freemkv_engine::KeySourceFactory =
         freemkv_engine::key_source_factory;
     let _: fn(
-        libfreemkv::DeviceTarget,
-        Option<libfreemkv::DriveCredentials>,
+        freemkv_engine::DeviceTarget,
+        Option<freemkv_engine::DriveCredentials>,
         bool,
-    ) -> Result<libfreemkv::DiscSession, libfreemkv::Error> = freemkv_engine::open_scan;
-    type Sources = Vec<Box<dyn libfreemkv::KeySource>>;
+    ) -> Result<freemkv_engine::DiscSession, freemkv_engine::Error> = freemkv_engine::open_scan;
+    type Sources = Vec<Box<dyn freemkv_engine::KeySource>>;
     let _: fn(&freemkv_engine::KeyParamsData) -> Sources = freemkv_engine::KeyParamsData::sources;
     let _: fn(
-        libfreemkv::DeviceTarget,
+        freemkv_engine::DeviceTarget,
         Sources,
         bool,
-        &libfreemkv::Halt,
-        &libfreemkv::halt::Liveness,
-    ) -> Result<libfreemkv::DiscSession, libfreemkv::Error> = freemkv_engine::open_scan_from;
+        &freemkv_engine::Halt,
+        &freemkv_engine::halt::Liveness,
+    ) -> Result<freemkv_engine::DiscSession, freemkv_engine::Error> =
+        freemkv_engine::open_scan_from;
 }
 
 /// KU-E1 (KU §3.2, §12.1): the one image-open API the server calls, and what it returns.
 #[test]
 fn image_front_door_is_nameable() {
+    use freemkv_engine::keys::{KeyRing, KeyScope};
     use freemkv_engine::{ImageSource, KeyInput, OpenImageOptions, OpenedImage};
-    use libfreemkv::keys::{KeyRing, KeyScope};
-    let _: fn(&ImageSource, OpenImageOptions) -> Result<OpenedImage, libfreemkv::Error> =
+    let _: fn(&ImageSource, OpenImageOptions) -> Result<OpenedImage, freemkv_engine::Error> =
         freemkv_engine::open_image_with;
-    let _: fn(&ImageSource, &freemkv_engine::KeyParams) -> Result<OpenedImage, libfreemkv::Error> =
-        freemkv_engine::open_image;
-    let f: libfreemkv::KeySourceFactory = std::sync::Arc::new(Vec::new);
+    let _: fn(
+        &ImageSource,
+        &freemkv_engine::KeyParams,
+    ) -> Result<OpenedImage, freemkv_engine::Error> = freemkv_engine::open_image;
+    let f: freemkv_engine::KeySourceFactory = std::sync::Arc::new(Vec::new);
     let set = KeyRing::none();
     for keys in [
         KeyInput::Resolve(f.clone()),
@@ -196,18 +198,18 @@ fn image_front_door_is_nameable() {
             disc: None,
             scope: Some(KeyScope::Titles(vec![0])),
             vid: None,
-            halt: Some(libfreemkv::Halt::new()),
+            halt: Some(freemkv_engine::Halt::new()),
         };
         drop(opts);
     }
-    fn _fields(o: &OpenedImage) -> (&KeyRing, Option<&libfreemkv::KeySourceFactory>, bool) {
+    fn _fields(o: &OpenedImage) -> (&KeyRing, Option<&freemkv_engine::KeySourceFactory>, bool) {
         (&o.keys, o.sources.as_ref(), o.prescanned)
     }
     // A scan an app keeps from its open for the rip.
     let _: fn(
         &ImageSource,
-        Option<&libfreemkv::Halt>,
-    ) -> Result<freemkv_engine::ImageScan, libfreemkv::Error> = freemkv_engine::ImageScan::scan;
+        Option<&freemkv_engine::Halt>,
+    ) -> Result<freemkv_engine::ImageScan, freemkv_engine::Error> = freemkv_engine::ImageScan::scan;
 }
 
 /// KU §4.1: a consumer computes and verifies a mapfile `vidfp` with the engine's one
@@ -229,13 +231,13 @@ fn vid_fingerprint_is_public_and_pinned() {
 fn selection_resolvers_return_the_review() {
     use freemkv_engine::{Selection, SelectionModel, SelectionReview, StreamFilter};
     type Resolved = Result<Vec<usize>, SelectionReview>;
-    let _: fn(&libfreemkv::Disc, &Selection, &StreamFilter, Option<&str>) -> Resolved =
+    let _: fn(&freemkv_engine::Disc, &Selection, &StreamFilter, Option<&str>) -> Resolved =
         freemkv_engine::resolve_selection;
     let _: fn(&SelectionModel<'static>, &Selection, &StreamFilter, Option<&str>) -> Resolved =
         SelectionModel::select;
     let _: fn(&SelectionModel<'static>, &StreamFilter, Option<&str>) -> Option<usize> =
         SelectionModel::main_title;
-    let _: fn(SelectionReview) -> libfreemkv::Error = libfreemkv::Error::from;
+    let _: fn(SelectionReview) -> freemkv_engine::Error = freemkv_engine::Error::from;
 }
 
 /// The integration guide and the security policy name the current release line, so a front
@@ -247,12 +249,10 @@ fn docs_pin_the_current_release_line() {
     let version = changelog.split_once("\n## [").unwrap().1;
     let (line, _) = version.split_once(']').unwrap().0.rsplit_once('.').unwrap();
     let guide = include_str!("../USING_THE_ENGINE.md");
-    for dep in ["freemkv-engine", "libfreemkv"] {
-        assert!(
-            guide.contains(&format!("{dep} = \"{line}\"")),
-            "{dep} {line}"
-        );
-    }
+    assert!(
+        guide.contains(&format!("freemkv-engine = \"{line}\"")),
+        "{line}"
+    );
     let tags: Vec<&str> = guide
         .match_indices("tag = \"v")
         .map(|(at, _)| guide[at + 8..].split('"').next().unwrap())

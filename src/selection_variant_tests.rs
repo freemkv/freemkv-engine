@@ -1,5 +1,5 @@
 use super::*;
-use libfreemkv::disc::ContentSegment;
+use crate::disc::ContentSegment;
 
 // Synthetic authored layouts, not real discs: each named segment is (unit, start, length).
 fn segment(name: &str) -> (&'static str, u32, u32) {
@@ -38,7 +38,7 @@ fn titles(shape: Shape, layout: Layout) -> Vec<DiscTitle> {
             for &name in *segments {
                 let (unit, start, len) = segment(name);
                 match shape {
-                    Shape::Bd => title.clips.push(libfreemkv::Clip {
+                    Shape::Bd => title.clips.push(crate::Clip {
                         marks_on_pes_clock: true,
                         clip_id: unit.into(),
                         in_time: 90 + start,
@@ -47,7 +47,7 @@ fn titles(shape: Shape, layout: Layout) -> Vec<DiscTitle> {
                         source_packets: 0,
                         feed_span: None,
                     }),
-                    Shape::Dvd => title.extents.push(libfreemkv::Extent {
+                    Shape::Dvd => title.extents.push(crate::Extent {
                         start_lba: unit.parse::<u32>().unwrap() * 100_000 + start,
                         sector_count: len,
                     }),
@@ -59,18 +59,16 @@ fn titles(shape: Shape, layout: Layout) -> Vec<DiscTitle> {
                 Shape::Dvd => ContentSegment::from_cell_extents(&title.extents),
             };
             for (n, language) in languages.iter().enumerate() {
-                title
-                    .streams
-                    .push(libfreemkv::Stream::Audio(libfreemkv::AudioStream {
-                        pid: 0x80 + n as u16,
-                        codec: libfreemkv::Codec::Ac3,
-                        channels: libfreemkv::AudioChannels::Stereo,
-                        language: (*language).into(),
-                        sample_rate: libfreemkv::SampleRate::S48,
-                        secondary: false,
-                        purpose: libfreemkv::LabelPurpose::Normal,
-                        label: Default::default(),
-                    }));
+                title.streams.push(crate::Stream::Audio(crate::AudioStream {
+                    pid: 0x80 + n as u16,
+                    codec: crate::Codec::Ac3,
+                    channels: crate::AudioChannels::Stereo,
+                    language: (*language).into(),
+                    sample_rate: crate::SampleRate::S48,
+                    secondary: false,
+                    purpose: crate::LabelPurpose::Normal,
+                    label: Default::default(),
+                }));
             }
             title
         })

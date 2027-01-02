@@ -82,17 +82,17 @@ fn every_emitted_reason_key_is_documented() {
 
 // An AacsState as a scan leaves it: it carries no key (KU-X2), so no preflight gate
 // accepts it without the rip's key set (KU-X1).
-fn resolved_aacs() -> libfreemkv::AacsState {
-    libfreemkv::test_util::aacs_state().build()
+fn resolved_aacs() -> crate::AacsState {
+    crate::test_util::aacs_state().build()
 }
 
 // A minimal scanned Disc with `n` titles, encrypted flag, and key presence.
 // Disc has all-pub fields, so an external crate can build a test fixture.
-fn disc_with(n: usize, encrypted: bool, has_aacs_key: bool) -> libfreemkv::Disc {
-    let titles = (0..n).map(|_| libfreemkv::DiscTitle::empty()).collect();
-    libfreemkv::Disc {
+fn disc_with(n: usize, encrypted: bool, has_aacs_key: bool) -> crate::Disc {
+    let titles = (0..n).map(|_| crate::DiscTitle::empty()).collect();
+    crate::Disc {
         volume_id: "TEST".into(),
-        format: libfreemkv::DiscFormat::BluRay,
+        format: crate::DiscFormat::BluRay,
         titles,
         aacs: if has_aacs_key {
             Some(resolved_aacs())
@@ -141,7 +141,7 @@ fn blocks_encrypted_without_key_unless_raw() {
 fn encrypted_is_ready_with_a_set_not_with_banked_keys() {
     use crate::test_fixtures::{Answer, Calls, K1, bd_image, resolve};
     let fx = bd_image(&[Some(K1)], 1);
-    let scope = libfreemkv::keys::KeyScope::Titles(vec![0]);
+    let scope = crate::keys::KeyScope::Titles(vec![0]);
     let set = resolve(&fx, scope, &[(Answer::Keydb, &[K1])], &Calls::default()).unwrap();
     let j = Job::new("iso://x.iso", "/out");
     assert_eq!(
@@ -158,7 +158,7 @@ fn encrypted_is_ready_with_a_set_not_with_banked_keys() {
 fn a_set_that_does_not_cover_the_selection_is_not_keyed() {
     use crate::test_fixtures::{Answer, Calls, K1, K2, bd_image, resolve};
     let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let scope = libfreemkv::keys::KeyScope::Titles(vec![0]);
+    let scope = crate::keys::KeyScope::Titles(vec![0]);
     let set = resolve(&fx, scope, &[(Answer::Keydb, &[K1])], &Calls::default()).unwrap();
     let job = |sel| Job {
         selection: sel,
@@ -245,7 +245,7 @@ fn ready_implies_the_selection_resolves_to_at_least_one_title() {
     // not report Ready for a selection that resolves to nothing.
     let pf = preflight(&d, &j);
     let resolved =
-        crate::mux::resolve_selection(&d, &j.selection, &StreamFilter::All, None).unwrap();
+        crate::rip_titles::resolve_selection(&d, &j.selection, &StreamFilter::All, None).unwrap();
     assert!(
         resolved.is_empty(),
         "fixture invalid: Longest must resolve to nothing when no duration \
@@ -292,26 +292,25 @@ fn an_all_out_of_range_explicit_selection_still_names_the_index() {
 }
 
 // A title carrying exactly the audio languages named and no subtitles.
-fn title_with_audio(langs: &[&str]) -> libfreemkv::DiscTitle {
-    let mut t = libfreemkv::DiscTitle::empty();
+fn title_with_audio(langs: &[&str]) -> crate::DiscTitle {
+    let mut t = crate::DiscTitle::empty();
     t.duration_secs = 3600.0;
     for (i, l) in langs.iter().enumerate() {
-        t.streams
-            .push(libfreemkv::Stream::Audio(libfreemkv::AudioStream {
-                pid: 0x1100 + i as u16,
-                codec: libfreemkv::Codec::TrueHd,
-                channels: libfreemkv::AudioChannels::Stereo,
-                language: (*l).into(),
-                sample_rate: libfreemkv::SampleRate::S48,
-                secondary: false,
-                purpose: libfreemkv::LabelPurpose::Normal,
-                label: Default::default(),
-            }));
+        t.streams.push(crate::Stream::Audio(crate::AudioStream {
+            pid: 0x1100 + i as u16,
+            codec: crate::Codec::TrueHd,
+            channels: crate::AudioChannels::Stereo,
+            language: (*l).into(),
+            sample_rate: crate::SampleRate::S48,
+            secondary: false,
+            purpose: crate::LabelPurpose::Normal,
+            label: Default::default(),
+        }));
     }
     t
 }
 
-fn disc_with_titles(titles: Vec<libfreemkv::DiscTitle>) -> libfreemkv::Disc {
+fn disc_with_titles(titles: Vec<crate::DiscTitle>) -> crate::Disc {
     let mut d = disc_with(0, false, false);
     d.titles = titles;
     d
@@ -399,16 +398,16 @@ fn a_class_the_disc_lacks_entirely_is_not_a_language_miss() {
 }
 
 // English audio plus one full and one forced subtitle in `sub` and `forced`.
-fn title_with_subs(sub: &str, forced: &str) -> libfreemkv::DiscTitle {
+fn title_with_subs(sub: &str, forced: &str) -> crate::DiscTitle {
     let mut t = title_with_audio(&["eng"]);
     for (i, (lang, forced)) in [(sub, false), (forced, true)].into_iter().enumerate() {
         t.streams
-            .push(libfreemkv::Stream::Subtitle(libfreemkv::SubtitleStream {
+            .push(crate::Stream::Subtitle(crate::SubtitleStream {
                 pid: 0x1200 + i as u16,
-                codec: libfreemkv::Codec::Pgs,
+                codec: crate::Codec::Pgs,
                 language: lang.into(),
                 forced,
-                qualifier: libfreemkv::LabelQualifier::None,
+                qualifier: crate::LabelQualifier::None,
                 codec_data: None,
             }));
     }
@@ -509,8 +508,8 @@ fn a_titles_only_set_does_not_key_an_image() {
     use crate::test_fixtures::{Answer, Calls, K1, bd_image, resolve};
     let fx = bd_image(&[Some(K1)], 1);
     let set = |scope| resolve(&fx, scope, &[(Answer::Keydb, &[K1])], &Calls::default()).unwrap();
-    let titles = set(libfreemkv::keys::KeyScope::Titles(vec![0]));
-    let whole = set(libfreemkv::keys::KeyScope::WholeDisc);
+    let titles = set(crate::keys::KeyScope::Titles(vec![0]));
+    let whole = set(crate::keys::KeyScope::WholeDisc);
     for dest in ["iso://o.iso", "dir:///o"] {
         let job = Job::new("iso://x.iso", dest);
         let pf = preflight(&fx.disc, &job.clone().with_keys(titles.clone()));
@@ -530,8 +529,8 @@ fn a_drive_read_test_needs_the_whole_disc_keyed() {
     use crate::test_fixtures::{Answer, Calls, K1, bd_image, resolve};
     let fx = bd_image(&[Some(K1)], 1);
     let set = |scope| resolve(&fx, scope, &[(Answer::Keydb, &[K1])], &Calls::default()).unwrap();
-    let titles = set(libfreemkv::keys::KeyScope::Titles(vec![0]));
-    let whole = set(libfreemkv::keys::KeyScope::WholeDisc);
+    let titles = set(crate::keys::KeyScope::Titles(vec![0]));
+    let whole = set(crate::keys::KeyScope::WholeDisc);
     let drive = Job::new("disc:///dev/sg0", "null://");
     let pf = preflight(&fx.disc, &drive.clone().with_keys(titles.clone()));
     assert!(
@@ -576,10 +575,10 @@ fn an_image_or_folder_job_ignores_the_title_choices() {
 // Forensic keys still Pending block only a title that reads the forensic clip.
 #[test]
 fn a_pending_forensic_clip_blocks_only_the_titles_that_read_it() {
+    use crate::keys::{KeyRing, KeyScope};
     use crate::test_fixtures::{
         Answer, Calls, Damage, Drive, F1, F2, K1, K2, fmts_factory, fmts_image,
     };
-    use libfreemkv::keys::{KeyRing, KeyScope};
     let fx = fmts_image();
     let (clip, _) = fx.img.files[1];
     let drive = Drive::new(&fx.img.image);
@@ -591,7 +590,7 @@ fn a_pending_forensic_clip_blocks_only_the_titles_that_read_it() {
         KeyScope::Titles(vec![0, 1]),
         &f,
         Default::default(),
-        &libfreemkv::Ctx::default(),
+        &crate::Ctx::default(),
     )
     .unwrap()
     .keys;

@@ -2,11 +2,11 @@
 
 use super::beats::{Activity, LockBeat};
 use super::rio::{RemuxIo, RemuxTiming};
+use crate::RemuxVerifyKind;
 use crate::engine_halt::EngineHalt;
+use crate::halt::{Stall, StallTimer, WAIT_SLICE};
 use crate::sink::Sink;
 use crate::speed::{file_speed, rated};
-use libfreemkv::RemuxVerifyKind;
-use libfreemkv::halt::{Stall, StallTimer, WAIT_SLICE};
 use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
@@ -29,9 +29,9 @@ fn nonempty_len(path: &Path) -> io::Result<u64> {
 // keeps the declared Duration whatever was muxed; only a file without Cues falls back to it.
 pub(super) fn check_probe(
     path: &Path,
-    title: &libfreemkv::DiscTitle,
-    probe: libfreemkv::MkvProbe,
-) -> io::Result<libfreemkv::MkvProbe> {
+    title: &crate::DiscTitle,
+    probe: crate::MkvProbe,
+) -> io::Result<crate::MkvProbe> {
     if probe.tracks.is_empty() {
         return Err(verify_failed(path, RemuxVerifyKind::NoTracks));
     }
@@ -53,16 +53,16 @@ pub(super) fn check_probe(
     Ok(probe)
 }
 
-fn muxed_runtime(probe: &libfreemkv::MkvProbe) -> Option<f64> {
+fn muxed_runtime(probe: &crate::MkvProbe) -> Option<f64> {
     probe.last_cue_secs.or(probe.duration_secs)
 }
 
 // The runtime a verify found, also when that runtime is why it failed.
-pub(super) fn verified_runtime(verified: &io::Result<libfreemkv::MkvProbe>) -> Option<f64> {
-    use libfreemkv::Error::RemuxVerifyFailed;
+pub(super) fn verified_runtime(verified: &io::Result<crate::MkvProbe>) -> Option<f64> {
+    use crate::Error::RemuxVerifyFailed;
     match verified {
         Ok(probe) => muxed_runtime(probe),
-        Err(e) => match e.get_ref()?.downcast_ref::<libfreemkv::Error>()? {
+        Err(e) => match e.get_ref()?.downcast_ref::<crate::Error>()? {
             RemuxVerifyFailed {
                 kind: RemuxVerifyKind::RuntimeMismatch { have_secs, .. },
                 ..
@@ -74,7 +74,7 @@ pub(super) fn verified_runtime(verified: &io::Result<libfreemkv::MkvProbe>) -> O
 
 fn verify_failed(path: &Path, kind: RemuxVerifyKind) -> io::Error {
     let path = path.display().to_string();
-    libfreemkv::Error::RemuxVerifyFailed { kind, path }.into()
+    crate::Error::RemuxVerifyFailed { kind, path }.into()
 }
 
 // Counts the bytes each read returns; seeks count nothing (§4.5, the counting reader).
@@ -101,12 +101,12 @@ impl<R: Seek> Seek for Counting<R> {
 // "60 s with no bytes read → `TimedOut { op: "verify" }` (E9073)"; a cancel leaks the worker.
 pub(super) fn verify_watched(
     path: &Path,
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     halt: &EngineHalt<'_>,
     sink: &dyn Sink,
     rio: &dyn RemuxIo,
     timing: RemuxTiming,
-) -> io::Result<libfreemkv::MkvProbe> {
+) -> io::Result<crate::MkvProbe> {
     let total = nonempty_len(path)?;
     let read = Arc::new(AtomicU64::new(0));
     let reader = Counting {
@@ -117,7 +117,7 @@ pub(super) fn verify_watched(
     std::thread::Builder::new()
         .name("freemkv-remux-verify".into())
         .spawn(move || {
-            let _ = tx.send(libfreemkv::probe_mkv_with_cues(reader));
+            let _ = tx.send(crate::probe_mkv_with_cues(reader));
         })?;
     let beat_file = std::fs::OpenOptions::new().write(true).open(path).ok();
     let beat = LockBeat::new(beat_file, timing.lock_beat, rio.toucher());
@@ -133,11 +133,8 @@ pub(super) fn verify_watched(
 
 // `verify_watched` with the real files and waits, and nobody to stop it.
 #[cfg(test)]
-pub(crate) fn verify_mkv(
-    path: &Path,
-    title: &libfreemkv::DiscTitle,
-) -> io::Result<libfreemkv::MkvProbe> {
-    let halt = EngineHalt::new(&libfreemkv::Halt::new(), None);
+pub(crate) fn verify_mkv(path: &Path, title: &crate::DiscTitle) -> io::Result<crate::MkvProbe> {
+    let halt = EngineHalt::new(&crate::Halt::new(), None);
     let (rio, timing) = (super::rio::OsRemuxIo, RemuxTiming::default());
     verify_watched(path, title, &halt, &crate::NoopSink, &rio, timing)
 }
@@ -154,7 +151,7 @@ pub(super) fn watch_worker<T>(
     mut beat: LockBeat,
     mut report: impl FnMut(u64) -> crate::sink::Progress,
 ) -> io::Result<T> {
-    let progress = libfreemkv::halt::Liveness::new();
+    let progress = crate::halt::Liveness::new();
     let mut timer = StallTimer::new(timing.verify_stall, &progress);
     let (mut every, mut seen) = (Activity::new(timing.activity_every), 0);
     loop {
@@ -174,15 +171,15 @@ pub(super) fn watch_worker<T>(
                 return Ok(result);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(libfreemkv::Error::WorkerLost { op: "verify" }.into());
+                return Err(crate::Error::WorkerLost { op: "verify" }.into());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if halt.is_cancelled() {
-            return Err(libfreemkv::Error::Halted.into());
+            return Err(crate::Error::Halted.into());
         }
         if timer.poll(&progress) == Stall::Expired {
-            return Err(libfreemkv::Error::TimedOut { op: "verify" }.into());
+            return Err(crate::Error::TimedOut { op: "verify" }.into());
         }
     }
 }

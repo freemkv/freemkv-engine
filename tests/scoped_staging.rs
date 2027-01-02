@@ -13,11 +13,11 @@ mod disc;
 use disc::blank_disc;
 use std::sync::{Arc, Mutex};
 
+use freemkv_engine::Disc;
+use freemkv_engine::error::{E_BUS_STREAM_UNMAPPED, E_IMAGE_SCOPED, Error, Result};
+use freemkv_engine::sector::bus_removal::UnmappedStreamFile;
 use freemkv_engine::test_api::{CopyOptions, PatchOptions, SweepOptions};
 use freemkv_engine::{Mapfile, SectorStatus};
-use libfreemkv::Disc;
-use libfreemkv::error::{E_BUS_STREAM_UNMAPPED, E_IMAGE_SCOPED, Error, Result};
-use libfreemkv::sector::bus_removal::UnmappedStreamFile;
 
 const SECTOR: usize = 2048;
 const CAPACITY: u32 = 64;
@@ -33,7 +33,7 @@ struct Reader {
     reads: Arc<Mutex<Vec<u32>>>,
 }
 
-impl libfreemkv::sector::SectorSource for Reader {
+impl freemkv_engine::sector::SectorSource for Reader {
     fn capacity_sectors(&self) -> u32 {
         CAPACITY
     }
@@ -344,11 +344,11 @@ fn mkv_staging_scope_is_whole_only_for_a_kept_image_of_a_fully_mapped_disc() {
     }
 }
 
-fn title(extents: &[(u32, u32)]) -> libfreemkv::DiscTitle {
-    let mut t = libfreemkv::DiscTitle::empty();
+fn title(extents: &[(u32, u32)]) -> freemkv_engine::DiscTitle {
+    let mut t = freemkv_engine::DiscTitle::empty();
     t.extents = extents
         .iter()
-        .map(|&(start_lba, sector_count)| libfreemkv::Extent {
+        .map(|&(start_lba, sector_count)| freemkv_engine::Extent {
             start_lba,
             sector_count,
         })
@@ -378,7 +378,7 @@ fn a_staged_image_muxes_only_titles_its_scope_holds() {
     assert!(
         matches!(
             err,
-            libfreemkv::Error::DiscTitleRange { index: 7, count: 3 }
+            freemkv_engine::Error::DiscTitleRange { index: 7, count: 3 }
         ),
         "{err:?}"
     );

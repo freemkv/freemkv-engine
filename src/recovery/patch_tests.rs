@@ -8,10 +8,10 @@ use mapfile::SectorStatus::{Finished, NonTried, NonTrimmed, Unreadable};
 use std::ops::Range;
 use std::time::Duration;
 
-fn guard_disc(sectors: u32) -> libfreemkv::Disc {
-    libfreemkv::Disc {
+fn guard_disc(sectors: u32) -> crate::Disc {
+    crate::Disc {
         volume_id: "TESTDISC".into(),
-        format: libfreemkv::DiscFormat::BluRay,
+        format: crate::DiscFormat::BluRay,
         ..crate::test_fixtures::blank_disc(sectors)
     }
 }
@@ -47,9 +47,9 @@ fn good(fill: u8) -> impl SectorSource {
     filled(0, fill, |_, _| None)
 }
 
-fn whole_disc_keys(fx: &crate::test_fixtures::Fx) -> libfreemkv::keys::KeyRing {
+fn whole_disc_keys(fx: &crate::test_fixtures::Fx) -> crate::keys::KeyRing {
     use crate::test_fixtures::{Answer, Calls, K1, resolve};
-    let scope = libfreemkv::keys::KeyScope::WholeDisc;
+    let scope = crate::keys::KeyScope::WholeDisc;
     resolve(fx, scope, &[(Answer::Keydb, &[K1])], &Calls::default()).unwrap()
 }
 
@@ -99,10 +99,10 @@ fn patch_no_work_precancelled_stops_before_source_reads() {
         let image = vec![0xA5; 4096 * 2048];
         let rip = ripped(4096, &image, &[]);
         let before = std::fs::read(rip.map_path()).unwrap();
-        let op = libfreemkv::Halt::new();
+        let op = crate::Halt::new();
         op.cancel();
         let mut opts = PatchOptions::for_patch_pass(decrypt, None);
-        opts.keys = with_keys.then(libfreemkv::keys::KeyRing::none);
+        opts.keys = with_keys.then(crate::keys::KeyRing::none);
         let result = patch_with(&op, &rip.disc, &mut untouched(), &rip.iso, &opts);
         let stopped = matches!(result, crate::EngineOutcome::Stopped(None));
         assert!(stopped, "{case}: {result:?}");
@@ -136,7 +136,7 @@ fn patch_refuses_invalid_inputs_before_source_reads() {
             )
         }),
         ("no-key", 2, 2, |e, _| {
-            e.code() == libfreemkv::error::E_NO_DISC_KEY
+            e.code() == crate::error::E_NO_DISC_KEY
         }),
     ];
     for (gate, image, mapped, want) in gates {
@@ -148,7 +148,7 @@ fn patch_refuses_invalid_inputs_before_source_reads() {
             disc = fx.disc;
         }
         if gate == "no-key" {
-            let aacs = libfreemkv::test_util::aacs_state();
+            let aacs = crate::test_util::aacs_state();
             disc.aacs = Some(aacs.disc_hash("1".repeat(40)).build());
         }
         disc.encrypted = gate == "no-key";
@@ -168,7 +168,7 @@ fn patch_refuses_invalid_inputs_before_source_reads() {
             map.flush().unwrap();
             let err = patch(&rip.disc, &mut untouched(), &rip.iso, &opts).unwrap_err();
             assert!(want(&err, full), "{case}: {err:?}");
-            let op = libfreemkv::Halt::new();
+            let op = crate::Halt::new();
             op.cancel();
             match patch_with(&op, &rip.disc, &mut untouched(), &rip.iso, &opts) {
                 crate::EngineOutcome::Failed(e) => {
@@ -256,8 +256,8 @@ fn patch_nonempty_decrypted_work_keeps_names_and_writes_plaintext() {
         bytes
     };
     assert_eq!(mask(&got[range.clone()]), mask(&fx.img.plain[range]));
-    let mut source = libfreemkv::test_util::MemSource::new(got);
-    let fs = libfreemkv::read_filesystem(&mut source).unwrap();
+    let mut source = crate::test_util::MemSource::new(got);
+    let fs = crate::read_filesystem(&mut source).unwrap();
     let key_file = fs.file_extents(&mut source, "/AACS/Unit_Key_RO.inf");
     assert!(key_file.is_ok());
     assert!(fs.find_dir("/SCAA").is_none());
@@ -409,7 +409,7 @@ fn a_drive_that_stops_answering_ends_the_pass_wedged() {
             &[100, 200, 300],
             |lba| Error::DiscRead {
                 sector: lba.into(),
-                status: Some(libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
+                status: Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
                 sense: None,
             },
             1,
@@ -419,7 +419,7 @@ fn a_drive_that_stops_answering_ends_the_pass_wedged() {
         (
             "a wedge in ranges of one sector",
             &spread,
-            |lba| sense_error(lba, libfreemkv::scsi::SENSE_KEY_ILLEGAL_REQUEST, 0x21),
+            |lba| sense_error(lba, crate::scsi::SENSE_KEY_ILLEGAL_REQUEST, 0x21),
             16,
         ),
         ("no disc", &[100], |lba| sense_error(lba, 0x02, 0x3A), 4),
@@ -509,7 +509,7 @@ fn good_bytes(shared: &Mutex<SharedPatchState>) -> u64 {
 fn a_typed_sync_failure_surfaces_typed_not_as_io_error() {
     let dir = tempfile::tempdir().unwrap();
     let (mut sink, _) = sink_over(dir.path());
-    let halt = libfreemkv::halt::Halt::new();
+    let halt = crate::halt::Halt::new();
     halt.cancel();
     sink.out.file.set_halt(halt);
     let err = sink.close().err().expect("a halted fsync must fail");
@@ -757,7 +757,7 @@ fn a_failed_write_ends_the_pass_at_the_next_read() {
 // ── A Stop ──
 
 /// A reader of 0x5A whose first read raises `op`.
-fn stops_in_its_read(op: &libfreemkv::Halt) -> impl SectorSource {
+fn stops_in_its_read(op: &crate::Halt) -> impl SectorSource {
     let op = op.clone();
     filled(0, 0x5A, move |_, _| {
         op.cancel();
@@ -767,7 +767,7 @@ fn stops_in_its_read(op: &libfreemkv::Halt) -> impl SectorSource {
 
 #[test]
 fn a_stop_during_the_last_read_is_a_stop_without_a_reporter() {
-    let (rip, op) = (blank_rip(2000, &[100]), libfreemkv::Halt::new());
+    let (rip, op) = (blank_rip(2000, &[100]), crate::Halt::new());
     let opts = PatchOptions::for_patch_pass(false, None);
     let mut reader = stops_in_its_read(&op);
     let out = patch_with(&op, &rip.disc, &mut reader, &rip.iso, &opts);
@@ -777,7 +777,7 @@ fn a_stop_during_the_last_read_is_a_stop_without_a_reporter() {
 // A Stop that gives up on the output reports the undecryptable units of the map it last saved.
 #[test]
 fn a_stopped_patch_on_an_abandoned_output_reports_the_blanked_units_it_saved() {
-    let (rip, op) = (blank_rip(2000, &[100]), libfreemkv::Halt::new());
+    let (rip, op) = (blank_rip(2000, &[100]), crate::Halt::new());
     let halt = EngineHalt::new(&op, None);
     let opts = PatchOptions::for_patch_pass(false, None);
     let mut reader = stops_in_its_read(&op);
@@ -794,8 +794,8 @@ fn a_stopped_patch_on_an_abandoned_output_reports_the_blanked_units_it_saved() {
 // count, the unit would read as good for ever.
 #[test]
 fn a_count_dropped_by_a_stop_takes_its_data_with_it() {
+    use crate::io::pipeline::WRITE_THROUGH_DEPTH;
     use crate::recovery::{BufPool, send_bounded, stall_fixtures::Gate};
-    use libfreemkv::io::pipeline::WRITE_THROUGH_DEPTH;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Gated {
@@ -835,7 +835,7 @@ fn a_count_dropped_by_a_stop_takes_its_data_with_it() {
         recovered: recovered.clone(),
     };
     let pipe = Pipeline::spawn(WRITE_THROUGH_DEPTH, consumer).expect("spawn consumer");
-    let halt = libfreemkv::halt::Halt::new();
+    let halt = crate::halt::Halt::new();
     // One item in the consumer's hands, one filling the queue.
     for _ in 0..2 {
         assert!(send_bounded(&pipe, PatchItem::Publish, &halt).is_ok());
@@ -1049,7 +1049,7 @@ fn a_change_reported_before_the_pass_aborts_it_unless_the_disc_is_the_same() {
         let after = pass_over(&image, &[100], &mut labelled(b'B', 200, before));
         FAIL_WITNESS.set(0);
         let e = after.result.expect_err(case);
-        assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{case}: {e:?}");
+        assert_eq!(e.code(), crate::error::E_SCSI_ERROR, "{case}: {e:?}");
         assert_eq!(e.is_scsi_transport_failure(), bus, "{case}: {e:?}");
         assert!(after.image == image, "{case}: the image was changed");
         assert_eq!(after.bad, [(100, 1)], "{case}");
@@ -1113,7 +1113,7 @@ fn a_changed_disc_aborts_the_patch_pass() {
     for (case, bad, then, reads) in cases {
         let (after, read) = change_inside_the_pass(bad, 0x77, then);
         let e = after.result.expect_err(case);
-        assert_eq!(e.code(), libfreemkv::error::E_SCSI_ERROR, "{case}: {e:?}");
+        assert_eq!(e.code(), crate::error::E_SCSI_ERROR, "{case}: {e:?}");
         assert_eq!(read, reads, "{case}");
         let bad: Vec<_> = bad.iter().map(|&b| (b, 1)).collect();
         assert_eq!(after.bad, bad, "{case}");
@@ -1156,7 +1156,7 @@ fn a_unit_attention_with_the_same_disc_does_not_end_the_pass() {
 fn a_stop_during_the_last_check_of_the_disc_is_a_stop() {
     let (rip, op) = (
         ripped(200, &unnamed_image(), &[100, 150]),
-        libfreemkv::Halt::new(),
+        crate::Halt::new(),
     );
     let (mut first, mut checks) = (true, 0);
     let mut reader = filled(0, 0x33, |lba, _| {

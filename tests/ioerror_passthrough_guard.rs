@@ -1,11 +1,12 @@
-//! Typed errors must survive the `io::Error` -> `libfreemkv::Error` conversion.
+//! Typed errors must survive the `io::Error` -> `freemkv_engine::Error` conversion.
 //!
-//! libfreemkv carries typed errors (`MapfileInvalid`, `SyncTimeout`, `Halted`, ...) inside
-//! `io::Error`; its `From<io::Error> for Error` downcasts them back and wraps only genuine
-//! OS errors as `IoError`. Re-wrapping a variable by hand, `IoError { source: e }`, skips
+//! Typed errors (`MapfileInvalid`, `SyncTimeout`, `Halted`, ...) travel inside `io::Error`;
+//! `From<io::Error> for Error` downcasts them back and wraps only genuine OS errors as
+//! `IoError`. Re-wrapping a variable by hand, `IoError { source: e }`, skips
 //! that downcast and turns every typed refusal into a generic I/O (transport) failure.
 //!
-//! Every Rust file under `src/` (`#[cfg(test)]` included) is scanned for the pass-through
+//! Every Rust file under `src/` but [`OS_ERRORS`] (`#[cfg(test)]` included) is scanned for the
+//! pass-through
 //! shape `IoError\s*\{\s*source\s*(:\s*[a-z_]\w*\s*)?,?\s*\}` (field shorthand included).
 //! Use `?` or `Error::from(e)` instead.
 //! A fresh `io::Error` construction (`source: std::io::Error::new(..)`) and a `{ .. }`
@@ -14,6 +15,14 @@
 mod common;
 
 use std::path::Path;
+
+/// The conversions themselves, and the code whose errors come straight from the system.
+const OS_ERRORS: &[&str] = &[
+    "src/error.rs",
+    "src/error_from.rs",
+    "src/io/",
+    "src/sector/",
+];
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -89,15 +98,20 @@ fn no_io_error_is_rewrapped_by_hand_under_src() {
         .iter()
         .flat_map(|f| {
             let text = std::fs::read_to_string(f).unwrap();
-            let rel = f.strip_prefix(root).unwrap_or(f).display().to_string();
-            pass_through_lines(&text)
-                .into_iter()
-                .map(move |n| format!("{rel}:{n}"))
+            let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy();
+            let rel = rel.replace('\\', "/");
+            let exempt = OS_ERRORS.iter().any(|p| rel.starts_with(p));
+            let lines = if exempt {
+                Vec::new()
+            } else {
+                pass_through_lines(&text)
+            };
+            lines.into_iter().map(move |n| format!("{rel}:{n}"))
         })
         .collect();
     assert!(
         hits.is_empty(),
-        "`IoError {{ source: <var> }}` bypasses libfreemkv's typed downcast; use `?` or \
+        "`IoError {{ source: <var> }}` bypasses the typed downcast; use `?` or \
          `Error::from(e)`:\n{}",
         hits.join("\n")
     );
@@ -116,7 +130,7 @@ fn ensure_whole_image_reports_a_corrupt_mapfile_as_mapfile_invalid() {
     .unwrap();
     let r = freemkv_engine::ensure_whole_image(&iso);
     assert!(
-        matches!(r, Err(libfreemkv::Error::MapfileInvalid { .. })),
+        matches!(r, Err(freemkv_engine::Error::MapfileInvalid { .. })),
         "a corrupt mapfile must surface as MapfileInvalid, got {r:?}"
     );
 }

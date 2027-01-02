@@ -187,22 +187,22 @@ struct FakeScsi {
     fail: bool,
     seen: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 }
-impl libfreemkv::ScsiTransport for FakeScsi {
+impl crate::ScsiTransport for FakeScsi {
     fn execute(
         &mut self,
         cdb: &[u8],
-        _direction: libfreemkv::scsi::DataDirection,
+        _direction: crate::scsi::DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> libfreemkv::scsi::Result<libfreemkv::scsi::ScsiResult> {
+    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
         self.seen.lock().unwrap().push(cdb.to_vec());
         if self.fail {
-            return Err(libfreemkv::scsi::Error::IoError {
+            return Err(crate::scsi::Error::IoError {
                 source: std::io::Error::other("gone"),
             });
         }
         data.fill(self.fill);
-        Ok(libfreemkv::scsi::ScsiResult {
+        Ok(crate::scsi::ScsiResult {
             status: self.status,
             bytes_transferred: self.transferred,
             sense: [0; 32],
@@ -226,7 +226,7 @@ fn session(status: u8, fill: u8, transferred: usize, fail: bool) -> (Drive, Seen
 
 #[test]
 fn raw_returns_the_transferred_bytes_only_on_good_status() {
-    use libfreemkv::scsi::DataDirection::FromDevice;
+    use crate::scsi::DataDirection::FromDevice;
     let cdb = [0x12u8, 0, 0, 0, 8, 0];
     let (mut ok, seen) = session(0, 0x5A, 8, false);
     assert_eq!(raw(&mut ok, &cdb, FromDevice, 8), Some(vec![0x5A; 8]));
@@ -241,7 +241,7 @@ fn raw_returns_the_transferred_bytes_only_on_good_status() {
     assert_eq!(raw(&mut dead, &cdb, FromDevice, 8), None);
     let (mut write, _) = session(0, 0, 0, false);
     assert_eq!(
-        raw(&mut write, &KNOCK, libfreemkv::scsi::DataDirection::None, 0),
+        raw(&mut write, &KNOCK, crate::scsi::DataDirection::None, 0),
         Some(Vec::new())
     );
 }
@@ -253,7 +253,7 @@ fn read_window_sends_a_read_buffer_for_the_window_and_returns_its_bytes() {
     assert_eq!(got, Some(vec![0xC3; 164]));
     assert_eq!(
         seen.lock().unwrap()[0],
-        libfreemkv::scsi::build_read_buffer(0x02, 0xB0, 0x04, 164)
+        crate::scsi::build_read_buffer(0x02, 0xB0, 0x04, 164)
     );
     let (mut f4, _) = session(0, 0x01, 256, false);
     assert_eq!(read_window(&mut f4, RB_F4).map(|v| v.len()), Some(256));
@@ -268,20 +268,20 @@ struct Vendor {
     seen: Seen,
 }
 
-impl libfreemkv::ScsiTransport for Vendor {
+impl crate::ScsiTransport for Vendor {
     fn execute(
         &mut self,
         cdb: &[u8],
-        _direction: libfreemkv::scsi::DataDirection,
+        _direction: crate::scsi::DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> libfreemkv::scsi::Result<libfreemkv::scsi::ScsiResult> {
+    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
         self.seen.lock().unwrap().push(cdb.to_vec());
         data.fill(0x5A);
         if cdb.starts_with(&[0x3C, 0x02, 0xF1]) && self.sat {
             data[16..19].copy_from_slice(b"SAT");
         }
-        Ok(libfreemkv::scsi::ScsiResult {
+        Ok(crate::scsi::ScsiResult {
             status: 0,
             bytes_transferred: data.len(),
             sense: [0; 32],
@@ -329,18 +329,18 @@ fn the_vendor_windows_are_read_only_on_a_renesas_drive() {
 // any status but GOOD.
 struct Refusing {
     status: u8,
-    sense: Option<libfreemkv::ScsiSense>,
+    sense: Option<crate::ScsiSense>,
 }
 
-impl libfreemkv::ScsiTransport for Refusing {
+impl crate::ScsiTransport for Refusing {
     fn execute(
         &mut self,
         cdb: &[u8],
-        _direction: libfreemkv::scsi::DataDirection,
+        _direction: crate::scsi::DataDirection,
         _data: &mut [u8],
         _timeout_ms: u32,
-    ) -> libfreemkv::scsi::Result<libfreemkv::scsi::ScsiResult> {
-        Err(libfreemkv::scsi::Error::ScsiError {
+    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
+        Err(crate::scsi::Error::ScsiError {
             opcode: cdb[0],
             status: self.status,
             sense: self.sense,
@@ -356,7 +356,7 @@ fn warnings(f: impl FnOnce()) -> String {
 // What `raw` logs at WARN for one command `drive` does not answer with GOOD.
 fn warnings_of_raw(drive: &mut Drive) -> String {
     let cdb = [0x3Cu8, 0x02, 0xF1, 0, 0, 0, 0, 0, 48, 0];
-    let from_device = libfreemkv::scsi::DataDirection::FromDevice;
+    let from_device = crate::scsi::DataDirection::FromDevice;
     warnings(|| assert_eq!(raw(drive, &cdb, from_device, 48), None))
 }
 
@@ -364,7 +364,7 @@ fn warnings_of_raw(drive: &mut Drive) -> String {
 #[test]
 fn a_refused_command_is_not_logged_as_a_failure() {
     let refusing = |status, sense| Drive::from_transport(Box::new(Refusing { status, sense }));
-    let illegal = libfreemkv::ScsiSense {
+    let illegal = crate::ScsiSense {
         sense_key: 5,
         asc: 0x24,
         ascq: 0,
@@ -387,7 +387,7 @@ fn a_capture_cut_short_by_a_fault_is_logged() {
     // Both READ BUFFER queries, 0xF1 and mode 6, say so: a silent 0xF1 hides skipped windows.
     let failed = log.matches("drive capture: CDB 3c failed").count();
     assert_eq!(failed, 2, "{log}");
-    let illegal = libfreemkv::ScsiSense {
+    let illegal = crate::ScsiSense {
         sense_key: 5,
         asc: 0x24,
         ascq: 0,

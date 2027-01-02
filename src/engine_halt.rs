@@ -5,13 +5,13 @@
 //! take a Sink (remux, multipass, recovery), its `should_cancel` probe. Every cancellation read
 //! in engine production code goes through [`EngineHalt::is_cancelled`]; the patch pass latch is exempt (§4.2).
 
+use crate::halt::{Halt, WAIT_SLICE};
 use crate::sink::Sink;
-use libfreemkv::halt::{Halt, WAIT_SLICE};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-// The size libfreemkv counts undecryptable data in: an AACS unit. A smaller piece (a CSS or HD DVD
+// The size that undecryptable data is counted in: an AACS unit. A smaller piece (a CSS or HD DVD
 // pack of one sector) is rounded up to it.
 const BLANKED_UNIT_BYTES: u64 = 6144;
 
@@ -234,7 +234,7 @@ impl<'a> EngineHalt<'a> {
         }
     }
 
-    // One libfreemkv `Halt` that is cancelled once `self` is: the token itself when it is the
+    // One `Halt` that is cancelled once `self` is: the token itself when it is the
     // only input, else a child a bridge thread cancels within one `WAIT_SLICE`.
     pub(crate) fn linked<R>(&self, f: impl FnOnce(&Halt) -> R) -> R {
         let sink = self.sink.filter(|_| !self.sink_watched);
@@ -265,7 +265,7 @@ pub enum EngineOutcome<T> {
     /// A cancel ended the op; the partial result, when the op returns one.
     Stopped(Option<T>),
     /// Any error, including every `TimedOut` (§2.6: "`TimedOut` → **Failed** always").
-    Failed(libfreemkv::Error),
+    Failed(crate::Error),
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -284,10 +284,10 @@ impl<T> EngineOutcome<T> {
         match r {
             Ok(t) if halted(&t) => EngineOutcome::Stopped(Some(t)),
             Ok(t) => EngineOutcome::Done(t),
-            Err(libfreemkv::Error::Halted) if halt.is_cancelled() => EngineOutcome::Stopped(None),
-            Err(libfreemkv::Error::Halted) => {
+            Err(crate::Error::Halted) if halt.is_cancelled() => EngineOutcome::Stopped(None),
+            Err(crate::Error::Halted) => {
                 tracing::warn!(target: "freemkv::disc", "Halted with no cancel: Failed");
-                EngineOutcome::Failed(libfreemkv::Error::Halted)
+                EngineOutcome::Failed(crate::Error::Halted)
             }
             Err(e) => EngineOutcome::Failed(e),
         }

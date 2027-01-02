@@ -66,9 +66,9 @@ pub(crate) fn outside_scope(
 // The title a pass's progress reports as the main one: `main_title` (an index into
 // `disc.titles`, the first title the run delivers), else title 0.
 pub(crate) fn progress_title(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     main_title: Option<usize>,
-) -> Option<&libfreemkv::DiscTitle> {
+) -> Option<&crate::DiscTitle> {
     match main_title {
         Some(i) => disc.titles.get(i),
         None => disc.titles.first(),
@@ -78,14 +78,14 @@ pub(crate) fn progress_title(
 // What a pass reports: `work` is the `(done, total)` of its own bar, `s` the map's counts, and
 // `damage` what [`super::patch::title_damage`] finds in `title`.
 pub(super) fn pass_progress(
-    kind: libfreemkv::progress::PassKind,
+    kind: crate::progress::PassKind,
     (work_done, work_total): (u64, u64),
     s: &mapfile::MapStats,
     bytes_total_disc: u64,
-    title: Option<&libfreemkv::DiscTitle>,
-    (bytes_bad_in_main_title, located): (u64, libfreemkv::progress::LocatedProgress),
-) -> libfreemkv::progress::PassProgress {
-    libfreemkv::progress::PassProgress {
+    title: Option<&crate::DiscTitle>,
+    (bytes_bad_in_main_title, located): (u64, crate::progress::LocatedProgress),
+) -> crate::progress::PassProgress {
+    crate::progress::PassProgress {
         kind,
         work_done,
         work_total,

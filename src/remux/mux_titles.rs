@@ -4,11 +4,11 @@
 use super::mux_options;
 use crate::engine_halt::EngineHalt;
 use crate::image::{ImageSource, OpenedImage};
-use crate::mux::{
+use crate::keys::KeyRing;
+use crate::rip_titles::{
     RipOutcome, TitleResult, classify_title_error, mux_iso_title, mux_title, run_titles,
 };
 use crate::sink::{Event, Level, Sink, Tap};
-use libfreemkv::keys::KeyRing;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -19,8 +19,8 @@ pub struct MuxPlan {
     /// The user named these titles: a stub among them is fatal, not skipped.
     pub explicit_selection: bool,
     /// Per-title stream selection; a title not listed keeps every stream.
-    pub streams: Vec<(usize, libfreemkv::StreamSelection)>,
-    pub mux: libfreemkv::MuxOptions,
+    pub streams: Vec<(usize, crate::StreamSelection)>,
+    pub mux: crate::MuxOptions,
 }
 
 impl MuxPlan {
@@ -34,7 +34,7 @@ impl MuxPlan {
         }
     }
 
-    pub(super) fn selection_for(&self, idx: usize) -> libfreemkv::StreamSelection {
+    pub(super) fn selection_for(&self, idx: usize) -> crate::StreamSelection {
         self.streams
             .iter()
             .find(|(i, _)| *i == idx)
@@ -50,12 +50,7 @@ pub(super) fn mux_titles(
     dest: &dyn Fn(usize) -> String,
     sink: &dyn Sink,
     halt: &EngineHalt<'_>,
-    mux: impl Fn(
-        usize,
-        libfreemkv::StreamSelection,
-        &str,
-        &dyn Sink,
-    ) -> io::Result<libfreemkv::MuxOutcome>,
+    mux: impl Fn(usize, crate::StreamSelection, &str, &dyn Sink) -> io::Result<crate::MuxOutcome>,
 ) -> RipOutcome {
     run_titles(&plan.titles, plan.explicit_selection, sink, |idx| {
         let dest = dest(idx);
@@ -79,7 +74,7 @@ pub(super) fn mux_titles(
                 idx + 1,
                 path.display()
             );
-            sink.log(Level::Warn, &crate::mux::log_safe(&line));
+            sink.log(Level::Warn, &crate::rip_titles::log_safe(&line));
         }
         sink.event(&Event::TitleDone {
             idx,
@@ -92,25 +87,25 @@ pub(super) fn mux_titles(
 
 // An incomplete mux is never a written title: Halted after a Stop, else E9078 (1-based).
 pub(super) fn finished(
-    outcome: libfreemkv::MuxOutcome,
+    outcome: crate::MuxOutcome,
     idx: usize,
     halt: &EngineHalt<'_>,
-) -> io::Result<libfreemkv::MuxOutcome> {
+) -> io::Result<crate::MuxOutcome> {
     if outcome.completed {
         return Ok(outcome);
     }
     Err(if outcome.halted || halt.is_cancelled() {
-        libfreemkv::Error::Halted.into()
+        crate::Error::Halted.into()
     } else {
-        libfreemkv::Error::MuxIncomplete { title: idx + 1 }.into()
+        crate::Error::MuxIncomplete { title: idx + 1 }.into()
     })
 }
 
 // The file a title's sink URL writes: a file sink's path; none for a network, stdio or null
 // sink, or a folder (ending in `/`).
 pub(crate) fn output_file(dest: &str) -> Option<PathBuf> {
-    use libfreemkv::StreamUrl as U;
-    match libfreemkv::parse_url(dest) {
+    use crate::StreamUrl as U;
+    match crate::parse_url(dest) {
         _ if dest.ends_with('/') => None,
         U::Mkv { path }
         | U::M2ts { path }
@@ -152,7 +147,7 @@ impl OpenedWatch {
             return Ok(None);
         };
         let seen = std::fs::symlink_metadata(path).and_then(|m| match m.is_file() {
-            true => libfreemkv::io::artifact_lock::file_identity(path).map(Some),
+            true => crate::io::artifact_lock::file_identity(path).map(Some),
             false => Ok(None),
         });
         let id = crate::if_found(seen)?.flatten();
@@ -164,7 +159,7 @@ impl OpenedWatch {
 // report it: a refusal is the first planned title's TitleStart, TitleDone(Err) and TitleFailed,
 // never read as a Stop; a halt sends no event and is logged cancelled, as between titles.
 pub(super) fn refused_up_front(
-    e: libfreemkv::Error,
+    e: crate::Error,
     plan: &MuxPlan,
     dest: &dyn Fn(usize) -> String,
     sink: &dyn Sink,
@@ -184,7 +179,7 @@ pub(super) fn refused_up_front(
             idx: first,
             dest: &dest,
         });
-        let result: io::Result<libfreemkv::MuxOutcome> = Err(io);
+        let result: io::Result<crate::MuxOutcome> = Err(io);
         sink.event(&Event::TitleDone {
             idx: first,
             dest: &dest,
@@ -202,42 +197,41 @@ pub(super) fn refused_up_front(
 }
 
 // Title `idx` of `opened` through `keys`: an ISO title straight from the image (no rescan),
-// a `dir://` folder by its URL with the same set: libfreemkv takes no scanned folder, so
+// a `dir://` folder by its URL with the same set: the mux takes no scanned folder, so
 // each title scans it again.
 pub(super) fn mux_opened_title(
     opened: &OpenedImage,
     keys: &KeyRing,
     idx: usize,
-    selection: libfreemkv::StreamSelection,
+    selection: crate::StreamSelection,
     dest: &str,
-    mux: &libfreemkv::MuxOptions,
+    mux: &crate::MuxOptions,
     sink: &dyn Sink,
-) -> io::Result<libfreemkv::MuxOutcome> {
+) -> io::Result<crate::MuxOutcome> {
     let title = opened
         .disc
         .titles
         .get(idx)
-        .ok_or(libfreemkv::Error::DiscTitleRange {
+        .ok_or(crate::Error::DiscTitleRange {
             index: idx,
             count: opened.disc.titles.len(),
         })?;
     match &opened.source {
         ImageSource::Iso(path) => {
-            let opts = libfreemkv::MuxOptions {
+            let opts = crate::MuxOptions {
                 selection,
                 ..mux.clone()
             };
-            let scanned = libfreemkv::ScannedTitle::of(&opened.disc, idx).ok_or(
-                libfreemkv::Error::DiscTitleRange {
+            let scanned =
+                crate::ScannedTitle::of(&opened.disc, idx).ok_or(crate::Error::DiscTitleRange {
                     index: idx,
                     count: opened.disc.titles.len(),
-                },
-            )?;
+                })?;
             mux_iso_title(path, scanned, keys, dest, &opts, sink)
         }
         ImageSource::Dir(_) => {
             utf8_source(&opened.source)?;
-            let input = libfreemkv::InputOptions {
+            let input = crate::InputOptions {
                 keys: Some(keys.clone()),
                 ..opened.input_options(idx, selection)
             };
@@ -251,7 +245,7 @@ pub(super) fn mux_opened_title(
 pub(super) fn utf8_source(source: &ImageSource) -> io::Result<()> {
     match source {
         ImageSource::Dir(p) if p.to_str().is_none() => {
-            Err(libfreemkv::Error::StreamUrlInvalid { url: source.url() }.into())
+            Err(crate::Error::StreamUrlInvalid { url: source.url() }.into())
         }
         _ => Ok(()),
     }

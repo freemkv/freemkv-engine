@@ -1,17 +1,17 @@
 //! The sweep producer's consumer-side `Sink<WorkItem>`.
 //!
 //! A producer/consumer split overlaps the SCSI read, which decrypts as it reads, with
-//! file-write + mapfile fsync on the generic [`libfreemkv::io::Pipeline`] +
-//! [`libfreemkv::io::Sink`] primitive. This module is the sweep-specific
+//! file-write + mapfile fsync on the generic [`crate::io::Pipeline`] +
+//! [`crate::io::Sink`] primitive. This module is the sweep-specific
 //! `Sink` impl; the producer-side state machine stays with the producer —
 //! `sweep_linked` in `recovery/sweep_pass.rs`.
 
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use libfreemkv::error::Error;
-use libfreemkv::halt::Halt;
-use libfreemkv::io::{Flow, Sink};
+use crate::error::Error;
+use crate::halt::Halt;
+use crate::io::{Flow, Sink};
 
 use super::mapfile::{MapStats, Mapfile, SectorStatus};
 use super::{ImageFile, ImageOut};
@@ -92,7 +92,7 @@ pub(super) fn try_recv_progress(rx: &Receiver<ProgressSnapshot>) -> Option<Progr
 // `Sink<WorkItem>` for sweep. Owns the writeback file + mapfile +
 // progress back-channel. `apply` does the file-write + mapfile.record
 // per item; `close` drains, fsyncs, and flushes the mapfile.
-pub(super) struct SweepSink<F: ImageFile = libfreemkv::io::WritebackFile> {
+pub(super) struct SweepSink<F: ImageFile = crate::io::WritebackFile> {
     pub(super) out: ImageOut<F>,
     /// Back-channel for `StatsRequest` responses. The producer caches
     /// the latest snapshot and uses it for the progress callback;

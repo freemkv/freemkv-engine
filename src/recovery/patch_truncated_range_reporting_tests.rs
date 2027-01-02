@@ -30,9 +30,9 @@ fn fragmented_mapfile(dir: &std::path::Path) -> Mapfile {
 
 /// A title spanning the whole fragmented region, so every damaged run falls
 /// inside its extents and the expected totals are plain literals.
-fn spanning_title() -> libfreemkv::DiscTitle {
-    let mut t = libfreemkv::DiscTitle::empty();
-    t.extents = vec![libfreemkv::disc::Extent {
+fn spanning_title() -> crate::DiscTitle {
+    let mut t = crate::DiscTitle::empty();
+    t.extents = vec![crate::disc::Extent {
         start_lba: 0,
         sector_count: (DAMAGED_RUNS * 2) as u32,
     }];
@@ -54,7 +54,7 @@ fn snapshot_totals_cover_every_range_of_a_fragmented_disc() {
     // every one of them inside the title.
     assert_eq!(shared.bad_bytes_in_title, 9000 * SECTOR);
     assert_eq!(shared.located.num_ranges, 9000);
-    // libfreemkv's own display cap keeps the 50 biggest; the rest are
+    // The mapfile's display cap keeps the 50 biggest; the rest are
     // reported as the "+N more" tail, not silently dropped.
     assert_eq!(shared.located.ranges.len(), 50);
     assert_eq!(shared.located.truncated, 8950);
@@ -87,7 +87,7 @@ fn no_title_yields_an_empty_drilldown() {
 fn a_title_without_extents_or_size_counts_all_the_damage() {
     let dir = tempfile::tempdir().unwrap();
     let map = fragmented_mapfile(dir.path());
-    let title = libfreemkv::DiscTitle::empty();
+    let title = crate::DiscTitle::empty();
     let shared = SharedPatchState::from_map(&map, Some(&title));
     assert_eq!(shared.bad_bytes_in_title, 9000 * SECTOR);
 }

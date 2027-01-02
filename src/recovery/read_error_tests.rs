@@ -1,6 +1,6 @@
 use super::*;
-use libfreemkv::error::Error;
-use libfreemkv::scsi::ScsiSense;
+use crate::error::Error;
+use crate::scsi::ScsiSense;
 
 fn medium_err() -> Error {
     Error::DiscRead {
@@ -419,7 +419,7 @@ fn on_success_resets_failure_counters() {
 fn not_ready_err() -> Error {
     Error::DiscRead {
         sector: 100,
-        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+        status: Some(crate::scsi::SCSI_STATUS_CHECK_CONDITION),
         sense: Some(ScsiSense {
             sense_key: scsi::SENSE_KEY_NOT_READY,
             asc: 0x04,
@@ -433,7 +433,7 @@ fn not_ready_err() -> Error {
 fn transport_failure_err() -> Error {
     Error::DiscRead {
         sector: 100,
-        status: Some(libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
+        status: Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
         sense: None,
     }
 }
@@ -453,7 +453,7 @@ fn bridge_degradation_err() -> Error {
 fn unit_attention_err() -> Error {
     Error::DiscRead {
         sector: 100,
-        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+        status: Some(crate::scsi::SCSI_STATUS_CHECK_CONDITION),
         sense: Some(ScsiSense {
             sense_key: scsi::SENSE_KEY_UNIT_ATTENTION,
             asc: 0x28,
@@ -538,7 +538,7 @@ fn bridge_degradation_retries_to_budget_then_falls_through() {
 fn not_ready_04_3e_err() -> Error {
     Error::DiscRead {
         sector: 100,
-        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+        status: Some(crate::scsi::SCSI_STATUS_CHECK_CONDITION),
         sense: Some(ScsiSense {
             sense_key: scsi::SENSE_KEY_NOT_READY,
             asc: 0x04,
@@ -747,7 +747,7 @@ fn every_error_and_every_jump_is_counted() {
 fn a_missing_disc_aborts_the_pass_after_the_retries() {
     let absent = || Error::DiscRead {
         sector: 100,
-        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+        status: Some(crate::scsi::SCSI_STATUS_CHECK_CONDITION),
         sense: Some(ScsiSense {
             sense_key: scsi::SENSE_KEY_NOT_READY,
             asc: 0x3A,
@@ -786,7 +786,7 @@ fn a_missing_disc_aborts_the_pass_after_the_retries() {
 fn a_bridge_fault_restarts_the_missing_disc_retries() {
     let absent = || Error::DiscRead {
         sector: 100,
-        status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
+        status: Some(crate::scsi::SCSI_STATUS_CHECK_CONDITION),
         sense: Some(ScsiSense {
             sense_key: scsi::SENSE_KEY_NOT_READY,
             asc: 0x3A,

@@ -2,7 +2,7 @@
 //! Per spec; do not change without a spec citation proving otherwise.
 
 use super::*;
-use libfreemkv::Error;
+use crate::Error;
 
 struct Cancels(AtomicBool);
 impl Sink for Cancels {
@@ -49,7 +49,7 @@ fn the_op_token_is_observed_without_extra() {
     assert!(t0.elapsed() < Duration::from_secs(1));
 }
 
-// The libfreemkv token `linked` hands out follows every input within about one slice.
+// The `Halt` `linked` hands out follows every input within about one slice.
 #[test]
 fn linked_follows_op_extra_and_sink() {
     let within = |cancel: &dyn Fn(), h: &EngineHalt<'_>| {
@@ -243,7 +243,7 @@ impl Sink for Seen {
     fn log(&self, _level: crate::sink::Level, msg: &str) {
         self.logs.lock().unwrap().push(msg.to_owned());
     }
-    fn title_opened(&self, _title: &libfreemkv::DiscTitle) {
+    fn title_opened(&self, _title: &crate::DiscTitle) {
         self.titles.fetch_add(1, Ordering::SeqCst);
     }
     fn completed(&self, _outcome: &crate::Outcome) {
@@ -260,7 +260,7 @@ fn the_halt_sink_forwards_log_title_and_completion_to_the_inner_sink() {
         ..crate::sink::Tap::over(&inner)
     };
     sink.log(crate::sink::Level::Info, "hello");
-    sink.title_opened(&libfreemkv::DiscTitle::empty());
+    sink.title_opened(&crate::DiscTitle::empty());
     sink.completed(&crate::Outcome {
         files: Vec::new(),
         unreadable_bytes: 0,

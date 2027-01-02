@@ -11,9 +11,9 @@ fn tmpdir(name: &str) -> std::path::PathBuf {
 }
 
 /// A title occupying sectors [start_lba, start_lba + count).
-fn title_at(start_lba: u32, sector_count: u32) -> libfreemkv::DiscTitle {
-    let mut t = libfreemkv::DiscTitle::empty();
-    t.extents = vec![libfreemkv::disc::Extent {
+fn title_at(start_lba: u32, sector_count: u32) -> crate::DiscTitle {
+    let mut t = crate::DiscTitle::empty();
+    t.extents = vec![crate::disc::Extent {
         start_lba,
         sector_count,
     }];
@@ -117,7 +117,7 @@ fn a_corrupt_mapfile_reports_an_extentless_title_s_whole_size() {
     let d = tmpdir("corrupt-extentless");
     let p = d.join("broken.mapfile");
     std::fs::write(&p, b"this is not a rescue logfile\n\x00\xff garbage").unwrap();
-    let mut title = libfreemkv::DiscTitle::empty();
+    let mut title = crate::DiscTitle::empty();
     title.size_bytes = 123 * SECTOR;
     assert_eq!(bytes_bad_in_title_from_mapfile(&p, &title), 123 * SECTOR);
 }
@@ -134,7 +134,7 @@ fn an_extentless_title_counts_the_recorded_damage_up_to_its_size() {
     mf.flush().unwrap();
 
     let bad = |size: u64| {
-        let mut title = libfreemkv::DiscTitle::empty();
+        let mut title = crate::DiscTitle::empty();
         title.size_bytes = size;
         bytes_bad_in_title_from_mapfile(&p, &title)
     };
@@ -156,6 +156,6 @@ fn an_unreadable_map_is_never_clean_for_a_title_of_unknown_size() {
     let d = tmpdir("corrupt-unsized");
     let p = d.join("broken.mapfile");
     std::fs::write(&p, b"this is not a rescue logfile\n\x00\xff garbage").unwrap();
-    let title = libfreemkv::DiscTitle::empty();
+    let title = crate::DiscTitle::empty();
     assert_ne!(bytes_bad_in_title_from_mapfile(&p, &title), 0);
 }

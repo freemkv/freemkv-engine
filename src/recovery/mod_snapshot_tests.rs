@@ -21,21 +21,17 @@ fn a_snapshot_reports_the_damage_the_mapfile_records() {
         map.flush().unwrap();
     }
 
-    let mut title = libfreemkv::DiscTitle::empty();
+    let mut title = crate::DiscTitle::empty();
     title.duration_secs = 7200.0;
     title.size_bytes = total;
-    title.extents = vec![libfreemkv::disc::Extent {
+    title.extents = vec![crate::disc::Extent {
         start_lba: 0,
         sector_count: 250,
     }];
 
-    let snap = progress_snapshot_from_mapfile(
-        &mf,
-        Some(&title),
-        libfreemkv::progress::PassKind::Sweep,
-        total,
-    )
-    .expect("a readable mapfile has a card to paint");
+    let snap =
+        progress_snapshot_from_mapfile(&mf, Some(&title), crate::progress::PassKind::Sweep, total)
+            .expect("a readable mapfile has a card to paint");
 
     assert_eq!(snap.bytes_good_total, 150 * 2048);
     assert_eq!(snap.bytes_unreadable_total, 50 * 2048);
@@ -55,7 +51,7 @@ fn a_snapshot_reports_the_damage_the_mapfile_records() {
         progress_snapshot_from_mapfile(
             &dir.join("nope.map"),
             Some(&title),
-            libfreemkv::progress::PassKind::Sweep,
+            crate::progress::PassKind::Sweep,
             total,
         )
         .is_none()
@@ -78,16 +74,12 @@ fn a_title_without_extents_may_hold_all_the_damage() {
             .unwrap();
         map.flush().unwrap();
     }
-    let mut title = libfreemkv::DiscTitle::empty();
+    let mut title = crate::DiscTitle::empty();
     title.duration_secs = 7200.0;
     title.size_bytes = total;
-    let snap = progress_snapshot_from_mapfile(
-        &mf,
-        Some(&title),
-        libfreemkv::progress::PassKind::Sweep,
-        total,
-    )
-    .expect("a readable mapfile");
+    let snap =
+        progress_snapshot_from_mapfile(&mf, Some(&title), crate::progress::PassKind::Sweep, total)
+            .expect("a readable mapfile");
     assert_eq!(snap.bytes_bad_in_main_title, 50 * 2048);
     assert!(snap.located.main_at_risk_ms > 0.0);
 }
@@ -106,20 +98,16 @@ fn a_title_of_unknown_size_still_has_time_at_risk() {
             .unwrap();
         map.flush().unwrap();
     }
-    let mut title = libfreemkv::DiscTitle::empty();
+    let mut title = crate::DiscTitle::empty();
     title.duration_secs = 7200.0;
     title.size_bytes = 0;
-    title.extents = vec![libfreemkv::disc::Extent {
+    title.extents = vec![crate::disc::Extent {
         start_lba: 0,
         sector_count: 250,
     }];
-    let snap = progress_snapshot_from_mapfile(
-        &mf,
-        Some(&title),
-        libfreemkv::progress::PassKind::Sweep,
-        total,
-    )
-    .expect("a readable mapfile");
+    let snap =
+        progress_snapshot_from_mapfile(&mf, Some(&title), crate::progress::PassKind::Sweep, total)
+            .expect("a readable mapfile");
     assert!(snap.located.main_at_risk_ms > 0.0);
     assert_eq!(
         snap.located.main_at_risk_ms,

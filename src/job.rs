@@ -31,7 +31,7 @@ pub enum Selection {
 #[derive(Clone, Debug)]
 pub struct Job {
     /// Source URL/path: a `disc://` device, an `iso://`/plain ISO path, etc.
-    /// (Resolved through libfreemkv's URL layer.)
+    /// (Resolved through the URL layer.)
     pub source: String,
     /// Destination: a directory, a file, or a `scheme://` sink (`null://`,
     /// `m2ts://`, …).
@@ -46,7 +46,7 @@ pub struct Job {
     /// The rip's up-front key set ([`crate::keys::resolve_for_rip`], KU §2.1), in memory
     /// only. `None` holds no key: a decrypting rip of an AACS disc refuses (E7022) whatever
     /// keys the disc banked (KU-X1).
-    pub keys: Option<libfreemkv::keys::KeyRing>,
+    pub keys: Option<crate::keys::KeyRing>,
 }
 
 /// The audio + subtitle stream choice for a rip. [`resolve`](StreamChoice::resolve) turns it into the
@@ -75,7 +75,7 @@ impl StreamChoice {
 }
 
 /// Which streams of one class (audio or subtitle) to keep in a ripped title.
-/// The engine translates this to a `libfreemkv::StreamSelection` (PIDs) per
+/// The engine translates this to a `crate::StreamSelection` (PIDs) per
 /// scanned title via [`crate::resolve_stream_selection`]. A [`Job`] stays pure
 /// data — language tags are raw here and normalized at resolve time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -109,7 +109,7 @@ impl Job {
     }
 
     /// Builder: the rip's up-front key set, read by every decrypting pass and gate.
-    pub fn with_keys(mut self, keys: libfreemkv::keys::KeyRing) -> Self {
+    pub fn with_keys(mut self, keys: crate::keys::KeyRing) -> Self {
         self.keys = Some(keys);
         self
     }

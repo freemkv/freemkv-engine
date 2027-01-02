@@ -1,6 +1,6 @@
 use super::*;
-use libfreemkv::DiscTitle;
-use libfreemkv::disc::ContentSegment;
+use crate::DiscTitle;
+use crate::disc::ContentSegment;
 
 #[test]
 fn nested_presentations_bound_shared_coverage_work() {

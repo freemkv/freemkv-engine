@@ -6,10 +6,10 @@
 mod disc;
 
 use disc::blank_disc;
+use freemkv_engine::error::{E_DISC_READ, Error, Result};
 use freemkv_engine::test_api::{CopyOptions, PatchOptions, SweepOptions};
+use freemkv_engine::{Disc, DiscFormat, ScsiSense};
 use freemkv_engine::{Mapfile, SectorStatus};
-use libfreemkv::error::{E_DISC_READ, Error, Result};
-use libfreemkv::{Disc, DiscFormat, ScsiSense};
 
 const SECTOR: usize = 2048;
 const CAPACITY: u32 = 64;
@@ -27,7 +27,7 @@ struct FaultyReader {
     hits: usize,
 }
 
-impl libfreemkv::sector::SectorSource for FaultyReader {
+impl freemkv_engine::sector::SectorSource for FaultyReader {
     fn capacity_sectors(&self) -> u32 {
         CAPACITY
     }
@@ -156,22 +156,22 @@ fn a_skipping_sweep_aborts_on_a_dead_bus() {
         (
             || Error::ScsiError {
                 opcode: 0x28,
-                status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                status: freemkv_engine::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
                 sense: None,
             },
-            libfreemkv::error::E_SCSI_ERROR,
+            freemkv_engine::error::E_SCSI_ERROR,
         ),
         (
             || Error::IoError {
                 source: std::io::Error::other("ENODEV"),
             },
-            libfreemkv::error::E_IO_ERROR,
+            freemkv_engine::error::E_IO_ERROR,
         ),
         (
             || Error::DeviceNotFound {
                 path: "/dev/sr0".into(),
             },
-            libfreemkv::error::E_DEVICE_NOT_FOUND,
+            freemkv_engine::error::E_DEVICE_NOT_FOUND,
         ),
     ];
     for (fault, expected_code) in faults {
@@ -251,7 +251,7 @@ fn a_patch_pass_never_marks_a_dead_bus_unreadable() {
     let faults: [fn() -> Error; 3] = [
         || Error::ScsiError {
             opcode: 0x28,
-            status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            status: freemkv_engine::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
             sense: None,
         },
         || Error::IoError {

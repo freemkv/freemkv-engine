@@ -4,56 +4,121 @@ version = "1.8.15"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "freemkv rip engine — disc→MKV orchestration over libfreemkv, shared by every front-end (CLI, autorip, desktop UI)"
+description = "Opens, reads, recovers, decrypts and converts DVD, HD DVD, Blu-ray and UHD discs, for every freemkv front end"
 repository = "https://github.com/freemkv/freemkv-engine"
 keywords = ["bluray", "uhd", "dvd", "ripper", "backup"]
 categories = ["multimedia"]
 exclude = ["CLAUDE.md"]
-# OFF crates.io: transitively git-deps libfreemkv (which git-deps the firmware
-# crate). Consumed only by git tag / local path, exactly like libfreemkv and
-# freemkv-keysources.
+# OFF crates.io: needs the firmware crate, which is published nowhere. Consumed only by git tag or
+# local path, like the crates below it.
 publish = false
 
 [features]
-# `freemkv_engine::test_api`, for tests (a dev-dependency only, never in a release build).
-test-util = []
+# `aacs::content::unit_key_opens`, one bit and never plaintext, for an offline tool that checks
+# candidate keys. Not in `default`: the open API cannot decrypt AACS (KU §2.2), which
+# `keys::public_api_cannot_decrypt_aacs` pins.
+keyproof = []
+# `freemkv_engine::test_api` and `test_util`, for tests (a dev-dependency only, never in a release
+# build). An MKV file then names a fixed writing application, so goldens survive a version bump.
+test-util = [
+    "aacs/test-util",
+    "css/test-util",
+    "drive/test-util",
+    "mkv/test-util",
+    "mpeg/test-util",
+    "packetizer/test-util",
+    "titles/test-util",
+    "udf/test-util",
+]
 
 [dependencies]
-anyhow = "1"
-libfreemkv = "1.8"
+# The crates of freemkv/libfreemkv, by their library names. They get the version of the release
+# when libfreemkv is only a workspace; until then it is 0.1.
+aacs = { package = "freemkv-aacs", version = ">=0.1, <2" }
+css = { package = "freemkv-css", version = ">=0.1, <2" }
+drive = { package = "freemkv-drive", version = ">=0.1, <2", features = ["crossbeam-channel"] }
+mkv = { package = "freemkv-mkv", version = ">=0.1, <2" }
+mp4 = { package = "freemkv-mp4", version = ">=0.1, <2" }
+mpeg = { package = "freemkv-mpeg", version = ">=0.1, <2" }
+packetizer = { package = "freemkv-packetizer", version = ">=0.1, <2" }
+titles = { package = "freemkv-titles", version = ">=0.1, <2" }
+udf = { package = "freemkv-udf", version = ">=0.1, <2" }
 freemkv-keysources = "1.8"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-ureq = "3"
-tracing = "0.1"
+freemkv-unlock = "1.8"
+anyhow = "1"
+base64 = "0.23"
+# Bounded channels whose sends and receives wake up at once: the steps of a rip wait on them.
+crossbeam-channel = "0.5"
 # Language-tag normalization for stream selection (name / 639-1 / 639-2/3 →
 # language identity).
 isolang = "2"
-# SHA-256 mapfile fingerprints (keys-upfront KU §4.1): the VID and legacy keys are
-# kept only as `SHA-256(tag ‖ bytes)`, exactly as libfreemkv's key set computes them.
+memchr = "2"
+# Readiness poll (poll/WSAPoll), so that a `network://` receive that can be stopped never
+# arms SO_RCVTIMEO, which on Windows can drop data when it cancels a recv.
+rustix = { version = "1", default-features = false, features = ["std", "event"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# SHA-256 fingerprints (keys-upfront KU §4.1): the VID and legacy keys are kept only as
+# `SHA-256(tag ‖ bytes)`.
 sha2 = "0.11"
+# TCP keepalive for `network://` receive; `all` provides TcpKeepalive::with_retries.
+socket2 = { version = "0.6", features = ["all"] }
+tracing = "0.1"
+ureq = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
+# The known-answer tests check the ciphers against plain AES.
+aes = "0.9"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
-# Temp dirs / files for the relocated recovery regression suites (mirrors
-# libfreemkv's dev-dependency).
 tempfile = "3"
-# `test_util` fixtures (`aacs_state`, …) for this crate's tests (keys-upfront
-# KU-P1). CI resolves it through the sibling path patch.
-libfreemkv = { version = "1.8", features = ["test-util"] }
-# The crate's own `test_api` for its integration tests.
+# The app's allocator, so that the benches measure what it does. Never a dependency of the library.
+mimalloc = "0.1"
+# The crate's own `test_api` and `test_util` for its integration tests.
 freemkv-engine = { path = ".", features = ["test-util"] }
+
+# A whole rip, the end-to-end ISO read, the decrypt and the scan of synthetic discs.
+[[bench]]
+name = "decrypt"
+harness = false
+
+[[bench]]
+name = "iso_read_path"
+harness = false
+
+[[bench]]
+name = "rip"
+harness = false
+
+[[bench]]
+name = "scan"
+harness = false
+
+# Needs a drive: what one read of it costs.
+[[bench]]
+name = "sgio_read"
+harness = false
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 
-# Resolve libfreemkv + freemkv-keysources from their GIT TAGS (both OFF
-# crates.io — see libfreemkv/Cargo.toml). This committed [patch.crates-io] is
-# the CI resolution path; freemkv's release-orchestrate.yml rewrites the tags
-# on bump. Local dev overrides it with a path patch via the gitignored
-# .cargo/config.toml.
+# The freemkv crates come from their GIT TAGS: none is on crates.io. freemkv's
+# release-orchestrate.yml rewrites the tags on bump. Local dev and CI override this with a path
+# patch in the gitignored .cargo/config.toml. libfreemkv itself is here for freemkv-keysources.
 [patch.crates-io]
+freemkv-aacs = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
+freemkv-css = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
+freemkv-drive = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
+freemkv-menus = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
+freemkv-mkv = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
+freemkv-mp4 = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
+freemkv-mpeg = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
+freemkv-packetizer = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
+freemkv-titles = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
+freemkv-udf = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
 libfreemkv = { git = "https://github.com/freemkv/libfreemkv", tag = "v1.8.15" }
 freemkv-keysources = { git = "https://github.com/freemkv/freemkv-keysources", tag = "v1.8.15" }
 freemkv-unlock = { git = "https://github.com/freemkv/freemkv-unlock", tag = "v1.8.15" }

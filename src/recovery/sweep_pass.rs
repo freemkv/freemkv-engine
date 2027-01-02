@@ -1,9 +1,9 @@
 //! Pass 1, the forward sweep's producer, and its progress bar. The consumer is `sweep.rs`.
 
 use crate::engine_halt::EngineHalt;
+use crate::error::{Error, Result};
 use crate::if_found;
-use libfreemkv::error::{Error, Result};
-use libfreemkv::sector::SectorSource;
+use crate::sector::SectorSource;
 
 #[cfg(test)]
 use super::LONGEST_FILL;
@@ -35,13 +35,13 @@ impl SweepBar {
     // One tick after `done` bytes of this pass's regions, `good` of them read clean.
     pub(super) fn tick(
         &self,
-        main_title: Option<&libfreemkv::DiscTitle>,
+        main_title: Option<&crate::DiscTitle>,
         snap: Option<&sweep::ProgressSnapshot>,
         main_title_bad: u64,
-        located: &libfreemkv::progress::LocatedProgress,
+        located: &crate::progress::LocatedProgress,
         done: u64,
         good: u64,
-    ) -> libfreemkv::progress::PassProgress {
+    ) -> crate::progress::PassProgress {
         let b = &self.base;
         // Without a snapshot, done-but-not-good bytes are this pass's damage, not lost from view.
         let mut s = snap.map_or_else(
@@ -55,7 +55,7 @@ impl SweepBar {
         // The snapshot lags the producer, so good never regresses below its own count.
         s.bytes_good = s.bytes_good.max(b.bytes_good.saturating_add(good));
         pass_progress(
-            libfreemkv::progress::PassKind::Sweep,
+            crate::progress::PassKind::Sweep,
             (
                 self.done_before.saturating_add(done).min(self.domain),
                 self.domain,
@@ -68,19 +68,19 @@ impl SweepBar {
     }
 }
 
-// `sweep_titled` with `lib`, the libfreemkv token that follows `halt`.
+// `sweep_titled` with `lib`, the `Halt` that follows `halt`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sweep_linked(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &std::path::Path,
     opts: &SweepOptions,
     scope: Option<Vec<(u64, u64)>>,
     halt: &EngineHalt<'_>,
-    lib: &libfreemkv::Halt,
+    lib: &crate::Halt,
     main_title: Option<usize>,
 ) -> Result<CopyResult> {
-    use libfreemkv::io::Pipeline;
+    use crate::io::Pipeline;
     use sweep::{ProgressSnapshot, SweepSink, WorkItem, try_recv_progress};
 
     // Pre-flight decrypt gate, also enforced in `copy` but re-checked here so a
@@ -90,7 +90,7 @@ pub(super) fn sweep_linked(
     // AACS BD Pre-recorded 0.953 §3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV
     // stream file". One the drive's bus map could not locate would land here still encrypted.
     if scope.is_none() {
-        libfreemkv::sector::bus_removal::ensure_image_debussable(reader)?;
+        crate::sector::bus_removal::ensure_image_debussable(reader)?;
     }
 
     // A zero-capacity disc would size the read domain at 0 and write a 0-byte
@@ -349,9 +349,9 @@ pub(super) fn sweep_linked(
         (f, must_sync, reg && !late_writer)
     };
     // Wrap the raw `File` in our bounded-cache `WritebackFile` (drains dirty
-    // pages continuously instead of bursting; see `libfreemkv::io`). It moves
+    // pages continuously instead of bursting; see `crate::io`). It moves
     // into the consumer thread.
-    let file = libfreemkv::io::WritebackFile::new(file)?;
+    let file = crate::io::WritebackFile::new(file)?;
     let batch: u16 = sweep_batch_sectors(opts.batch_sectors, opts.skip_on_error, disc.format);
 
     // A scoped sweep reads only its scope (plus any earlier staging's); a whole-disc
@@ -464,13 +464,13 @@ pub(super) fn sweep_linked(
     let mut last_tick: Option<std::time::Instant> = None;
     // A tick the throttle skipped: reported once the pass completes, so its bar ends at 100%.
     let mut tick_owed = false;
-    let report = |to: &dyn libfreemkv::Events,
+    let report = |to: &dyn crate::Events,
                   snap: &Option<ProgressSnapshot>,
-                  (bad, located): &(u64, libfreemkv::progress::LocatedProgress),
+                  (bad, located): &(u64, crate::progress::LocatedProgress),
                   done: u64,
                   good: u64| {
         let pp = bar.tick(main_title, snap.as_ref(), *bad, located, done, good);
-        to.event(&libfreemkv::Event::Pass(&pp));
+        to.event(&crate::event::Event::Pass(&pp));
     };
     // Waits `secs` out.
     let nap = |secs| -> Ended {

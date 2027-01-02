@@ -1,5 +1,5 @@
 use super::*;
-use libfreemkv::{
+use crate::{
     AudioChannels, AudioStream, Codec, LabelQualifier, SampleRate, Stream, SubtitleStream,
 };
 
@@ -82,7 +82,7 @@ fn a_forced_language_the_disc_lacks_is_reported_on_its_own_side() {
 
 /// Every 639-2/B code a disc may carry must reach the language the ISO
 /// standard says it names — checked against the standard's own /B ↔ 639-1
-/// pairing, never against `bib_to_terminologic`.
+/// pairing, never against `iso639_b_to_t`.
 #[test]
 fn every_bibliographic_code_resolves_to_its_terminologic_language() {
     for (bib, term, iso1) in BIB_TERM_ISO1 {
@@ -115,7 +115,7 @@ fn every_bibliographic_code_resolves_to_its_terminologic_language() {
 fn the_bibliographic_table_covers_exactly_the_standard_set() {
     for (bib, term, _) in BIB_TERM_ISO1 {
         assert_eq!(
-            bib_to_terminologic(bib),
+            iso639_b_to_t(bib),
             Some(term),
             "the /B → /T table disagrees with ISO 639-2 for {bib}"
         );
@@ -125,7 +125,7 @@ fn the_bibliographic_table_covers_exactly_the_standard_set() {
     // language, and a stray row would shadow a real 639-3 code.
     for not_bib in ["eng", "spa", "jpn", "nor", "deu", "fra", "zho", "qqq"] {
         assert_eq!(
-            bib_to_terminologic(not_bib),
+            iso639_b_to_t(not_bib),
             None,
             "{not_bib} is not an ISO 639-2 bibliographic-only code"
         );
@@ -226,7 +226,7 @@ fn audio(pid: u16, lang: &str) -> Stream {
         language: lang.into(),
         sample_rate: SampleRate::S48,
         secondary: false,
-        purpose: libfreemkv::LabelPurpose::Normal,
+        purpose: crate::LabelPurpose::Normal,
         label: Default::default(),
     })
 }
@@ -248,8 +248,8 @@ fn sub_flagged(pid: u16, lang: &str, forced: bool) -> Stream {
 }
 
 // video(0x1011) + audio eng/spa/fra/eng-commentary + sub eng/fra.
-fn title() -> libfreemkv::DiscTitle {
-    let mut t = libfreemkv::DiscTitle::empty();
+fn title() -> crate::DiscTitle {
+    let mut t = crate::DiscTitle::empty();
     t.streams = vec![
         audio(0x1100, "eng"),
         audio(0x1101, "spa"),
@@ -419,7 +419,7 @@ fn unmatched_ignores_all_and_none() {
 fn unmatched_skips_a_class_the_title_lacks_entirely() {
     // A title with audio but NO subtitles: -s eng can't "miss" — there was
     // never a subtitle track to keep, so it is not flagged.
-    let mut t = libfreemkv::DiscTitle::empty();
+    let mut t = crate::DiscTitle::empty();
     t.streams = vec![audio(0x1100, "eng")];
     let u = choice(StreamFilter::All, StreamFilter::Langs(vec!["eng".into()])).unmatched(&t);
     assert!(u.is_empty(), "got {u:?}");
@@ -429,7 +429,7 @@ fn unmatched_skips_a_class_the_title_lacks_entirely() {
 // (untagged audio must not look like no audio at all).
 #[test]
 fn unmatched_flags_a_class_whose_streams_are_all_untagged() {
-    let mut t = libfreemkv::DiscTitle::empty();
+    let mut t = crate::DiscTitle::empty();
     // Two real audio tracks, neither carrying a language tag.
     t.streams = vec![audio(0x1100, ""), audio(0x1101, "")];
     let u = choice(StreamFilter::Langs(vec!["eng".into()]), StreamFilter::All).unmatched(&t);
@@ -474,8 +474,8 @@ fn resolve_delegates_to_resolve_stream_selection() {
 /// A disc with the same language on BOTH sides of the forced flag, plus one
 /// language that exists only non-forced (fra) and one only forced (jpn) —
 /// the four cases the split has to tell apart.
-fn forced_title() -> libfreemkv::DiscTitle {
-    let mut t = libfreemkv::DiscTitle::empty();
+fn forced_title() -> crate::DiscTitle {
+    let mut t = crate::DiscTitle::empty();
     t.streams = vec![
         audio(0x1100, "eng"),
         audio(0x1101, "deu"),
@@ -687,11 +687,11 @@ fn an_unknown_language_converts_to_its_code() {
     let e = StreamSelError::UnknownLanguage {
         tag: "Klingonish".into(),
     };
-    let io: std::io::Error = libfreemkv::Error::from(e).into();
+    let io: std::io::Error = crate::Error::from(e).into();
     assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(
         crate::error_code(&io),
-        Some(libfreemkv::error::E_STREAM_LANGUAGE_UNKNOWN)
+        Some(crate::error::E_STREAM_LANGUAGE_UNKNOWN)
     );
     assert_eq!(io.to_string(), "E9083: Klingonish");
 }
@@ -701,7 +701,7 @@ fn an_unknown_language_converts_to_its_code() {
 // English, and a miss is reported once, over every subtitle the title has.
 #[test]
 fn a_single_subtitle_list_is_checked_once_over_every_subtitle() {
-    let mut t = libfreemkv::DiscTitle::empty();
+    let mut t = crate::DiscTitle::empty();
     t.streams = vec![sub(0x1200, "deu"), forced_sub(0x1210, "eng")];
     let one = |lang: &str| StreamChoice {
         audio: StreamFilter::All,
@@ -782,7 +782,7 @@ fn indices_refuse_partial_matches_and_empty_classes() {
     }
     assert_eq!(
         resolve_stream_selection(
-            &libfreemkv::DiscTitle::empty(),
+            &crate::DiscTitle::empty(),
             &StreamFilter::All,
             &StreamFilter::Indices(vec![1])
         ),
@@ -817,7 +817,7 @@ fn a_posix_locale_without_a_territory_is_its_language() {
 // command line flag brings them in; a mistyped tag is refused at each of those places.
 #[test]
 fn well_formed_locales_work_from_settings_and_the_command_line() {
-    let mut title = libfreemkv::DiscTitle::empty();
+    let mut title = crate::DiscTitle::empty();
     title.streams = vec![audio(1, "jpn"), audio(2, "zho"), audio(3, "cat")];
     let langs = |tag: &str| StreamFilter::Langs(vec![tag.to_string()]);
     for (tag, code, pids) in [
@@ -901,11 +901,11 @@ fn a_mistyped_language_keeps_the_others_in_the_title_preference() {
 fn a_general_language_and_its_specific_code_match_when_nothing_closer_does() {
     let only = |tags: &[&str]| StreamFilter::Langs(tags.iter().map(|t| t.to_string()).collect());
     let title_of = |streams: Vec<Stream>| {
-        let mut t = libfreemkv::DiscTitle::empty();
+        let mut t = crate::DiscTitle::empty();
         t.streams = streams;
         t
     };
-    let picked = |t: &libfreemkv::DiscTitle, audio: &StreamFilter, subs: &StreamFilter| {
+    let picked = |t: &crate::DiscTitle, audio: &StreamFilter, subs: &StreamFilter| {
         resolve_stream_selection(t, audio, subs).unwrap()
     };
     let none = StreamFilter::None;
@@ -964,7 +964,7 @@ fn withdrawn_three_letter_codes_are_their_current_language() {
             Some(term),
             "{code}"
         );
-        let mut t = libfreemkv::DiscTitle::empty();
+        let mut t = crate::DiscTitle::empty();
         t.streams = vec![sub(0x1200, code)];
         for requested in [term, code] {
             let filter = StreamFilter::Langs(vec![requested.to_string()]);
@@ -990,7 +990,7 @@ fn an_absent_subtitle_language_is_logged_and_keeps_none() {
             }
         }
     }
-    let mut t = libfreemkv::DiscTitle::empty();
+    let mut t = crate::DiscTitle::empty();
     t.streams = vec![sub(0x1200, "fra")];
     let german = StreamFilter::Langs(vec!["deu".into()]);
     let sink = Warns::default();
@@ -1018,7 +1018,7 @@ fn everyday_english_names_are_their_language() {
             "{name}"
         );
     }
-    let mut title = libfreemkv::DiscTitle::empty();
+    let mut title = crate::DiscTitle::empty();
     title.streams = vec![sub(1, "gre"), sub(2, "eng")];
     let greek = StreamFilter::Langs(vec!["Greek".into()]);
     let picked = resolve_stream_selection(&title, &StreamFilter::None, &greek);
@@ -1056,7 +1056,7 @@ fn other_names_of_the_iso_639_2_list_are_their_language() {
 
 #[test]
 fn an_extended_language_tag_names_its_specific_language() {
-    let mut title = libfreemkv::DiscTitle::empty();
+    let mut title = crate::DiscTitle::empty();
     title.streams = vec![audio(1, "cmn"), audio(2, "yue")];
     for (tag, pids) in [
         ("zh-yue", vec![2]),
@@ -1090,7 +1090,7 @@ fn a_name_two_languages_share_is_the_one_discs_tag() {
             "{name}"
         );
     }
-    let mut title = libfreemkv::DiscTitle::empty();
+    let mut title = crate::DiscTitle::empty();
     title.streams = vec![sub(1, "kok"), sub(2, "eng")];
     let konkani = StreamFilter::Langs(vec!["Konkani".into()]);
     let picked = resolve_stream_selection(&title, &StreamFilter::None, &konkani);

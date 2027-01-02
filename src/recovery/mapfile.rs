@@ -63,22 +63,8 @@ fn max_entries() -> usize {
     MAX_MAPFILE_ENTRIES
 }
 
-/// Mapfile path for a regular output file: appends `.mapfile` to the output
-/// path.
-///
-/// For callers that only have an output path. With a `Disc`, use
-/// [`libfreemkv::Disc::mapfile_for`], which also maps `/dev/null` (benchmark output) to a
-/// temp-dir path derived from the disc title.
-pub fn mapfile_path_for(iso_path: &Path) -> PathBuf {
-    with_suffix(iso_path, ".mapfile")
-}
-
-// `path` with `suffix` after its whole name, extension included.
-pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(suffix);
-    PathBuf::from(s)
-}
+pub use crate::disc::mapfile_path_for;
+pub(crate) use crate::io::artifact_lock::with_suffix;
 
 /// Status of a byte range in the mapfile. ddrescue-compatible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,11 +409,11 @@ impl Mapfile {
                     map.disc_hash = Some(parse_disc_hash(h.trim()).ok_or_else(|| invalid("disc"))?);
                 }
                 if let Some(h) = rest.strip_prefix("freemkv-vidfp:") {
-                    let fp = libfreemkv::hex::parse_hex_fixed::<32>(h.trim());
+                    let fp = crate::hex::parse_hex_fixed::<32>(h.trim());
                     map.vidfp = Some(fp.ok_or_else(|| invalid("vidfp"))?);
                 }
                 if let Some(h) = rest.strip_prefix("freemkv-legacy-keyfp:") {
-                    let fp = libfreemkv::hex::parse_hex_fixed::<8>(h.trim());
+                    let fp = crate::hex::parse_hex_fixed::<8>(h.trim());
                     legacy.add(fp.ok_or_else(|| invalid("keyfp"))?);
                 }
                 parse_legacy_key_lines(rest, &mut legacy)?;
@@ -1029,7 +1015,7 @@ impl Mapfile {
 fn sync_dir(dir: &Path) {
     #[cfg(test)]
     SYNCED_DIRS.with(|d| d.borrow_mut().push(dir.to_path_buf()));
-    libfreemkv::io::fsync::dir(dir);
+    crate::io::fsync::dir(dir);
 }
 
 impl Drop for Mapfile {
@@ -1096,7 +1082,7 @@ fn with_commit_lock<T>(key: &Path, f: impl FnOnce() -> T) -> T {
 }
 
 fn invalid(kind: &'static str) -> io::Error {
-    libfreemkv::error::Error::MapfileInvalid { kind }.into()
+    crate::error::Error::MapfileInvalid { kind }.into()
 }
 
 // Adds (or removes) one entry's contribution to `s`. Saturating: `record()` only removes
@@ -1140,7 +1126,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 // 40 hex digits (SHA-1), `0x` optional → lowercase without the prefix.
 fn parse_disc_hash(s: &str) -> Option<String> {
-    libfreemkv::hex::parse_hex_fixed::<20>(s).map(|b| hex_lower(&b))
+    crate::hex::parse_hex_fixed::<20>(s).map(|b| hex_lower(&b))
 }
 
 fn sha256(tag: &[u8], bytes: &[u8]) -> [u8; 32] {
@@ -1152,14 +1138,14 @@ fn sha256(tag: &[u8], bytes: &[u8]) -> [u8; 32] {
 }
 
 /// `SHA-256("freemkv-vid-fp-v1" ‖ VID)`: the only form of a Volume ID a mapfile may hold
-/// (KU §4.1, `# freemkv-vidfp:`); equal to libfreemkv's `KeyRing::vid_fingerprint`.
+/// (KU §4.1, `# freemkv-vidfp:`); equal to `KeyRing::vid_fingerprint`.
 /// A fingerprint to compute or verify a `vidfp` with; the VID never leaves memory.
 pub fn vid_fingerprint(vid: &[u8; 16]) -> [u8; 32] {
     sha256(b"freemkv-vid-fp-v1", vid)
 }
 
 /// `SHA-256("freemkv-key-fp-v1" ‖ key)[..8]`: a legacy key's identity (KU §4.1); equal to
-/// libfreemkv's `KeyRing::proven_key_fingerprints` for the same key.
+/// `KeyRing::proven_key_fingerprints` for the same key.
 pub(crate) fn key_fingerprint(key: &[u8; 16]) -> [u8; 8] {
     let d = sha256(b"freemkv-key-fp-v1", key);
     let mut fp = [0u8; 8];
@@ -1209,7 +1195,7 @@ fn parse_legacy_key_lines(comment: &str, out: &mut LegacyIdentity) -> io::Result
 fn parse_hex16(s: &str) -> Option<[u8; 16]> {
     // The one workspace hex parser (accepts an optional `0x`/`0X` prefix,
     // byte-based so a multi-byte legacy VID comment rejects, never panics).
-    libfreemkv::hex::parse_hex_fixed::<16>(s)
+    crate::hex::parse_hex_fixed::<16>(s)
 }
 
 /// Parse a legacy key line's value `<cps>:<32hex>` into `(cps_unit, key)`; `None` on any
@@ -1410,8 +1396,8 @@ mod load_if_present_tests;
 /// Volume ID (the scanned disc's own, else the rip's key set's).
 pub(crate) fn stamp_identity(
     map: &mut Mapfile,
-    disc: &libfreemkv::Disc,
-    keys: Option<&libfreemkv::keys::KeyRing>,
+    disc: &crate::Disc,
+    keys: Option<&crate::keys::KeyRing>,
 ) {
     if let Some(hash) = disc.intrinsic_id() {
         map.set_disc_hash(hash);
@@ -1423,8 +1409,8 @@ pub(crate) fn stamp_identity(
 
 // The VID fingerprint of the disc in hand: its scanned VID, else the key set's in-memory one.
 fn disc_vid_fingerprint(
-    disc: &libfreemkv::Disc,
-    keys: Option<&libfreemkv::keys::KeyRing>,
+    disc: &crate::Disc,
+    keys: Option<&crate::keys::KeyRing>,
 ) -> Option<[u8; 32]> {
     disc.aacs_volume_id()
         .map(|v| vid_fingerprint(&v))
@@ -1442,7 +1428,7 @@ pub(crate) struct DiscIdentity {
 impl DiscIdentity {
     /// `disc`'s identity with the rip's `keys` (their VID and proven keys). With no set nothing
     /// is proven: KU §4.4 rule 3 is "checked **only if** the set proved at least one base key".
-    pub(crate) fn of(disc: &libfreemkv::Disc, keys: Option<&libfreemkv::keys::KeyRing>) -> Self {
+    pub(crate) fn of(disc: &crate::Disc, keys: Option<&crate::keys::KeyRing>) -> Self {
         let proven = keys.map_or_else(Vec::new, |set| set.proven_key_fingerprints());
         DiscIdentity {
             disc_hash: disc.intrinsic_id().and_then(parse_disc_hash),
@@ -1455,8 +1441,8 @@ impl DiscIdentity {
 /// Does `map` describe `disc`? [`check_identity`] over [`DiscIdentity::of`].
 pub(crate) fn check_mapfile_identity(
     map: &Mapfile,
-    disc: &libfreemkv::Disc,
-    keys: Option<&libfreemkv::keys::KeyRing>,
+    disc: &crate::Disc,
+    keys: Option<&crate::keys::KeyRing>,
 ) -> io::Result<()> {
     check_identity(map, &DiscIdentity::of(disc, keys))
 }

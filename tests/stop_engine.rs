@@ -8,10 +8,10 @@ mod common;
 mod disc;
 
 use disc::blank_disc;
+use freemkv_engine::error::{Error, Result};
 use freemkv_engine::test_api::{CopyOptions, PatchOptions, SweepOptions};
+use freemkv_engine::{Disc, DiscFormat, SectorSource};
 use freemkv_engine::{Halt, Job, Mapfile, MultipassOpts, NoopSink, SectorStatus, mapfile_path_for};
-use libfreemkv::error::{Error, Result};
-use libfreemkv::{Disc, DiscFormat, SectorSource};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -32,7 +32,7 @@ fn read_error(lba: u32, sense_key: u8) -> Error {
     Error::DiscRead {
         sector: lba as u64,
         status: Some(2),
-        sense: Some(libfreemkv::ScsiSense {
+        sense: Some(freemkv_engine::ScsiSense {
             sense_key,
             asc: 0x44,
             ascq: 0x00,
@@ -61,7 +61,7 @@ impl Script {
             after: Arc::default(),
             late: Arc::default(),
             hook: Box::new(|_, _| {}),
-            sense_key: libfreemkv::scsi::SENSE_KEY_HARDWARE_ERROR,
+            sense_key: freemkv_engine::scsi::SENSE_KEY_HARDWARE_ERROR,
         }
     }
 }
@@ -187,26 +187,55 @@ const HALT_EXEMPT: [&str; 1] = ["engine_halt.rs"];
 const HALT_LATCH: (&str, &str) = ("recovery/section_recover.rs", "h");
 
 // Production atomic loads that are not a halt, as (file, receiver); list a new one here.
-const NOT_A_HALT: [(&str, &str); 8] = [
+const NOT_A_HALT: [(&str, &str); 32] = [
     ("run.rs", "done"),
     // Tells the extraction progress watcher that the work has ended.
     ("run.rs", "over"),
-    ("mux.rs", "watcher_done"),
-    ("keys.rs", "help"),
+    ("rip_titles.rs", "watcher_done"),
+    ("keys/rip.rs", "help"),
     ("remux/verify.rs", "moved"),
     ("recovery/mapfile.rs", "disowned"),
     // The mux write-progress counters a watcher drains, not cancellation flags.
-    ("mux.rs", "bytes"),
-    ("mux.rs", "total"),
+    ("rip_titles.rs", "bytes"),
+    ("rip_titles.rs", "total"),
+    // Losses and progress of a conversion, for its report.
+    ("ctx.rs", "read_skips"),
+    ("ctx.rs", "bytes_lost"),
+    ("ctx.rs", "sectors_blanked"),
+    ("ctx.rs", "resync_dropped"),
+    ("mux/driver.rs", "bytes"),
+    ("mux/driver.rs", "queued"),
+    ("mux/pipelined_stream.rs", "l"),
+    ("sector/deferred.rs", "sectors"),
+    ("sector/read_stage.rs", "skips"),
+    ("sector/read_stage.rs", "bytes"),
+    // The state of a writer, its thread and its storage.
+    ("io/flush.rs", "durable"),
+    ("io/flush.rs", "total"),
+    ("io/flush.rs", "closing"),
+    ("io/flush.rs", "gave_up"),
+    ("io/flush.rs", "write_stopped"),
+    ("io/flush.rs", "slow"),
+    ("io/flush.rs", "0"),
+    ("io/pipeline.rs", "state"),
+    ("io/pipeline.rs", "state_consumer"),
+    ("io/pipeline.rs", "failed"),
+    ("io/writeback/linux.rs", "late"),
+    ("mux/driver.rs", "abandoned"),
+    ("mux/driver.rs", "complete"),
+    // Names the reason when a read of stdin has ended.
+    ("mux/stdio.rs", "s"),
 ];
 
-// Files of the modules declared `#[cfg(test)] mod name;` anywhere under `src/`.
 fn module(line: &str) -> Option<&str> {
+    let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
     line.strip_prefix("mod ").and_then(|m| m.strip_suffix(';'))
 }
 
+// Files of the modules declared `#[cfg(test)] mod name;` anywhere under `src/`, and of those that
+// such a file declares, which comes after its parent in `files`.
 fn test_only_modules(files: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
     for path in files {
         let stem = path.file_stem().unwrap().to_string_lossy();
         let dir = path.parent().unwrap();
@@ -216,7 +245,11 @@ fn test_only_modules(files: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
         };
         let text = std::fs::read_to_string(path).unwrap();
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let test_only = out.contains(path);
         for (i, line) in lines.iter().enumerate() {
+            if let Some(name) = module(line).filter(|_| test_only) {
+                out.push(base.join(format!("{name}.rs")));
+            }
             if *line != "#[cfg(test)]" {
                 continue;
             }
@@ -515,7 +548,7 @@ fn multipass_stop_between_passes() {
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("d.iso");
     let mut reader = Script::new(CAP, 64..72);
-    reader.sense_key = libfreemkv::scsi::SENSE_KEY_RECOVERED_ERROR;
+    reader.sense_key = freemkv_engine::scsi::SENSE_KEY_RECOVERED_ERROR;
     let (op, after, late) = (Halt::new(), reader.after.clone(), reader.late.clone());
     let hook_op = op.clone();
     reader.hook = Box::new(move |lba, count| {
@@ -577,7 +610,7 @@ fn patch_stop_during_the_error_pause() {
     let iso = dir.path().join("d.iso");
     swept_with_damage(&iso);
     let mut reader = Script::new(256, 0..256);
-    reader.sense_key = libfreemkv::scsi::SENSE_KEY_MEDIUM_ERROR;
+    reader.sense_key = freemkv_engine::scsi::SENSE_KEY_MEDIUM_ERROR;
     // A damaged drive answers slowly: without a Stop this pass grinds for many seconds.
     reader.hook = Box::new(|_, _| std::thread::sleep(Duration::from_millis(20)));
     let op = Halt::new();
@@ -601,8 +634,8 @@ fn patch_latch_is_exempt() {
     let mut reader = Script::new(256, 0..256);
     let op = Halt::new();
     let raise = op.clone();
-    let stop = move |e: &libfreemkv::Event<'_>| {
-        if let libfreemkv::Event::Pass(_) = e {
+    let stop = move |e: &freemkv_engine::event::Event<'_>| {
+        if let freemkv_engine::event::Event::Pass(_) = e {
             raise.cancel();
         }
     };

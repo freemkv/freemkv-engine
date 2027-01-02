@@ -3,9 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use libfreemkv::disc::bytes_bad_in_title;
-use libfreemkv::error::{Error, Result};
-use libfreemkv::io::pipeline::{Flow, Pipeline, Sink};
+use crate::disc::bytes_bad_in_title;
+use crate::error::{Error, Result};
+use crate::io::pipeline::{Flow, Pipeline, Sink};
 
 use super::super::mapfile::{self, MapStats, Mapfile, SectorStatus, range_bytes};
 use super::super::section_recover::RecoverySink;
@@ -20,7 +20,7 @@ pub(super) struct PatchRecoverySink<'a> {
     /// when there is one (see `recover_section`). Without it this send had no way
     /// to observe a Stop at all: `WRITE_THROUGH_DEPTH` is 1, so a consumer
     /// stalled inside its write parks the producer in `send` indefinitely.
-    pub(super) halt: &'a libfreemkv::halt::Halt,
+    pub(super) halt: &'a crate::halt::Halt,
     /// Buffers the consumer handed back, so a span's copy reuses one.
     pub(super) pool: &'a super::super::BufPool,
     /// A Stop dropped an item: what follows is dropped too, or a span could go without its count.
@@ -92,7 +92,7 @@ pub(in crate::recovery) struct SharedPatchState {
     pub bad_bytes_in_title: u64,
     /// The rendered drilldown — located ranges, section count, "+N more" tail,
     /// at-risk movie time — computed over the COMPLETE damage set.
-    pub located: libfreemkv::progress::LocatedProgress,
+    pub located: crate::progress::LocatedProgress,
     /// Damage bytes inside the map's own scope (all of it for a map without one). A run with a
     /// narrower scope takes its `skipped` bytes off.
     pub damage_in_scope: u64,
@@ -101,14 +101,14 @@ pub(in crate::recovery) struct SharedPatchState {
 impl SharedPatchState {
     /// `title` is the main feature (`patch_titled`'s `main_title`, else title 0); `None` on a disc
     /// with no titles, where there is nothing to locate damage against.
-    pub(super) fn from_map(map: &Mapfile, title: Option<&libfreemkv::DiscTitle>) -> Self {
+    pub(super) fn from_map(map: &Mapfile, title: Option<&crate::DiscTitle>) -> Self {
         Self::scoped(map, title, map.scope())
     }
 
     // `from_map` listing only the damage inside `scope`.
     fn scoped(
         map: &Mapfile,
-        title: Option<&libfreemkv::DiscTitle>,
+        title: Option<&crate::DiscTitle>,
         scope: Option<&[(u64, u64)]>,
     ) -> Self {
         let bad_ranges = map.ranges_with(&mapfile::damage_sector_statuses());
@@ -128,7 +128,7 @@ impl SharedPatchState {
 
 // Bytes of `bad` in `title`. One with no extents (a failed clip mapping) cannot place them: all
 // of them may be its own, up to its size when that is known.
-pub(super) fn bad_in_title(title: &libfreemkv::DiscTitle, bad: &[(u64, u64)]) -> u64 {
+pub(super) fn bad_in_title(title: &crate::DiscTitle, bad: &[(u64, u64)]) -> u64 {
     if !title.extents.is_empty() {
         return bytes_bad_in_title(title, bad);
     }
@@ -142,17 +142,17 @@ pub(super) fn bad_in_title(title: &libfreemkv::DiscTitle, bad: &[(u64, u64)]) ->
 // The damage in `title` and its drilldown. `scope` limits the ranges listed to the pass's own;
 // the bytes and time at risk stay the title's, wherever its extents lie.
 pub(in crate::recovery) fn title_damage(
-    title: Option<&libfreemkv::DiscTitle>,
+    title: Option<&crate::DiscTitle>,
     bad: &[(u64, u64)],
     scope: Option<&[(u64, u64)]>,
-) -> (u64, libfreemkv::progress::LocatedProgress) {
+) -> (u64, crate::progress::LocatedProgress) {
     let Some(t) = title else {
         return Default::default();
     };
     let inside = scope.map(|s| mapfile::intersect(bad, s));
     let listed = inside.as_deref().unwrap_or(bad);
     let bytes = bad_in_title(t, if t.extents.is_empty() { listed } else { bad });
-    let mut located = libfreemkv::disc::locate_ranges(listed, t);
+    let mut located = crate::disc::locate_ranges(listed, t);
     located.main_at_risk_ms = crate::multipass::lost_ms_in_title(t, bytes);
     (bytes, located)
 }
@@ -194,7 +194,7 @@ pub(in crate::recovery) struct PatchSummary {
 
 // Consumer-side of the patch pipeline. Owns the ISO writeback file and the mapfile, and
 // publishes the snapshot the producer's progress reports read (see `SharedPatchState`).
-pub(in crate::recovery) struct PatchSink<F: ImageFile = libfreemkv::io::WritebackFile> {
+pub(in crate::recovery) struct PatchSink<F: ImageFile = crate::io::WritebackFile> {
     pub(super) out: ImageOut<F>,
     /// Snapshot the producer reads, at most `REPUBLISH_CADENCE` behind the records applied.
     /// `Mutex` rather than separate atomics because the producer wants stats + drilldown as
@@ -203,7 +203,7 @@ pub(in crate::recovery) struct PatchSink<F: ImageFile = libfreemkv::io::Writebac
     /// Main feature, so the snapshot's drilldown can be derived here from the
     /// complete damage set rather than from a capped copy on the reader's side.
     /// Cloned once at construction; `patch` never mutates `disc.titles`.
-    title: Option<libfreemkv::DiscTitle>,
+    title: Option<crate::DiscTitle>,
     /// Last time the shared snapshot was republished. `from_map` walks the
     /// whole damage set every call, so the per-record path throttles to a time
     /// cadence (`REPUBLISH_CADENCE`); the final close always forces a publish.
@@ -218,16 +218,16 @@ pub(in crate::recovery) struct PatchSink<F: ImageFile = libfreemkv::io::Writebac
 const REPUBLISH_CADENCE: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl PatchSink {
-    // Opens `path` as a [`libfreemkv::io::WritebackFile`] and pairs it with
+    // Opens `path` as a [`crate::io::WritebackFile`] and pairs it with
     // `map` for the consumer. The producer holds onto the returned
     // `Arc<Mutex<SharedPatchState>>` to poll mapfile state concurrently.
     pub(in crate::recovery) fn new(
         path: &std::path::Path,
         map: Mapfile,
         must_sync: bool,
-        title: Option<libfreemkv::DiscTitle>,
+        title: Option<crate::DiscTitle>,
     ) -> Result<(Self, Arc<Mutex<SharedPatchState>>)> {
-        let file = libfreemkv::io::WritebackFile::open(path)?;
+        let file = crate::io::WritebackFile::open(path)?;
         Ok(PatchSink::over(file, map, must_sync, title))
     }
 }
@@ -238,7 +238,7 @@ impl<F: ImageFile> PatchSink<F> {
         file: F,
         map: Mapfile,
         must_sync: bool,
-        title: Option<libfreemkv::DiscTitle>,
+        title: Option<crate::DiscTitle>,
     ) -> (Self, Arc<Mutex<SharedPatchState>>) {
         let shared = Arc::new(Mutex::new(SharedPatchState::from_map(&map, title.as_ref())));
         let shared_clone = shared.clone();

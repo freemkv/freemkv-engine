@@ -7,8 +7,8 @@
 //! producer is `sweep_pass.rs`, beside `errors.rs`, `image_file.rs`, `pipeline.rs`, `scope.rs`.
 
 use crate::engine_halt::EngineHalt;
-use libfreemkv::error::{Error, Result};
-use libfreemkv::sector::SectorSource;
+use crate::error::{Error, Result};
+use crate::sector::SectorSource;
 
 use errors::classify_pass_abort;
 pub(crate) use errors::{is_damage_candidate, is_key_stop, is_read_fault};
@@ -48,7 +48,7 @@ mod pass_abort_tests;
 /// One of the other raw/decrypt mode is overwritten; one known to be another disc's is refused
 /// (E6011). Progress names `main_title` (an index into `disc.titles`; `None`: 0) as the main one.
 pub(crate) fn copy_titled(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &std::path::Path,
     opts: &CopyOptions,
@@ -62,7 +62,7 @@ pub(crate) fn copy_titled(
     crate::resolve::ensure_decryptable_with(disc, !opts.decrypt, opts.keys.as_ref())?;
     // AACS BD Pre-recorded 0.953 §3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV
     // stream file". One the drive's bus map could not locate would land here still encrypted.
-    libfreemkv::sector::bus_removal::ensure_image_debussable(reader)?;
+    crate::sector::bus_removal::ensure_image_debussable(reader)?;
     // A zero-capacity disc (READ CAPACITY failed during scan, swallowed to 0) drives
     // every resume/complete decision below off `capacity_bytes == 0` and writes a
     // 0-byte ISO reported as done. Reject it here, before dispatch, as `Error::EmptyImage`.
@@ -236,12 +236,12 @@ mod mapfile_creator_tests;
 pub(crate) fn sweep_batch_sectors(
     requested: Option<u16>,
     skip_on_error: bool,
-    format: libfreemkv::DiscFormat,
+    format: crate::DiscFormat,
 ) -> u16 {
     match requested {
         Some(b) => b.max(1),
         None if skip_on_error => format.ecc_block_sectors(),
-        None => DEFAULT_BATCH_SECTORS_OPTICAL,
+        None => crate::disc::DEFAULT_BATCH_SECTORS_OPTICAL,
     }
 }
 
@@ -271,7 +271,7 @@ fn without_a_pass(
 }
 
 fn patch_internal(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &std::path::Path,
     opts: &CopyOptions,
@@ -319,7 +319,7 @@ thread_local! {
 // A sweep under `halt`, reporting `main_title` (an index into
 // `disc.titles`; `None`: title 0) as the main title in its progress.
 pub(crate) fn sweep_titled(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     reader: &mut dyn SectorSource,
     path: &std::path::Path,
     opts: &SweepOptions,
@@ -335,11 +335,11 @@ pub(crate) fn sweep_titled(
 pub struct CopyOptions<'a> {
     pub decrypt: bool,
     pub multipass: bool,
-    pub progress: Option<&'a dyn libfreemkv::Events>,
+    pub progress: Option<&'a dyn crate::Events>,
     /// The rip's up-front key set (KU §3.2): a decrypting pass reads through its whole-disc
     /// reader and gates on it, with no lookup. `None` holds no key: a decrypting pass over an
     /// AACS disc refuses (E7022) whatever keys the disc banked (KU-X1).
-    pub keys: Option<libfreemkv::keys::KeyRing>,
+    pub keys: Option<crate::keys::KeyRing>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -408,38 +408,38 @@ pub struct SweepOptions<'a> {
     pub resume: bool,
     pub batch_sectors: Option<u16>,
     pub skip_on_error: bool,
-    pub progress: Option<&'a dyn libfreemkv::Events>,
+    pub progress: Option<&'a dyn crate::Events>,
     /// The rip's up-front key set (KU §3.2): a decrypting pass reads through its whole-disc
     /// reader and gates on it, with no lookup. `None` holds no key: a decrypting pass over an
     /// AACS disc refuses (E7022) whatever keys the disc banked (KU-X1).
-    pub keys: Option<libfreemkv::keys::KeyRing>,
+    pub keys: Option<crate::keys::KeyRing>,
 }
 
 /// Options for a patch pass (Pass N retry pass over bad ranges).
 #[derive(Default)]
 pub struct PatchOptions<'a> {
     pub decrypt: bool,
-    /// Labels the reported [`PassKind`](libfreemkv::progress::PassKind) only
+    /// Labels the reported [`PassKind`](crate::progress::PassKind) only
     /// (1 → Scrape, >1 → Trim). It does NOT size any read: the handler chain
     /// owns read sizing and bisection.
     pub block_sectors: Option<u16>,
-    /// Labels the reported [`PassKind`](libfreemkv::progress::PassKind) only.
+    /// Labels the reported [`PassKind`](crate::progress::PassKind) only.
     /// It does NOT order the walk: `PatchCtx::run` sorts the bad ranges by
     /// (size desc, pos asc), a total order over disjoint runs, so any
     /// pre-ordering is unobservable.
     pub reverse: bool,
-    pub progress: Option<&'a dyn libfreemkv::Events>,
+    pub progress: Option<&'a dyn crate::Events>,
     /// The rip's up-front key set (KU §3.2): a decrypting pass reads through its whole-disc
     /// reader and gates on it, with no lookup. `None` holds no key: a decrypting pass over an
     /// AACS disc refuses (E7022) whatever keys the disc banked (KU-X1).
-    pub keys: Option<libfreemkv::keys::KeyRing>,
+    pub keys: Option<crate::keys::KeyRing>,
 }
 impl<'a> PatchOptions<'a> {
     /// THE tuning preset for a Pass-N patch pass, shared by every caller (`patch_internal`,
     /// `multipass_rip`'s patch loop and the staged pass in `plan.rs`) so they can't drift
     /// apart on a future tuning change. None of its values sizes a read or ends a pass: see
     /// each field.
-    pub fn for_patch_pass(decrypt: bool, progress: Option<&'a dyn libfreemkv::Events>) -> Self {
+    pub fn for_patch_pass(decrypt: bool, progress: Option<&'a dyn crate::Events>) -> Self {
         PatchOptions {
             decrypt,
             block_sectors: Some(32),
@@ -486,8 +486,6 @@ pub(crate) fn sleep_secs_or_halt(secs: u64, halt: &EngineHalt<'_>) -> bool {
     halt.wait(std::time::Duration::from_secs(secs))
 }
 
-const DEFAULT_BATCH_SECTORS_OPTICAL: u16 = 60;
-
 mod errors;
 mod image_file;
 #[cfg(test)]
@@ -516,10 +514,10 @@ pub use patch::bytes_bad_in_title_from_mapfile;
 /// this is a point-in-time snapshot, not a progress tick.
 pub fn progress_snapshot_from_mapfile(
     mapfile_path: &std::path::Path,
-    title: Option<&libfreemkv::DiscTitle>,
-    kind: libfreemkv::progress::PassKind,
+    title: Option<&crate::DiscTitle>,
+    kind: crate::progress::PassKind,
     bytes_total_disc: u64,
-) -> Option<libfreemkv::progress::PassProgress> {
+) -> Option<crate::progress::PassProgress> {
     // `None` means "no card to paint" and makes no cleanliness claim, so absent and corrupt may
     // both yield it; `load_if_present` logs the corrupt one.
     let map = mapfile::load_if_present(mapfile_path).ok().flatten()?;

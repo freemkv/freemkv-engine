@@ -1,7 +1,12 @@
 //! KU-E1 image front-door tests (KU §3.2, §4.2, §12): `open_image_with`, the no-rescan image
 //! mux (J14), one resolution per rip, and the E7034 rule (J11, J12).
 
+use crate::error::{
+    E_AACS_VID_NEEDS_DISC, E_DECRYPT_FAILED, E_FMTS_KEY_MISSING, E_KEY_SERVICE_UNAVAILABLE,
+    E_KEYDB_INVALID, E_NO_DISC_KEY,
+};
 use crate::image::{ImageSource, OpenImageOptions, open_image_with};
+use crate::keys::{AcquireOptions, ForensicState, KeyRing, KeyScope};
 use crate::recovery::mapfile::vid_fingerprint;
 use crate::remux::{MuxPlan, remux_iso_sources};
 use crate::test_fixtures::{
@@ -9,13 +14,8 @@ use crate::test_fixtures::{
     bd_image_sized, clear_folder, factory, fmts_factory, fmts_image, fmts_image_with,
     late_fmts_image, resolve,
 };
+use crate::{Disc, Error, SectorSource};
 use crate::{Mapfile, NoopSink, OpenedImage, RipOutcome, mapfile_path_for, mux_image_titles};
-use libfreemkv::error::{
-    E_AACS_VID_NEEDS_DISC, E_DECRYPT_FAILED, E_FMTS_KEY_MISSING, E_KEY_SERVICE_UNAVAILABLE,
-    E_KEYDB_INVALID, E_NO_DISC_KEY,
-};
-use libfreemkv::keys::{AcquireOptions, ForensicState, KeyRing, KeyScope};
-use libfreemkv::{Disc, Error, SectorSource};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -154,7 +154,7 @@ impl Image {
 
     /// Unit `u` of title 1's clip at `clip`, read from the image with `keys`.
     fn unit(&self, keys: &KeyRing, clip: u32, u: u32) -> Vec<u8> {
-        let raw = libfreemkv::FileSectorSource::open(&self.iso).unwrap();
+        let raw = crate::FileSectorSource::open(&self.iso).unwrap();
         let mut reader = keys.title_reader(&self.fx.disc, 1, raw).unwrap();
         reader.set_unit_base(clip);
         let mut buf = vec![0u8; 3 * 2048];
@@ -276,7 +276,7 @@ fn a_known_set_without_a_scope_opens_for_its_own_titles() {
 }
 
 // The drive could not read any anchor of forensic index 1: the set of `scope` is Pending.
-fn pending_ring(fx: &Fx, scope: KeyScope, sources: &libfreemkv::KeySourceFactory) -> KeyRing {
+fn pending_ring(fx: &Fx, scope: KeyScope, sources: &crate::KeySourceFactory) -> KeyRing {
     let (clip, _) = fx.img.files[1];
     let mut drive = Drive::new(&fx.img.image);
     drive.set(Damage::Range(clip, clip + 16 * 3));
@@ -338,7 +338,7 @@ fn a_pending_known_set_opens_only_outside_the_forensic_clip() {
         })
     };
     let opened = open(Some(titles(&[0]))).expect("title 0 reads no forensic clip");
-    let raw = libfreemkv::FileSectorSource::open(&d.iso).unwrap();
+    let raw = crate::FileSectorSource::open(&d.iso).unwrap();
     assert!(opened.keys.title_reader(&opened.disc, 0, raw).is_ok());
     open(Some(KeyScope::None)).expect("a raw mux needs no key");
     for scope in [Some(titles(&[1])), None] {
@@ -450,9 +450,9 @@ fn open_image_resolves_once_and_hands_the_set_to_every_title() {
     d.mux_all(&opened, &[0, 1, 2]);
     assert_eq!(calls.len(), 2, "0 after open");
 
-    let selection = libfreemkv::StreamSelection {
-        audio: libfreemkv::PidFilter::Only(vec![0x1100]),
-        subtitle: libfreemkv::PidFilter::Only(Vec::new()),
+    let selection = crate::StreamSelection {
+        audio: crate::PidFilter::Only(vec![0x1100]),
+        subtitle: crate::PidFilter::Only(Vec::new()),
     };
     let input = opened.input_options(3, selection.clone());
     assert!(input.keys.is_some(), "the set, not banked keys or a fetch");
@@ -525,7 +525,7 @@ fn the_front_doors_return_the_trace_on_a_refusal() {
 fn an_open_whose_halt_is_raised_is_halted() {
     let d = image(bd(&[K1]));
     let set = ring(&d.fx, titles(&[0]), &[K1]);
-    let halt = libfreemkv::Halt::new();
+    let halt = crate::Halt::new();
     halt.cancel();
     let calls = Calls::default();
     for prescanned in [false, true] {
@@ -599,7 +599,7 @@ fn resume_needing_the_vid_asks_once_then_needs_the_disc() {
 /// D8: an all-zero `vid` is no VID, and never hides the scanned disc's real one.
 #[test]
 fn vid_needed_only_when_no_vid_in_hand_and_disc_has_one() {
-    use libfreemkv::spec::keys::{KS_16_KVU, KS_29_VID_FROM_MEDIA};
+    use crate::spec::keys::{KS_16_KVU, KS_29_VID_FROM_MEDIA};
     assert!(KS_16_KVU.text.contains("Kvu = AES-G(Km, IDv)"));
     assert!(KS_29_VID_FROM_MEDIA.text.contains("from the media"));
     type Case<'a> = (&'a str, &'a [Answer], bool, [Option<Key>; 2], u16);
@@ -694,7 +694,7 @@ fn a_vid_given_with_a_covering_seed_reaches_the_top_up() {
             vid,
             ..Default::default()
         };
-        let (drive, ctx) = (&mut d.fx.source(), libfreemkv::Ctx::default());
+        let (drive, ctx) = (&mut d.fx.source(), crate::Ctx::default());
         KeyRing::acquire_for_disc(&d.fx.disc, drive, titles(&[0]), &sources, opts, &ctx)
             .unwrap()
             .keys
@@ -1004,7 +1004,7 @@ fn a_stopped_remux_asks_nothing_more_and_ends_halted() {
         let job = d.remux_job(Some(1));
         let stop = StopWhen(|| calls.len() >= asked);
         let err = remux_iso_sources(&job, sources, &stop, &crate::Halt::new()).unwrap_err();
-        assert!(libfreemkv::is_halt(&err), "after {asked}: {err}");
+        assert!(crate::is_halt(&err), "after {asked}: {err}");
         assert_eq!(calls.len(), asked);
         assert!(!job.target.exists());
     }
@@ -1019,8 +1019,8 @@ fn a_title_failing_before_output_keeps_the_existing_file() {
     let out = d.dir.path().join("t0.mkv");
     std::fs::write(&out, b"earlier rip").unwrap();
     // An audio PID the title lacks is refused before the output opens.
-    let selection = libfreemkv::StreamSelection {
-        audio: libfreemkv::PidFilter::Only(vec![0xFFFE]),
+    let selection = crate::StreamSelection {
+        audio: crate::PidFilter::Only(vec![0xFFFE]),
         ..Default::default()
     };
     let mut plan = MuxPlan::new(vec![0]);

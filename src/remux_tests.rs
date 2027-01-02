@@ -4,8 +4,8 @@ use crate::test_fixtures::{
     Answer, Calls, Fx, K1, K2, audio_title, bd_image, branch_titles, default_flags, disc_of,
     factory, resolve,
 };
+use crate::{Error, MuxOutcome, error};
 use crate::{NoopSink, SectorStatus};
-use libfreemkv::{Error, MuxOutcome, error};
 use std::sync::Mutex;
 
 // A one-title image (its clip encrypted with K1) opened with its keys, and its path.
@@ -17,7 +17,7 @@ fn opened_image(dir: &Path) -> (OpenedImage, PathBuf) {
     (opened, iso)
 }
 
-fn keys_of(fx: &Fx, titles: Vec<usize>, held: &[[u8; 16]]) -> libfreemkv::keys::KeyRing {
+fn keys_of(fx: &Fx, titles: Vec<usize>, held: &[[u8; 16]]) -> crate::keys::KeyRing {
     let keydb = [(Answer::Keydb, held)];
     resolve(fx, KeyScope::Titles(titles), &keydb, &Calls::default()).unwrap()
 }
@@ -63,7 +63,7 @@ fn mux_image(opened: &OpenedImage, out: &Path, sink: &dyn Sink) -> RipOutcome {
 
 // What a mux reports once its output, the file `file`, is open.
 fn report_open(dest: &str, file: Option<(u64, u64)>, sink: &dyn Sink) {
-    let title = &libfreemkv::DiscTitle::empty();
+    let title = &crate::DiscTitle::empty();
     sink.event(&Event::OutputOpened { dest, title, file });
 }
 
@@ -258,7 +258,7 @@ fn a_symlinked_destination_is_never_removed() {
     let r = mux_one(&out, &NoopSink, |dest, sink| {
         let mut f = std::fs::File::create(written_by(dest)).unwrap();
         f.write_all(b"half a title").unwrap();
-        let file = libfreemkv::io::artifact_lock::file_identity_of(&f).ok();
+        let file = crate::io::artifact_lock::file_identity_of(&f).ok();
         report_open(dest, file, sink);
         failed()
     });
@@ -271,7 +271,7 @@ fn a_symlinked_destination_is_never_removed() {
 fn land(
     job: &RemuxJob,
     idx: usize,
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     sink: &dyn Sink,
     mux: impl FnOnce(&str) -> io::Result<MuxOutcome>,
 ) -> io::Result<RemuxReport> {
@@ -323,7 +323,7 @@ pub(super) fn mkv(duration_secs: f64, last_cue_secs: Option<u64>, tracks: usize)
     info.extend(el(&[0x44, 0x89], &(duration_secs * 1000.0).to_be_bytes()));
     info.extend(el(&[0x4D, 0x80], b"freemkv 9.9.9 (gtest)"));
     info.extend(el(&[0x57, 0x41], b"freemkv 9.9.9 (gtest)"));
-    // TrackNumber is unique per Matroska; libfreemkv rejects a duplicate.
+    // TrackNumber is unique per Matroska; the reader rejects a duplicate.
     let entries: Vec<u8> = (0..tracks)
         .flat_map(|i| {
             let mut entry = el(&[0xD7], &[i as u8 + 1]);
@@ -343,10 +343,10 @@ pub(super) fn mkv(duration_secs: f64, last_cue_secs: Option<u64>, tracks: usize)
     out
 }
 
-pub(super) fn title(duration_secs: f64) -> libfreemkv::DiscTitle {
-    libfreemkv::DiscTitle {
+pub(super) fn title(duration_secs: f64) -> crate::DiscTitle {
+    crate::DiscTitle {
         duration_secs,
-        ..libfreemkv::DiscTitle::empty()
+        ..crate::DiscTitle::empty()
     }
 }
 
@@ -366,7 +366,7 @@ pub(super) fn outcome(completed: bool) -> MuxOutcome {
 #[derive(Default)]
 pub(super) struct Events(pub(super) Mutex<Vec<String>>);
 impl Sink for Events {
-    fn title_opened(&self, _title: &libfreemkv::DiscTitle) {
+    fn title_opened(&self, _title: &crate::DiscTitle) {
         self.0.lock().unwrap().push("title".into());
     }
 
@@ -469,10 +469,10 @@ fn verify_accepts_a_runtime_within_slack_and_rejects_a_short_one() {
 #[test]
 fn verify_runtime_slack_is_the_larger_of_ten_seconds_and_two_percent() {
     let check = |of: f64, last_cue_secs: Option<f64>, duration_secs: Option<f64>| {
-        let probe = libfreemkv::MkvProbe {
-            tracks: vec![libfreemkv::MkvProbeTrack {
+        let probe = crate::MkvProbe {
+            tracks: vec![crate::MkvProbeTrack {
                 number: 1,
-                kind: libfreemkv::MkvTrackKind::Video,
+                kind: crate::MkvTrackKind::Video,
                 codec_id: "V_MPEG4/ISO/AVC".into(),
                 language: "und".into(),
             }],
@@ -616,7 +616,7 @@ fn an_unknown_stream_language_is_its_code() {
     assert_eq!(e.to_string(), "E9083: Klingonish");
 }
 
-// A relative target named like a libfreemkv code reads as E9084, not that code.
+// A relative target named like an error code reads as E9084, not that code.
 #[test]
 fn an_existing_target_named_like_an_error_code_is_not_that_code() {
     let e = target_exists(Path::new("E7022 Movie.mkv"));
@@ -653,9 +653,9 @@ fn the_main_title_is_the_default_and_a_missing_title_is_range_error() {
 #[test]
 fn plan_selection_defaults_to_every_stream() {
     let mut plan = MuxPlan::new(vec![0, 3]);
-    let only = libfreemkv::StreamSelection {
-        audio: libfreemkv::PidFilter::Only(vec![4352]),
-        subtitle: libfreemkv::PidFilter::Only(vec![]),
+    let only = crate::StreamSelection {
+        audio: crate::PidFilter::Only(vec![4352]),
+        subtitle: crate::PidFilter::Only(vec![]),
     };
     plan.streams.push((3, only.clone()));
     assert!(plan.selection_for(0).is_all());
@@ -714,7 +714,7 @@ fn a_remux_whose_mux_does_not_complete_keeps_the_target_and_reports_its_error() 
         };
         let e = land(&job(target.clone(), true), 2, &title(600.0), &sink, mux).unwrap_err();
         match case {
-            "stopped" => assert!(libfreemkv::is_halt(&e), "{e}"),
+            "stopped" => assert!(crate::is_halt(&e), "{e}"),
             _ => assert_eq!(e.to_string(), shown, "{case}"),
         }
         assert_eq!(read(&target), b"old", "{case}");
@@ -726,7 +726,7 @@ fn a_remux_whose_mux_does_not_complete_keeps_the_target_and_reports_its_error() 
 }
 
 // A share that can neither hard-link nor rename without replacing. The refusal wraps the OS
-// error `errno`, as libfreemkv reports Linux's EINVAL from `RENAME_NOREPLACE`; everything else
+// error `errno`, as the publication reports Linux's EINVAL from `RENAME_NOREPLACE`; everything else
 // is the OS's.
 struct NoPublish(i32);
 impl RemuxIo for NoPublish {
@@ -1024,14 +1024,14 @@ fn an_unsupported_replacing_rename_keeps_nothing() {
 
 // The image `iso` as two aliased cuts, title 0 English and title 1 German (still muxing its
 // own clip, K2): both carry the segments the scan found for title 0.
-fn branch_disc(iso: &Path) -> libfreemkv::Disc {
-    let (mut disc, _) = libfreemkv::scan_iso(iso, Default::default()).unwrap();
+fn branch_disc(iso: &Path) -> crate::Disc {
+    let (mut disc, _) = crate::scan_iso(iso, Default::default()).unwrap();
     let shared = disc.titles[0].selection_evidence.segments.clone();
     assert!(!shared.is_empty(), "the scan describes title 0 by segments");
     for (title, language) in disc.titles.iter_mut().zip(["eng", "deu"]) {
         title.selection_evidence.segments = shared.clone();
         for stream in &mut title.streams {
-            if let libfreemkv::Stream::Audio(a) = stream {
+            if let crate::Stream::Audio(a) = stream {
                 a.language = language.into();
             }
         }
@@ -1125,7 +1125,7 @@ fn a_real_mux_reports_its_output_opening_to_the_watch() {
         ..Tap::over(&NoopSink)
     };
     assert!(watch.opened.get().is_none());
-    let selection = libfreemkv::StreamSelection::default();
+    let selection = crate::StreamSelection::default();
     let mux = mux_options(false);
     let r = mux_opened_title(&opened, &opened.keys, 0, selection, &dest, &mux, &sink);
     assert!(r.unwrap().completed);
@@ -1621,7 +1621,7 @@ fn a_target_that_appeared_during_the_lock_wait_is_refused_before_the_mux() {
     assert!(!muxed, "the title was muxed before the refusal");
     assert_eq!(read(&target), b"old");
     assert!(!partial_path(&target).exists());
-    assert!(!libfreemkv::io::artifact_lock::lock_path(&target).exists());
+    assert!(!crate::io::artifact_lock::lock_path(&target).exists());
 }
 
 // A Stop that lands once the last title's mux has opened its output: the real mux returns
@@ -1630,9 +1630,9 @@ fn a_target_that_appeared_during_the_lock_wait_is_refused_before_the_mux() {
 fn a_stop_during_the_last_title_is_halted_not_written() {
     // Raises the Stop as the output opens, then holds the mux until the watcher passed it on.
     struct StopOnOpen(Arc<AtomicBool>, Halt);
-    impl libfreemkv::Events for StopOnOpen {
-        fn event(&self, e: &libfreemkv::Event<'_>) {
-            if matches!(e, libfreemkv::Event::OutputOpened { .. }) {
+    impl crate::Events for StopOnOpen {
+        fn event(&self, e: &crate::event::Event<'_>) {
+            if matches!(e, crate::event::Event::OutputOpened { .. }) {
                 self.0.store(true, Ordering::SeqCst);
                 let t0 = Instant::now();
                 while !self.1.is_cancelled() && t0.elapsed() < Duration::from_secs(10) {
@@ -1654,18 +1654,17 @@ fn a_stop_during_the_last_title_is_halted_not_written() {
     let r = mux_one(&out, &Stoppable(stop.clone()), |dest, watch| {
         let mux_halt = Halt::new();
         let extra = Arc::new(StopOnOpen(stop.clone(), mux_halt.clone()));
-        let title = libfreemkv::ScannedTitle::of(&opened.disc, 0).unwrap();
-        let source = libfreemkv::Source::from_image(&iso, title);
+        let title = crate::ScannedTitle::of(&opened.disc, 0).unwrap();
+        let source = crate::Source::from_image(&iso, title);
         let opts = mux_options(false);
-        crate::mux::with_mux_watcher_for(
+        crate::rip_titles::with_mux_watcher_for(
             watch,
             dest,
             Some(mux_halt),
             false,
             Some(extra),
             |ctx| -> io::Result<MuxOutcome> {
-                let muxed =
-                    libfreemkv::mux_with_keys(source, Some(&opened.keys), dest, &opts, ctx)?;
+                let muxed = crate::mux_with_keys(source, Some(&opened.keys), dest, &opts, ctx)?;
                 assert!(muxed.output_opened && !muxed.completed, "{muxed:?}");
                 Ok(muxed)
             },
@@ -1715,8 +1714,8 @@ fn a_lossy_remux_is_announced_before_it_replaces_the_target() {
     }
 }
 
-// Primitives whose no-replace publication fails with libfreemkv's `Fault`.
-struct FaultyPublish(libfreemkv::io::publish::Fault);
+// Primitives whose no-replace publication fails with the publication's `Fault`.
+struct FaultyPublish(crate::io::publish::Fault);
 impl RemuxIo for FaultyPublish {
     fn publish(&self, _: &Path, _: &Path) -> io::Result<()> {
         Err(io::Error::other(self.0))
@@ -1726,7 +1725,7 @@ impl RemuxIo for FaultyPublish {
 // A publication that may have left a file at the target says so, naming it.
 #[test]
 fn a_publish_fault_names_what_it_may_have_left() {
-    use libfreemkv::io::publish::Fault;
+    use crate::io::publish::Fault;
     for (fault, says) in [
         (Fault::ClaimLeft, "empty file"),
         (Fault::SizeMismatch, "may already be there"),

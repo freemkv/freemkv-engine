@@ -5,13 +5,21 @@
 //! literal, when the 80 characters before it end with `->\s*(\w+::)*`, `\bstruct\s+`
 //! or `\benum\s+`, or its line is an impl header (`^\s*(pub(\(..\))?\s+)?impl\b`).
 //! Every other match fails: a struct literal (build one with
-//! `libfreemkv::test_util::aacs_state()`) and, deliberately, a destructuring pattern
+//! `freemkv_engine::test_util::aacs_state()`) and, deliberately, a destructuring pattern
 //! (a `let` or `Some(..)` that names the type with braces). Reading the key state field
-//! by field outside libfreemkv is the coupling KU-X2 removes with those fields.
+//! by field is the coupling KU-X2 removes with those fields. [`DISC_CODE`] is exempt.
 
 mod common;
 
 use std::path::Path;
+
+/// The scan, which finds this state, its tests, and the fixture that all others use.
+const DISC_CODE: &[&str] = &[
+    "src/disc/",
+    "src/mux/driver_tests.rs",
+    "src/session_tests.rs",
+    "src/test_util.rs",
+];
 
 /// Characters before a match that decide whether it is a signature (§2.2).
 const LOOKBEHIND: usize = 80;
@@ -105,8 +113,8 @@ fn literal_lines(src: &str) -> Vec<usize> {
     hits
 }
 
-/// Guard: no `AacsState` struct literal anywhere in this crate's `src/` or `tests/`.
-/// Build one with `libfreemkv::test_util::aacs_state()` (KU design §2.2, KU-P1).
+/// Guard: no `AacsState` struct literal in this crate's `src/` or `tests/` but [`DISC_CODE`].
+/// Build one with `freemkv_engine::test_util::aacs_state()` (KU design §2.2, KU-P1).
 #[test]
 fn no_aacs_state_struct_literals_outside_test_util() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -121,17 +129,19 @@ fn no_aacs_state_struct_literals_outside_test_util() {
     );
     let mut hits = Vec::new();
     for f in &files {
+        let rel = f.strip_prefix(root).unwrap().to_string_lossy();
+        let rel = rel.replace('\\', "/");
+        if DISC_CODE.iter().any(|p| rel.starts_with(p)) {
+            continue;
+        }
         let src = std::fs::read_to_string(f).expect("read source");
         for line in literal_lines(&src) {
-            hits.push(format!(
-                "{}:{line}",
-                f.strip_prefix(root).unwrap().display()
-            ));
+            hits.push(format!("{rel}:{line}"));
         }
     }
     assert!(
         hits.is_empty(),
-        "AacsState struct literals (use libfreemkv::test_util::aacs_state()):\n{}",
+        "AacsState struct literals (use freemkv_engine::test_util::aacs_state()):\n{}",
         hits.join("\n")
     );
 }
@@ -144,18 +154,20 @@ fn the_guard_skips_signatures_and_catches_literals() {
     // Return-type shapes as the §2.2 proof listed them from engine and freemkv test helpers.
     let signatures = [
         format!("fn aacs_with(unit_keys: Vec<(u32, [u8; 16])>) -> {ty} {{"),
-        format!("    fn aacs(origin: libfreemkv::KeyOrigin) -> libfreemkv::{ty} {{"),
-        format!("    fn resolved_aacs() -> libfreemkv::{ty} {{"),
+        format!("    fn aacs(origin: freemkv_engine::KeyOrigin) -> freemkv_engine::{ty} {{"),
+        format!("    fn resolved_aacs() -> freemkv_engine::{ty} {{"),
         format!(
             "    fn aacs_with(\n        unit_keys: Vec<(u32, [u8; 16])>,\n        \
-             volume_id: [u8; 16],\n    ) -> libfreemkv::disc::{ty} {{"
+             volume_id: [u8; 16],\n    ) -> freemkv_engine::disc::{ty} {{"
         ),
-        format!("    pub(super) fn aacs(unit_keys: Vec<(u32, [u8; 16])>) -> libfreemkv::{ty} {{"),
+        format!(
+            "    pub(super) fn aacs(unit_keys: Vec<(u32, [u8; 16])>) -> freemkv_engine::{ty} {{"
+        ),
         format!("    fn aacs_with_secrets(disc_hash: &str) -> {ty} {{"),
         // Definition and impl headers; another type whose name ends in the type's.
         format!("pub struct {ty} {{"),
         format!("impl Default for {ty} {{"),
-        format!("    impl<T> From<T> for libfreemkv::{ty} {{"),
+        format!("    impl<T> From<T> for freemkv_engine::{ty} {{"),
         format!("impl Default for\n    {ty} {{"),
         format!("struct My{ty} {{ }}\nlet m = My{ty} {{ }};"),
     ];
@@ -167,13 +179,13 @@ fn the_guard_skips_signatures_and_catches_literals() {
     let literals = [
         format!("let a = {ty} {{ version: 1, .. }};"),
         format!("let simple = {ty} {{ version: 1, .. }};"),
-        format!("let implied = libfreemkv::{ty} {{ version: 1, .. }};"),
+        format!("let implied = freemkv_engine::{ty} {{ version: 1, .. }};"),
         format!("fn build_impl() {{ let a = {ty} {{ version: 1, .. }}; }}"),
         format!("let destruct = {ty} {{ version: 1, .. }};"),
         format!("let {ty} {{ volume_id, .. }} = state;"),
         format!("if let Some({ty} {{ unit_keys, .. }}) = disc.aacs {{}}"),
-        format!("aacs: Some(libfreemkv::{ty} {{\n    version: 1,"),
-        format!("    libfreemkv::disc::{ty} {{\n        version: 2,"),
+        format!("aacs: Some(freemkv_engine::{ty} {{\n    version: 1,"),
+        format!("    freemkv_engine::disc::{ty} {{\n        version: 2,"),
     ];
     for s in &literals {
         assert_eq!(literal_lines(s).len(), 1, "literal missed: {s}");

@@ -3,16 +3,16 @@
 //!
 //! `FakeIo` scales time: a production 60 s stall window is 1 s here, so a 200 ms sleep
 //! overshoot between two progress steps stays inside it. Its
-//! `sync` keeps libfreemkv's `durable_sync_file` contract (LP19): it reports each piece,
+//! `sync` keeps the `durable_sync_file` contract (LP19): it reports each piece,
 //! fails `SyncTimeout` only after its window with no piece, and ends `Halted` on a cancel.
 
 use super::tests::{job, mkv, outcome, title, writes};
 use super::*;
+use crate::halt::Liveness as Counter;
 use crate::image::open_image_with;
+use crate::io::artifact_lock::lock_path as sidecar_for;
 use crate::sink::Progress;
 use crate::test_fixtures::{Answer, Calls, Fx, K1, K2, StopWhen, bd_image, factory};
-use libfreemkv::halt::Liveness as Counter;
-use libfreemkv::io::artifact_lock::lock_path as sidecar_for;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -156,7 +156,7 @@ impl FakeIo {
                 while t0.elapsed() < STOP_LATENCY {
                     if halt.is_cancelled() {
                         self.dir_halted.store(true, Ordering::SeqCst);
-                        return Err(libfreemkv::Error::Halted.into());
+                        return Err(crate::Error::Halted.into());
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -198,10 +198,10 @@ impl RemuxIo for FakeIo {
             let stalled = self.sync.stall_at.is_some_and(|k| i >= k);
             while stalled || start.elapsed() < self.sync.gap {
                 if halt.is_cancelled() {
-                    return Err(libfreemkv::Error::Halted.into());
+                    return Err(crate::Error::Halted.into());
                 }
                 if timer.poll(&p) == Stall::Expired {
-                    return Err(libfreemkv::Error::SyncTimeout.into());
+                    return Err(crate::Error::SyncTimeout.into());
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -370,7 +370,7 @@ impl Movie {
         sink: &dyn Sink,
         op: &Halt,
         rio: &dyn RemuxIo,
-        mux: impl FnOnce(&str) -> io::Result<libfreemkv::MuxOutcome>,
+        mux: impl FnOnce(&str) -> io::Result<crate::MuxOutcome>,
     ) -> io::Result<RemuxReport> {
         let halt = EngineHalt::new(op, None).with_sink(sink);
         let job = job(self.target.clone(), true);
@@ -423,7 +423,7 @@ impl Movie {
     #[track_caller]
     fn stopped(&self, result: io::Result<RemuxReport>, case: &str) {
         let e = result.unwrap_err();
-        assert!(libfreemkv::is_halt(&e), "{case}: {e}");
+        assert!(crate::is_halt(&e), "{case}: {e}");
         self.untouched(case);
     }
 
@@ -437,7 +437,7 @@ impl Movie {
 }
 
 /// The keys of [`Movie::job_of_image`]'s image.
-fn online() -> libfreemkv::KeySourceFactory {
+fn online() -> crate::KeySourceFactory {
     factory(&[(Answer::Online, &[K1, K2])], &Calls::default())
 }
 
@@ -515,7 +515,7 @@ fn remux_lock_wait_times_out_on_a_frozen_holder() {
     assert!(!muxed.load(Ordering::SeqCst));
     assert!(!partial_path(&movie.target).exists());
     drop(held);
-    movie.failed(result, libfreemkv::error::E_TIMED_OUT);
+    movie.failed(result, crate::error::E_TIMED_OUT);
 }
 
 // ET11 `artifact_lock_survives_real_mapfile_flush` — §2.5: "A lock on the mapfile would pin
@@ -872,7 +872,7 @@ fn remux_durable_sync_is_stall_based_and_stoppable() {
     let t0 = Instant::now();
     let result = movie.land(&sink, &Halt::new(), &stalls);
     assert!(t0.elapsed() < WINDOW + STALL_SLACK);
-    movie.failed(result, libfreemkv::error::E_SYNC_TIMEOUT);
+    movie.failed(result, crate::error::E_SYNC_TIMEOUT);
 
     let op = Halt::new();
     let mut stopped = FakeIo::syncing(4, Duration::from_secs(30));
@@ -919,7 +919,7 @@ fn remux_sync_stall_goes_silent_then_fails() {
     let sync = w.of("sync");
     let (done, total, _) = *sync.last().unwrap();
     assert!(done < total && sync.len() <= 5, "progress after the stall");
-    movie.failed(result, libfreemkv::error::E_SYNC_TIMEOUT);
+    movie.failed(result, crate::error::E_SYNC_TIMEOUT);
 }
 
 // ET21 `remux_verify_emits_activity_while_healthy` — §4.5: "a counting reader that adds
@@ -952,7 +952,7 @@ fn remux_verify_stall_goes_silent_then_fails() {
     assert!(t0.elapsed() < WINDOW + STALL_SLACK);
     let verify = w.of("verify");
     assert!(verify.iter().all(|v| v.0 <= 32), "progress after the block");
-    movie.failed(result, libfreemkv::error::E_TIMED_OUT);
+    movie.failed(result, crate::error::E_TIMED_OUT);
 }
 
 // §4.5 on the real path: remux's explicit sync "calls `durable_sync_file` directly with a

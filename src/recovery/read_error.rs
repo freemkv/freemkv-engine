@@ -5,11 +5,11 @@
 //! zone, retry budgets), and returns a `ReadAction` the caller dispatches on. Pass N does not
 //! route here.
 
-use libfreemkv::error::Error;
-use libfreemkv::scsi;
-use libfreemkv::scsi::SenseFamily;
+use crate::error::Error;
+use crate::scsi;
+use crate::scsi::SenseFamily;
 
-/// The disc left the drive: NOT READY / MEDIUM NOT PRESENT, 02/3A (libfreemkv reads it as an
+/// The disc left the drive: NOT READY / MEDIUM NOT PRESENT, 02/3A (it reads as an
 /// absent disc too, `scsi::not_ready_presence`).
 pub(crate) fn medium_absent(err: &Error) -> bool {
     err.scsi_sense()

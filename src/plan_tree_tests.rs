@@ -23,7 +23,7 @@ fn an_extraction_reports_its_progress() {
 }
 
 // ── Minimal in-memory UDF fixture: one root dir, one file, modeled on
-// libfreemkv's own `disc/extract.rs` fixture (same ECMA-167 byte layout).
+// the fixture of `disc/extract_tests.rs` (same ECMA-167 byte layout).
 // Duplicated here because those fixture types are private to that crate.
 
 const PART_START: u32 = 2000;
@@ -49,14 +49,14 @@ impl MemDisc {
         }
     }
 }
-impl libfreemkv::SectorSource for MemDisc {
+impl crate::SectorSource for MemDisc {
     fn read_sectors(
         &mut self,
         lba: u32,
         count: u16,
         buf: &mut [u8],
         _recovery: bool,
-    ) -> libfreemkv::Result<usize> {
+    ) -> crate::Result<usize> {
         let need = count as usize * SECTOR;
         for i in 0..count as u32 {
             let off = i as usize * SECTOR;
@@ -117,10 +117,10 @@ fn push_fid(buf: &mut Vec<u8>, name: &str, icb_lba: u32, is_dir: bool, is_parent
 
 /// Build a one-file synthetic UDF disc: root dir (icb=10, data=11)
 /// containing a single file `HELLO.TXT` (icb=30, data=31).
-fn synthetic_disc_with_one_file(contents: &[u8]) -> (libfreemkv::Disc, MemDisc) {
+fn synthetic_disc_with_one_file(contents: &[u8]) -> (crate::Disc, MemDisc) {
     let mut m = MemDisc::new();
 
-    // ECMA-167 skeleton, byte-for-byte what libfreemkv's own extract.rs
+    // ECMA-167 skeleton, byte-for-byte what the tests of extract.rs
     // test fixture lays down.
     let mut avdp = [0u8; SECTOR];
     avdp[0..2].copy_from_slice(&2u16.to_le_bytes());
@@ -152,9 +152,9 @@ fn synthetic_disc_with_one_file(contents: &[u8]) -> (libfreemkv::Disc, MemDisc) 
     m.put(PART_START + 30, build_file_icb(contents.len() as u32, 31));
     m.put_bytes(PART_START + 31, contents);
 
-    let disc = libfreemkv::Disc {
+    let disc = crate::Disc {
         volume_id: "TESTDISC".into(),
-        format: libfreemkv::DiscFormat::BluRay,
+        format: crate::DiscFormat::BluRay,
         ..crate::test_fixtures::blank_disc(4096)
     };
     (disc, m)
@@ -190,7 +190,7 @@ fn force_extracts_into_a_non_empty_destination() {
     let (disc, mut reader) = synthetic_disc_with_one_file(&contents);
     let err = run_tree(&disc, &mut reader, &out_dir, (false, None), &NoopSink)
         .expect_err("a non-empty destination without force");
-    assert!(matches!(err, libfreemkv::Error::DirNotEmpty), "{err:?}");
+    assert!(matches!(err, crate::Error::DirNotEmpty), "{err:?}");
     let (disc, mut reader) = synthetic_disc_with_one_file(&contents);
     run_tree(&disc, &mut reader, &out_dir, (true, None), &NoopSink).expect("forced");
     assert_eq!(std::fs::read(out_dir.join("HELLO.TXT")).unwrap(), contents);
@@ -204,7 +204,7 @@ fn the_key_ring_decrypts_the_extracted_files() {
     let fx = bd_image(&[Some(K1)], 1);
     let set = resolve(
         &fx,
-        libfreemkv::keys::KeyScope::WholeDisc,
+        crate::keys::KeyScope::WholeDisc,
         &[(Answer::Keydb, &[K1])],
         &Calls::default(),
     )
@@ -240,10 +240,7 @@ fn the_key_ring_decrypts_the_extracted_files() {
     );
     let bare = tmp.path().join("bare");
     let r = run_tree(&fx.disc, &mut fx.source(), &bare, (false, None), &NoopSink);
-    assert!(
-        matches!(r, Err(libfreemkv::Error::NoDiscKey { .. })),
-        "{r:?}"
-    );
+    assert!(matches!(r, Err(crate::Error::NoDiscKey { .. })), "{r:?}");
     let files = std::fs::read_dir(&bare).map_or(0, |found| found.count());
     assert_eq!(files, 0, "nothing is written");
 }

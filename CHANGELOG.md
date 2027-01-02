@@ -8,6 +8,8 @@ project follows semantic versioning.
 
 ### Added
 
+- **The engine now holds what the crate `libfreemkv` held: scanning, keys, reading, decryption and conversion.** Everything that `libfreemkv` offered is here under the same names and with the same error codes, so write `freemkv_engine::` where you had `libfreemkv::`. The formats and the drive are crates of their own (`freemkv-drive`, `freemkv-css`, `freemkv-aacs`, `freemkv-udf`, `freemkv-menus`, `freemkv-titles`, `freemkv-packetizer`, `freemkv-mpeg`, `freemkv-mkv`, `freemkv-mp4`), and your `[patch.crates-io]` block needs a line for each; see `USING_THE_ENGINE.md`.
+- Feature `keyproof`: `aacs::content::unit_key_opens`, a one-bit key check that never returns plaintext. Off by default.
 - `open_scan_from`: opens and scans a drive with the configured key sources. When a disc needs a host certificate, the scan asks them in order, one after the other, and the online key service can supply one. `KeyParamsData::sources` builds the list.
 - The library types the engine's own API uses can be imported from the engine: `DiscSession`, `SectorSource`, `ScannedTitle`, `KeySource`, `KeySourceFactory`, `KeyRing`, `KeyScope`, `DecryptStatus`, `DeviceTarget`, `DriveCredentials`, `Liveness`, `MuxOutcome`, `ExtractResult`, `Events`, `Error`, `DecryptedNames`, `PassProgress` and `ResolutionTrace`.
 - Feature `test-util` with the module `test_api`: the single recovery steps and decision rules, for tests.
@@ -16,11 +18,13 @@ project follows semantic versioning.
 
 - **A run takes the drive's host certificates from the same key sources as its keys, in the same order.** They came from the keydb in `KeyParamsData::cert_keydb`, also for a request that asks only the online service. That field is no longer read.
 - A keydb is read for host certificates only when a drive's scan needs one, no longer before every drive scan.
+- `KeySource`, `ResolveCtx` and `UnitKeyResolution` are those of `freemkv_keysources::source`. A source of your own returns `freemkv_keysources::Error`; the error codes a run reports are the same.
 - `USING_THE_ENGINE.md` is rewritten around `Plan`, `run` and `run_with`, which is how the freemkv programs use the engine.
 - The engine builds with a libfreemkv whose file-system calls return an error type of their own, and whose `ContentFormat` may gain formats. A title of a format it does not know is timed like a DVD where its size or length is missing.
 
 ### Removed
 
+- Functions that came with `libfreemkv` and that nothing calls: `Disc::read_aacs_inputs`, `Disc::sort_titles_by_main_feature` (use `titles::sort_main_feature`), `DiscSession::disc_mut`, `KeyRing::proof_cache`, `aacs::variant_error_code`, `aacs::mkb_class_error_code` and the type `DecodeSampleSet`.
 - `map_episodes` and `align_disc_offset`. The app stopped using them: it numbers episodes in disc order from the first episode you give (`numbered_episode_names`), not from runtimes.
 - `remux_iso_staged`. The app stages and delivers library remuxes itself.
 - `won_source`, `KeyStatus`, `Outcome::is_perfect`, `mux_options_batched`, `DEFAULT_MUX_BATCH_SECTORS`, `pass_exit`, `PassExit`, `Mapfile::next_with` and `MapStats::main_lost_ms` (always 0). Nothing used them. `measured_scope_bad`, `lost_ms_in_title`, `OpenedImage::input_options`, `StreamChoice::unmatched_everywhere` and `Mapfile::clear_scope` are internal now.

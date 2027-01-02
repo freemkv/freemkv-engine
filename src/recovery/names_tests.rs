@@ -1,5 +1,6 @@
 use super::{At, Record, Settled, finish_image_names, finish_with, names_undo_path, write_undo};
 use super::{FAIL_REMOVE, FAIL_RESTORE, FAIL_UNDO_SYNC, settle_names_undo};
+use crate::keys::{KeyRing, KeyScope};
 use crate::recovery::mapfile::{
     MapEntry, Mapfile,
     SectorStatus::{self, Finished, NonTried, NonTrimmed},
@@ -8,10 +9,9 @@ use crate::recovery::mapfile::{
 use crate::test_fixtures::{
     Answer, Calls, Damage, Drive, Fx, K1, logged, mirrored_bd_image, resolve,
 };
+use crate::test_util::rename_key_file_like_1_8_6;
+use crate::whole_disc::{DecryptedNames, NamesKept};
 use crate::{Held, Job, MultipassOpts, NoopSink, PassHost, Plan, Report, RunWith};
-use libfreemkv::keys::{KeyRing, KeyScope};
-use libfreemkv::test_util::rename_key_file_like_1_8_6;
-use libfreemkv::whole_disc::{DecryptedNames, NamesKept};
 use std::io::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,12 +24,12 @@ struct Host {
     drive: Drive,
     iso: PathBuf,
     before_patch: BeforePatch,
-    stop: Option<libfreemkv::Halt>,
+    stop: Option<crate::Halt>,
     patching: bool,
 }
 
 impl PassHost for Host {
-    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+    fn reader(&mut self) -> &mut dyn crate::SectorSource {
         self
     }
     fn before_patch(&mut self, _pass: u32) {
@@ -38,7 +38,7 @@ impl PassHost for Host {
     }
 }
 
-impl libfreemkv::SectorSource for Host {
+impl crate::SectorSource for Host {
     fn capacity_sectors(&self) -> u32 {
         self.drive.capacity_sectors()
     }
@@ -48,7 +48,7 @@ impl libfreemkv::SectorSource for Host {
         count: u16,
         buf: &mut [u8],
         r: bool,
-    ) -> libfreemkv::Result<usize> {
+    ) -> crate::Result<usize> {
         if let Some(stop) = self.stop.as_ref().filter(|_| self.patching) {
             stop.cancel();
         }
@@ -254,14 +254,14 @@ impl Rip {
 
     /// Whether the image's root lists folder `name`.
     fn lists(&self, name: &str) -> bool {
-        let mut src = libfreemkv::FileSectorSource::open(&self.iso).unwrap();
-        let fs = libfreemkv::read_filesystem(&mut src).unwrap();
+        let mut src = crate::FileSectorSource::open(&self.iso).unwrap();
+        let fs = crate::read_filesystem(&mut src).unwrap();
         fs.find_dir(&format!("/{name}")).is_some()
     }
 
     fn has_file(&self, path: &str) -> bool {
-        let mut src = libfreemkv::FileSectorSource::open(&self.iso).unwrap();
-        let fs = libfreemkv::read_filesystem(&mut src).unwrap();
+        let mut src = crate::FileSectorSource::open(&self.iso).unwrap();
+        let fs = crate::read_filesystem(&mut src).unwrap();
         fs.file_extents(&mut src, path).is_ok()
     }
 
@@ -370,7 +370,7 @@ fn a_recovery_that_ends_early_is_not_renamed() {
                 drive.set(Damage::Transport(mirror, mirror + 1));
             }
         };
-        let halt = (!wedge).then(libfreemkv::Halt::new);
+        let halt = (!wedge).then(crate::Halt::new);
         let names = r.run(r.mirror_damage(), before_patch, |_, w| w.halt = halt, None);
         assert_eq!(names, None, "wedge={wedge}");
         assert!(r.image() == *seen.lock().unwrap(), "wedge={wedge}");
@@ -384,7 +384,7 @@ fn a_one_pass_copy_that_wedges_is_not_renamed() {
     let r = start();
     let (clip, _) = r.fx.clip(0);
     // A recovery stopped at its patch pass: the clip still retryable, the names as read.
-    let stop = |_: &mut Plan, w: &mut RunWith<'_>| w.halt = Some(libfreemkv::Halt::new());
+    let stop = |_: &mut Plan, w: &mut RunWith<'_>| w.halt = Some(crate::Halt::new());
     let stopped = r.run(Damage::Range(clip, clip + 1), |_, _| {}, stop, None);
     assert_eq!(stopped, None);
     assert_eq!(r.status(r.main), Finished);
@@ -417,8 +417,8 @@ fn raw_and_scoped_copies_are_not_renamed() {
 #[test]
 fn a_caller_held_image_lock_is_not_taken_again() {
     let r = start();
-    let (map, halt) = (r.map_path(), libfreemkv::Halt::new());
-    let _held = libfreemkv::io::ArtifactLock::acquire(&r.iso, &[map.as_path()], &halt).unwrap();
+    let (map, halt) = (r.map_path(), crate::Halt::new());
+    let _held = crate::io::ArtifactLock::acquire(&r.iso, &[map.as_path()], &halt).unwrap();
     r.run(Damage::None, |_, _| {}, |_, with| with.locked = true, None);
 }
 
@@ -522,8 +522,8 @@ fn an_image_that_cannot_be_examined_keeps_its_names_as_unexpected() {
 // patch call it) blocks the rename for any later run in the process until it lets go.
 #[test]
 fn a_live_abandoned_consumer_blocks_the_rename() {
+    use crate::io::pipeline::{Flow, Pipeline, Sink, WRITE_THROUGH_DEPTH};
     use crate::recovery::stall_fixtures::Gate;
-    use libfreemkv::io::pipeline::{Flow, Pipeline, Sink, WRITE_THROUGH_DEPTH};
     struct Stalled {
         _map: Mapfile,
         gate: Gate,
@@ -531,12 +531,12 @@ fn a_live_abandoned_consumer_blocks_the_rename() {
     }
     impl Sink<u32> for Stalled {
         type Output = ();
-        fn apply(&mut self, _: u32) -> Result<Flow, libfreemkv::Error> {
+        fn apply(&mut self, _: u32) -> Result<Flow, crate::Error> {
             *self.entered.lock().unwrap() = true;
             self.gate.wait();
             Ok(Flow::Continue)
         }
-        fn close(self) -> Result<(), libfreemkv::Error> {
+        fn close(self) -> Result<(), crate::Error> {
             Ok(())
         }
     }
@@ -560,7 +560,7 @@ fn a_live_abandoned_consumer_blocks_the_rename() {
         entered: Arc::clone(&entered),
     };
     let pipe = Pipeline::<u32, ()>::spawn(WRITE_THROUGH_DEPTH, sink).unwrap();
-    let halt = libfreemkv::Halt::new();
+    let halt = crate::Halt::new();
     crate::recovery::send_bounded(&pipe, 1, &halt).unwrap();
     while !*entered.lock().unwrap() {
         std::thread::yield_now();
@@ -571,7 +571,7 @@ fn a_live_abandoned_consumer_blocks_the_rename() {
 
     let before = r.state();
     let names = || {
-        let eh = crate::EngineHalt::new(&libfreemkv::Halt::new(), None);
+        let eh = crate::EngineHalt::new(&crate::Halt::new(), None);
         let copy = crate::CopyResult::new(r.fx.disc.capacity_bytes, 1, 0, 0, 0, false);
         crate::plan::image_names(&copy, None, &eh, &r.iso, &r.fx.disc)
     };

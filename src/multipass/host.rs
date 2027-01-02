@@ -9,13 +9,13 @@ use super::MultipassOpts;
 pub trait PassHost {
     /// The sector source every pass reads. A host that recovers a lost transport may
     /// return a different (re-opened) drive afterwards.
-    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource;
+    fn reader(&mut self) -> &mut dyn crate::SectorSource;
 
     /// Sweep attempt `attempt` failed on a transport fault `e` (a bridge crash): bring the
     /// drive back and return `true` to sweep again, resuming what the failed attempt wrote,
     /// while [`MultipassOpts::max_sweep_attempts`] allows. Default: `false`, the run fails
     /// with `e`.
-    fn recover_transport(&mut self, _attempt: u32, _e: &libfreemkv::Error) -> bool {
+    fn recover_transport(&mut self, _attempt: u32, _e: &crate::Error) -> bool {
         false
     }
 
@@ -25,10 +25,10 @@ pub trait PassHost {
 }
 
 // A [`PassHost`] over a plain reader: one sweep attempt, nothing between passes.
-pub(crate) struct ReaderHost<'a>(pub(crate) &'a mut dyn libfreemkv::SectorSource);
+pub(crate) struct ReaderHost<'a>(pub(crate) &'a mut dyn crate::SectorSource);
 
 impl PassHost for ReaderHost<'_> {
-    fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
+    fn reader(&mut self) -> &mut dyn crate::SectorSource {
         &mut *self.0
     }
 }
@@ -36,18 +36,18 @@ impl PassHost for ReaderHost<'_> {
 // A pass's reader that notes whether its last read failed with an OS error: the image and the
 // mapfile fail with `IoError` too, and only this tells the drive's apart.
 pub(super) struct DriveReads<'a> {
-    pub(super) inner: &'a mut dyn libfreemkv::SectorSource,
+    pub(super) inner: &'a mut dyn crate::SectorSource,
     pub(super) io_failed: bool,
 }
 
 impl DriveReads<'_> {
     fn noted(&mut self, r: crate::Result<usize>) -> crate::Result<usize> {
-        self.io_failed = matches!(r, Err(libfreemkv::Error::IoError { .. }));
+        self.io_failed = matches!(r, Err(crate::Error::IoError { .. }));
         r
     }
 }
 
-impl libfreemkv::SectorSource for DriveReads<'_> {
+impl crate::SectorSource for DriveReads<'_> {
     fn capacity_sectors(&self) -> u32 {
         self.inner.capacity_sectors()
     }
@@ -78,7 +78,7 @@ impl libfreemkv::SectorSource for DriveReads<'_> {
     fn set_unit_base(&mut self, lba: u32) {
         self.inner.set_unit_base(lba)
     }
-    fn unmapped_stream_files(&self) -> &[libfreemkv::sector::bus_removal::UnmappedStreamFile] {
+    fn unmapped_stream_files(&self) -> &[crate::sector::bus_removal::UnmappedStreamFile] {
         self.inner.unmapped_stream_files()
     }
     fn random_access(&self) -> bool {
@@ -88,13 +88,13 @@ impl libfreemkv::SectorSource for DriveReads<'_> {
 
 // Whether `e` is a transport fault of the drive. `io_failed`: its last read failed with an OS
 // error; otherwise an `IoError` is the image's or the mapfile's.
-pub(super) fn is_drive_fault(e: &libfreemkv::Error, io_failed: bool) -> bool {
-    e.is_scsi_transport_failure() && (io_failed || !matches!(e, libfreemkv::Error::IoError { .. }))
+pub(super) fn is_drive_fault(e: &crate::Error, io_failed: bool) -> bool {
+    e.is_scsi_transport_failure() && (io_failed || !matches!(e, crate::Error::IoError { .. }))
 }
 
 // Whether `e` says the output stopped taking data: its mapfile is not read or written again.
-pub(crate) fn output_hung(e: &libfreemkv::Error) -> bool {
-    use libfreemkv::Error as E;
+pub(crate) fn output_hung(e: &crate::Error) -> bool {
+    use crate::Error as E;
     matches!(
         e,
         E::PipelineJoinTimeout | E::SyncTimeout | E::TimedOut { .. }

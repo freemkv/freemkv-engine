@@ -1,7 +1,7 @@
 //! The image file beside its mapfile: its length, cutting and output kind, and whether it
 //! holds the whole disc or the titles asked for.
 
-use libfreemkv::error::{Error, Result};
+use crate::error::{Error, Result};
 
 use super::{mapfile, names, patch};
 use crate::if_found;
@@ -204,7 +204,7 @@ pub fn ensure_whole_image(path: &std::path::Path) -> Result<()> {
 /// could not be decrypted are not looked for.
 pub fn ensure_titles_staged(
     path: &std::path::Path,
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     titles: &[usize],
 ) -> Result<()> {
     match image_map(path)? {
@@ -228,7 +228,7 @@ fn image_scoped(path: &std::path::Path) -> Error {
 pub(crate) fn titles_staged_in(
     map: &mapfile::Mapfile,
     path: &std::path::Path,
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     titles: &[usize],
 ) -> Result<()> {
     // In scope is not enough: a sweep stopped part-way leaves NonTried there too, in a

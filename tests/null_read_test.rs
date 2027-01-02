@@ -8,8 +8,8 @@ mod fn_reader;
 
 use disc::blank_disc;
 use fn_reader::fn_reader;
+use freemkv_engine::{Disc, DiscFormat};
 use freemkv_engine::{Held, NoopSink, Plan, RunWith, run_with};
-use libfreemkv::{Disc, DiscFormat};
 
 const SECTORS: u32 = 4096;
 
@@ -25,7 +25,7 @@ fn disc() -> Disc {
 #[test]
 fn every_null_read_test_reads_the_disc() {
     let disc = disc();
-    let map = disc.mapfile_for(libfreemkv::io::null_device());
+    let map = disc.mapfile_for(freemkv_engine::io::null_device());
     let folder = map.parent().unwrap();
     for run in 1..=3 {
         if run == 3 {

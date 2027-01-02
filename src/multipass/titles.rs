@@ -10,13 +10,13 @@ use std::sync::LazyLock;
 // The first title this rip delivers (for `MainMovie`, the one measured_titles measures). A
 // selection resolving to nothing has none: `usize::MAX` is no index, so progress reports no
 // main title rather than title 0.
-pub(crate) fn progress_main_title(disc: &libfreemkv::Disc, job: &Job) -> Option<usize> {
+pub(crate) fn progress_main_title(disc: &crate::Disc, job: &Job) -> Option<usize> {
     Some(picked(disc, job).first().map_or(usize::MAX, |&(i, _)| i))
 }
 
 // The titles this rip delivers (`Job::selection`; a selection needing review: its candidates),
 // with their indices.
-fn picked<'a>(disc: &'a libfreemkv::Disc, job: &Job) -> Vec<(usize, &'a libfreemkv::DiscTitle)> {
+fn picked<'a>(disc: &'a crate::Disc, job: &Job) -> Vec<(usize, &'a crate::DiscTitle)> {
     crate::resolve_selection(disc, &job.selection, &job.streams.audio, None)
         .unwrap_or_else(|review| review.candidates)
         .into_iter()
@@ -26,11 +26,8 @@ fn picked<'a>(disc: &'a libfreemkv::Disc, job: &Job) -> Vec<(usize, &'a libfreem
 
 // The titles whose damage the loop measures: those the rip delivers. Never empty: with none, an
 // extent-less title makes any damage unmeasurable, not clean.
-pub(super) fn measured_titles<'a>(
-    disc: &'a libfreemkv::Disc,
-    job: &Job,
-) -> Vec<&'a libfreemkv::DiscTitle> {
-    static EMPTY: LazyLock<libfreemkv::DiscTitle> = LazyLock::new(libfreemkv::DiscTitle::empty);
+pub(super) fn measured_titles<'a>(disc: &'a crate::Disc, job: &Job) -> Vec<&'a crate::DiscTitle> {
+    static EMPTY: LazyLock<crate::DiscTitle> = LazyLock::new(crate::DiscTitle::empty);
     let titles: Vec<_> = picked(disc, job).into_iter().map(|(_, t)| t).collect();
     if titles.is_empty() {
         vec![&EMPTY]
@@ -68,7 +65,7 @@ pub(super) fn titles_map(map_path: &std::path::Path, sink: &dyn Sink) -> Option<
 // Unread or damaged bytes of the ripped titles in the map at `map_path`; `None`: it cannot be
 // read, which `sink` is told. A scope narrower than its titles must not hide what they miss.
 pub(crate) fn titles_missing(
-    disc: &libfreemkv::Disc,
+    disc: &crate::Disc,
     job: &Job,
     map_path: &std::path::Path,
     sink: &dyn Sink,
@@ -78,7 +75,7 @@ pub(crate) fn titles_missing(
 }
 
 // The unread or damaged bytes of `titles` in `map`, summed per title.
-pub(super) fn missing_in(map: &Mapfile, titles: &[&libfreemkv::DiscTitle]) -> u64 {
+pub(super) fn missing_in(map: &Mapfile, titles: &[&crate::DiscTitle]) -> u64 {
     let bad = map.ranges_with(&bad_sector_statuses());
     // A title with no extents cannot be placed: any recorded damage may be its own.
     let recorded = || {
@@ -87,7 +84,7 @@ pub(super) fn missing_in(map: &Mapfile, titles: &[&libfreemkv::DiscTitle]) -> u6
     };
     let missing = titles.iter().map(|t| match t.extents.is_empty() {
         true => recorded(),
-        false => libfreemkv::disc::bytes_bad_in_title(t, &bad),
+        false => crate::disc::bytes_bad_in_title(t, &bad),
     });
     missing.fold(0, u64::saturating_add)
 }
@@ -99,7 +96,7 @@ pub(super) fn scoped_bad_sectors(
     map: &Mapfile,
     asked: &[(u64, u64)],
     own: &[SectorStatus],
-    titles: &[&libfreemkv::DiscTitle],
+    titles: &[&crate::DiscTitle],
     whole: bool,
 ) -> u64 {
     let mut extents: Vec<(u64, u64)> = titles
@@ -127,7 +124,7 @@ pub(super) fn scoped_bad_sectors(
 pub(super) fn titles_scope_bad(
     is_iso: bool,
     bad_ranges: &[(u64, u64)],
-    titles: &[&libfreemkv::DiscTitle],
+    titles: &[&crate::DiscTitle],
 ) -> Option<u64> {
     let unscopable = titles
         .iter()
@@ -139,7 +136,7 @@ pub(super) fn titles_scope_bad(
 // each title), so it is taken once, not summed.
 pub(super) fn titles_abort_lost_bytes(
     is_iso: bool,
-    titles: &[&libfreemkv::DiscTitle],
+    titles: &[&crate::DiscTitle],
     bad_ranges: &[(u64, u64)],
 ) -> u64 {
     titles.iter().fold(0u64, |total, t| {
@@ -153,7 +150,7 @@ pub(super) fn titles_abort_lost_bytes(
 }
 
 // [`end_of_recovery_lost_ms`] summed over every measured title: NaN once one is NaN.
-pub(super) fn titles_lost_ms(titles: &[&libfreemkv::DiscTitle], bad_ranges: &[(u64, u64)]) -> f64 {
+pub(super) fn titles_lost_ms(titles: &[&crate::DiscTitle], bad_ranges: &[(u64, u64)]) -> f64 {
     titles
         .iter()
         .map(|t| end_of_recovery_lost_ms(t, bad_ranges))

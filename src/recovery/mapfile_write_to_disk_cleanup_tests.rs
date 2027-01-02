@@ -117,7 +117,7 @@ fn a_relative_mapfile_syncs_the_current_directory() {
         assert!(!dir.as_os_str().is_empty(), "{p}");
     }
     let dir = parent_dir(Path::new("rel.mapfile")).unwrap();
-    libfreemkv::io::fsync::dir_checked(dir).expect("fsync the current directory");
+    crate::io::fsync::dir_checked(dir).expect("fsync the current directory");
 }
 
 // N2: a symlink planted at the predictable tmp name is replaced, never written through.
@@ -210,14 +210,14 @@ struct Clean<F> {
     on_read: F,
 }
 
-impl<F: FnMut() + Send> libfreemkv::SectorSource for Clean<F> {
+impl<F: FnMut() + Send> crate::SectorSource for Clean<F> {
     fn read_sectors(
         &mut self,
         _lba: u32,
         count: u16,
         buf: &mut [u8],
         _recovery: bool,
-    ) -> libfreemkv::Result<usize> {
+    ) -> crate::Result<usize> {
         std::thread::sleep(self.each);
         (self.on_read)();
         let n = count as usize * SECTOR as usize;
@@ -236,7 +236,7 @@ fn a_stopped_sweep_that_cannot_save_in_time_reports_the_saved_counts() {
     let td = tempfile::tempdir().unwrap();
     let iso = td.path().join("slow-save.iso");
     let map = saved_image(&iso, &[(32, 32)], SectorStatus::NonTried);
-    let op = libfreemkv::Halt::new();
+    let op = crate::Halt::new();
     let (stop, stalled) = (op.clone(), map.clone());
     let mut go = None;
     let mut reader = Clean {
@@ -270,12 +270,12 @@ fn a_stopped_patch_that_cannot_save_in_time_reports_the_saved_counts() {
     let iso = td.path().join("slow-save-patch.iso");
     let bad: Vec<(u64, u64)> = (0..32).map(|i| (i * 2, 1)).collect();
     let map = saved_image(&iso, &bad, SectorStatus::NonTrimmed);
-    let op = libfreemkv::Halt::new();
+    let op = crate::Halt::new();
     let (stop, stalled) = (op.clone(), map.clone());
     let go = Mutex::new(None);
     // Stops once a recovered sector has reached the consumer's map.
-    let events = |e: &libfreemkv::Event<'_>| {
-        if let libfreemkv::Event::Pass(p) = e
+    let events = |e: &crate::event::Event<'_>| {
+        if let crate::event::Event::Pass(p) = e
             && p.bytes_good_total > 32 * SECTOR
         {
             let mut go = go.lock().unwrap();
@@ -407,7 +407,7 @@ fn a_stopped_pass_reports_the_counts_of_one_save() {
         map: path,
         old,
     };
-    let op = libfreemkv::Halt::new();
+    let op = crate::Halt::new();
     let stop = op.clone();
     let mut reader = crate::test_fixtures::labelled(b'A', 200, move |_, _| {
         stop.cancel();

@@ -41,7 +41,7 @@ fn a_readable_image_reports_its_own_length() {
 /// The default batch size is a mode decision, not a constant.
 #[test]
 fn the_sweep_batch_defaults_by_mode_and_format() {
-    use libfreemkv::DiscFormat::*;
+    use crate::DiscFormat::*;
 
     // skip-on-error (multipass Pass 1): one physical ECC block (32 sectors on UHD, Blu-ray
     // and HD DVD, 16 on DVD), so one skipped batch loses exactly one ECC block.

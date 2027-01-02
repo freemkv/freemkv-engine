@@ -54,8 +54,8 @@ fn open(text: impl AsRef<[u8]>) -> io::Result<Scratch> {
 }
 
 fn invalid_kind(e: &io::Error) -> Option<&'static str> {
-    match e.get_ref()?.downcast_ref::<libfreemkv::error::Error>()? {
-        libfreemkv::error::Error::MapfileInvalid { kind } => Some(kind),
+    match e.get_ref()?.downcast_ref::<crate::error::Error>()? {
+        crate::error::Error::MapfileInvalid { kind } => Some(kind),
         _ => None,
     }
 }
@@ -77,27 +77,6 @@ fn runs(map: &Mapfile) -> Vec<Run> {
 fn record_all(map: &mut Mapfile, records: &[Run]) {
     for &(pos, size, status) in records {
         map.record(pos, size, status).unwrap();
-    }
-}
-
-// Pins this crate's `mapfile_path_for` to libfreemkv's `Disc::mapfile_for` (duplicated by
-// necessity — libfreemkv can't depend back on this crate).
-#[test]
-fn agrees_with_libfreemkv_disc_mapfile_for() {
-    let disc = libfreemkv::Disc {
-        volume_id: "TEST_VOL".into(),
-        meta_title: Some("TEST_VOL".into()),
-        ..crate::test_fixtures::blank_disc(1024)
-    };
-    for p in [
-        "/tmp/movie.iso",
-        "/staging/Some Disc (2024).iso",
-        "relative.iso",
-        "/tmp/no_extension",
-        "/tmp/dots.in.name.iso",
-    ] {
-        let path = Path::new(p);
-        assert_eq!(mapfile_path_for(path), disc.mapfile_for(path), "{p}");
     }
 }
 
@@ -624,7 +603,7 @@ fn a_relative_mapfile_syncs_the_current_directory_on_save() {
 }
 
 // `SYNCED_DIRS` shows that a save calls `sync_dir`; this shows that `sync_dir` flushes, by the
-// warning libfreemkv logs for a folder it cannot open (on Windows the flush does nothing).
+// warning logged for a folder it cannot open (on Windows the flush does nothing).
 #[cfg(not(windows))]
 #[test]
 fn sync_dir_flushes_the_folder_itself() {

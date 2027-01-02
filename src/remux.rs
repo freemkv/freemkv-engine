@@ -24,16 +24,16 @@ use landing::{land_verified, refuse_existing, refuse_own_source};
 use mux_titles::{mux_opened_title, mux_titles, refused_up_front, utf8_source};
 use rio::OsRemuxIo;
 
+use crate::Halt;
 use crate::engine_halt::EngineHalt;
 use crate::image::{ImageSource, OpenImageOptions, OpenedImage, probe_image};
 use crate::job::{StreamChoice, StreamFilter};
+use crate::keys::KeyScope;
 use crate::keys::{KeyParams, key_source_factory};
-use crate::mux::RipOutcome;
+use crate::rip_titles::RipOutcome;
 #[cfg(doc)]
-use crate::mux::run_titles;
+use crate::rip_titles::run_titles;
 use crate::sink::{Event, Sink, Tap};
-use libfreemkv::Halt;
-use libfreemkv::keys::KeyScope;
 use std::io;
 use std::path::PathBuf;
 
@@ -57,13 +57,13 @@ use rio::{ReadSeek, RemuxIo, RemuxTiming};
 use verify::{check_probe, watch_worker};
 
 #[cfg(test)]
+use crate::halt::{Stall, StallTimer};
+#[cfg(test)]
+use crate::io::ArtifactLock;
+#[cfg(test)]
 use crate::sink::Level;
 #[cfg(test)]
 use crate::speed::{activity, file_speed, rated};
-#[cfg(test)]
-use libfreemkv::halt::{Stall, StallTimer};
-#[cfg(test)]
-use libfreemkv::io::ArtifactLock;
 #[cfg(test)]
 use std::io::{Read, Seek, Write};
 #[cfg(test)]
@@ -76,15 +76,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The mux options every front-end rips with; `raw` passes ciphertext through.
-pub fn mux_options(raw: bool) -> libfreemkv::MuxOptions {
-    libfreemkv::MuxOptions {
+pub fn mux_options(raw: bool) -> crate::MuxOptions {
+    crate::MuxOptions {
         skip_errors: false,
-        // libfreemkv's own batch, which an `iso://` title run always reads with. It keeps three in
+        // the reader's own batch, which an `iso://` title run always reads with. It keeps three in
         // flight (about 9 MiB); a file read gets OS readahead, so larger gains nothing.
-        batch_sectors: libfreemkv::mux::resolve::ISO_MUX_BATCH_SECTORS,
+        batch_sectors: crate::mux::resolve::ISO_MUX_BATCH_SECTORS,
         raw,
         // Per title from `MuxPlan::streams` (an `iso://` title) or `InputOptions` (`dir://`).
-        selection: libfreemkv::StreamSelection::default(),
+        selection: crate::StreamSelection::default(),
         title_index: 0,
         default_audio_language: None,
     }
@@ -128,7 +128,7 @@ fn mux_image_titles_then(
     dest: &dyn Fn(usize) -> String,
     sink: &dyn Sink,
     halt: &Halt,
-    then: impl Fn(io::Result<libfreemkv::MuxOutcome>) -> io::Result<libfreemkv::MuxOutcome>,
+    then: impl Fn(io::Result<crate::MuxOutcome>) -> io::Result<crate::MuxOutcome>,
 ) -> RipOutcome {
     let _awake = crate::KeepAwake::acquire();
     let halt = EngineHalt::new(halt, None).with_sink(sink);
@@ -149,7 +149,7 @@ fn mux_image_titles_then(
         let over = |d: PathBuf| crate::plan::writes_over(opened.source.path(), &d);
         if output_file(dest).is_some_and(over) {
             let url = dest.to_string();
-            return Err(libfreemkv::Error::StreamUrlInvalid { url }.into());
+            return Err(crate::Error::StreamUrlInvalid { url }.into());
         }
         then(mux_opened_title(
             opened, &keys, idx, selection, dest, &plan.mux, watch,
@@ -176,12 +176,12 @@ pub struct RemuxJob {
 /// What [`remux_iso`] produced.
 #[derive(Clone, Debug)]
 pub struct RemuxReport {
-    pub outcome: libfreemkv::MuxOutcome,
+    pub outcome: crate::MuxOutcome,
     /// The probe of the file now at the target.
-    pub verified: libfreemkv::MkvProbe,
+    pub verified: crate::MkvProbe,
     /// An existing file at the target was replaced.
     pub replaced: bool,
-    /// The new file's writing-app stamp (see [`libfreemkv::parse_freemkv_version`]).
+    /// The new file's writing-app stamp (see [`crate::parse_freemkv_version`]).
     pub writing_app: Option<String>,
 }
 
@@ -199,7 +199,7 @@ pub fn remux_iso(job: &RemuxJob, keys: &KeyParams, sink: &dyn Sink) -> io::Resul
 
 /// [`remux_iso`] with an op token: stop design v5 §4.4, "additive `remux_iso_with(job,
 /// keys, sink, &Halt)`; either input cancels". A cancel is an `Err` whose
-/// [`libfreemkv::error_code`] is `Halted`, with `.partial` removed and the target untouched
+/// [`crate::error_code`] is `Halted`, with `.partial` removed and the target untouched
 /// (for a folder that does not answer, see [`remux_iso`]).
 pub fn remux_iso_with(
     job: &RemuxJob,
@@ -214,7 +214,7 @@ pub fn remux_iso_with(
 // (KU §3.2), then its mux through that set.
 pub(crate) fn remux_iso_sources(
     job: &RemuxJob,
-    sources: libfreemkv::KeySourceFactory,
+    sources: crate::KeySourceFactory,
     sink: &dyn Sink,
     halt: &Halt,
 ) -> io::Result<RemuxReport> {
@@ -277,34 +277,30 @@ fn remux_opening(
 
 // The job's stream choice as PIDs for `title`; an unknown language tag is E9083.
 fn title_selection(
-    title: &libfreemkv::DiscTitle,
+    title: &crate::DiscTitle,
     streams: &StreamChoice,
     sink: &dyn Sink,
-) -> io::Result<libfreemkv::StreamSelection> {
+) -> io::Result<crate::StreamSelection> {
     if streams.is_all() {
-        return Ok(libfreemkv::StreamSelection::default());
+        return Ok(crate::StreamSelection::default());
     }
     streams
         .resolve_or_keep(title, sink)
-        .map_err(|e| io::Error::from(libfreemkv::Error::from(e)))
+        .map_err(|e| io::Error::from(crate::Error::from(e)))
 }
 
 // The requested title, or the main title by the same rule a rip's default uses.
-fn pick_title(
-    disc: &libfreemkv::Disc,
-    title: Option<usize>,
-    audio: &StreamFilter,
-) -> io::Result<usize> {
+fn pick_title(disc: &crate::Disc, title: Option<usize>, audio: &StreamFilter) -> io::Result<usize> {
     if disc.titles.is_empty() {
-        // As a title run and libfreemkv's mux report a source with no titles.
-        return Err(libfreemkv::Error::NoStreams.into());
+        // As a title run and the mux report a source with no titles.
+        return Err(crate::Error::NoStreams.into());
     }
     let picked = match title {
         Some(index) => (index < disc.titles.len()).then_some(index),
         None => crate::SelectionModel::from_titles(&disc.titles).main_title(audio, None),
     };
     picked.ok_or_else(|| {
-        libfreemkv::Error::DiscTitleRange {
+        crate::Error::DiscTitleRange {
             index: title.unwrap_or(0),
             count: disc.titles.len(),
         }

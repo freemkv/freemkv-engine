@@ -1,5 +1,5 @@
 use super::*;
-use libfreemkv::disc::{ContentSegment, Extent};
+use crate::disc::{ContentSegment, Extent};
 
 fn title(dur_secs: f64, start_lba: u32) -> DiscTitle {
     let mut t = DiscTitle::empty();
@@ -26,7 +26,7 @@ fn runtime_cluster_and_extras_require_review() {
 
 fn spans(dur: f64, spans: &[(u32, u32)]) -> DiscTitle {
     let mut t = title(dur, 0);
-    t.content_format = libfreemkv::ContentFormat::DvdPs;
+    t.content_format = crate::ContentFormat::DvdPs;
     t.extents = spans
         .iter()
         .map(|&(start_lba, sector_count)| Extent {
@@ -79,7 +79,7 @@ fn alternate_playlists_for_one_program_are_selected_once() {
     for (n, start) in [("islands", 1000), ("mountains", 2000), ("jungles", 3000)] {
         for extent_start in [start, start + 10_000] {
             let mut t = title(ep, extent_start);
-            t.clips = vec![libfreemkv::Clip {
+            t.clips = vec![crate::Clip {
                 marks_on_pes_clock: true,
                 clip_id: n.into(),
                 in_time: 0,
@@ -117,7 +117,7 @@ fn distinct_programs_with_shared_intro_are_not_collapsed() {
     let program = |body: &str, extent_start: u32| {
         let mut t = title(ep, extent_start);
         t.clips = vec![
-            libfreemkv::Clip {
+            crate::Clip {
                 marks_on_pes_clock: true,
                 clip_id: "shared-intro".into(),
                 in_time: 0,
@@ -126,7 +126,7 @@ fn distinct_programs_with_shared_intro_are_not_collapsed() {
                 source_packets: 0,
                 feed_span: None,
             },
-            libfreemkv::Clip {
+            crate::Clip {
                 marks_on_pes_clock: true,
                 clip_id: body.into(),
                 in_time: 0,
