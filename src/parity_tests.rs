@@ -403,7 +403,7 @@ fn parity_engine_patch() {
         let popts = PatchOptions {
             decrypt,
             keys,
-            ..PatchOptions::for_patch_pass(decrypt, None, None)
+            ..PatchOptions::for_patch_pass(decrypt, None)
         };
         let out = crate::patch(&fx.disc, &mut drive.clone(), &iso, &popts).unwrap();
         g.kv(&format!("{tag} patch"), format_args!("{out:?}"));

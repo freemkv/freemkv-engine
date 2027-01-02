@@ -1,18 +1,15 @@
 use super::*;
 
-/// The preset's values, pinned — including the two that are inert, so a
-/// future change to them is at least deliberate.
+/// The preset's values, pinned.
 #[test]
 fn for_patch_pass_carries_the_shipped_tuning() {
-    let o = PatchOptions::for_patch_pass(false, None, None);
+    let o = PatchOptions::for_patch_pass(false, None);
     assert_eq!(o.block_sectors, Some(32));
-    assert!(o.full_recovery, "diagnostics-only, but pinned");
     assert!(o.reverse);
-    assert_eq!(o.wedged_threshold, 50);
     assert!(!o.decrypt, "decrypt is the caller's, forwarded verbatim");
 
     // And `decrypt` really is forwarded, not hard-coded.
-    assert!(PatchOptions::for_patch_pass(true, None, None).decrypt);
+    assert!(PatchOptions::for_patch_pass(true, None).decrypt);
 }
 
 /// The behaviour `block_sectors` + `reverse` still have: the pass label the
@@ -21,7 +18,7 @@ fn for_patch_pass_carries_the_shipped_tuning() {
 #[test]
 fn the_preset_reports_a_reverse_trim_pass() {
     use libfreemkv::progress::PassKind;
-    let o = PatchOptions::for_patch_pass(false, None, None);
+    let o = PatchOptions::for_patch_pass(false, None);
 
     let kind = patch::pass_kind(patch::initial_batch_of(&o), o.reverse);
     assert!(
@@ -32,7 +29,7 @@ fn the_preset_reports_a_reverse_trim_pass() {
     // The contrast, so the assertion above is not just "whatever it does":
     // a single-sector batch is a SCRAPE pass, and `reverse` really is the
     // flag that decorates it.
-    let mut scrape = PatchOptions::for_patch_pass(false, None, None);
+    let mut scrape = PatchOptions::for_patch_pass(false, None);
     scrape.block_sectors = Some(1);
     scrape.reverse = false;
     assert!(matches!(
@@ -41,7 +38,7 @@ fn the_preset_reports_a_reverse_trim_pass() {
     ));
 
     // `Some(0)` must not underflow into the scrape label by accident.
-    let mut zero = PatchOptions::for_patch_pass(false, None, None);
+    let mut zero = PatchOptions::for_patch_pass(false, None);
     zero.block_sectors = Some(0);
     assert_eq!(
         patch::initial_batch_of(&zero),
@@ -50,11 +47,10 @@ fn the_preset_reports_a_reverse_trim_pass() {
     );
 }
 
-// The preset's `wedged_threshold` does not make a pass look wedged: `wedged_exit` is the pass's
-// own transport-fault flag.
+// `wedged_exit` is the pass's own transport-fault flag, and reaches the outcome as it is.
 #[test]
 fn only_a_transport_fault_makes_a_pass_wedged() {
-    let o = PatchOptions::for_patch_pass(false, None, None);
+    let o = PatchOptions::for_patch_pass(false, None);
 
     let mut state = patch::PatchLoopState::new(0, patch::initial_batch_of(&o), 4096);
     let summary = patch::PatchSummary {

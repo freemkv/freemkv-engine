@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_api::{copy, copy_with, sweep, sweep_scoped};
+use crate::test_api::{EngineOutcome, copy, copy_with, sweep, sweep_scoped, sweep_with};
 use libfreemkv::Disc;
 
 type FailAt = Box<dyn FnMut(u32) -> Option<Error> + Send>;
@@ -114,26 +114,24 @@ fn a_resume_whose_mapfile_cannot_be_read_fails_instead_of_starting_over() {
 // the pass ends halted (not `Err(Halted)`) whether or not it skips errors.
 #[test]
 fn a_read_the_stop_interrupts_is_a_stop_not_damage() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     for skip_on_error in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let iso = dir.path().join("stop.iso");
         let sectors = 4096u32;
         let d = disc(sectors);
-        let flag = Arc::new(AtomicBool::new(false));
-        let raised = flag.clone();
+        let op = libfreemkv::Halt::new();
+        let raised = op.clone();
         let mut r = reader(sectors, move |lba| {
             (lba >= 1024).then(|| {
-                raised.store(true, Ordering::SeqCst);
+                raised.cancel();
                 Error::Halted
             })
         });
         let mut o = opts(false, skip_on_error);
-        o.halt = Some(flag);
         o.batch_sectors = Some(32); // 1024 is a batch boundary in both modes
-        let res = sweep(&d, &mut r, &iso, &o);
-        let res = res.unwrap_or_else(|e| panic!("skip={skip_on_error}: a stop is not Err: {e:?}"));
+        let out = sweep_with(&op, &d, &mut r, &iso, &o);
+        let res = out.value();
+        let res = res.unwrap_or_else(|| panic!("skip={skip_on_error}: a stop is not Err: {out:?}"));
         assert!(res.halted, "skip={skip_on_error}: the pass must end halted");
         assert!(
             !r.speeds.contains(&0),
@@ -398,18 +396,18 @@ fn a_scoped_resume_of_a_staged_map_adds_its_scope_to_the_earlier_one() {
 }
 
 // A reader whose every read from `bad` on runs `on_fail`, then fails as unreadable media and
-// raises the returned stop flag, so the pass ends there without its damage cooldown.
+// cancels the returned token, so the pass ends there without its damage cooldown.
 fn stops_on_damage(
     sectors: u32,
     bad: u32,
     mut on_fail: impl FnMut() + Send + 'static,
-) -> (Reader, std::sync::Arc<std::sync::atomic::AtomicBool>) {
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let raised = flag.clone();
+) -> (Reader, libfreemkv::Halt) {
+    let op = libfreemkv::Halt::new();
+    let raised = op.clone();
     let r = reader(sectors, move |lba| {
         (lba >= bad).then(|| {
             on_fail();
-            raised.store(true, std::sync::atomic::Ordering::SeqCst);
+            raised.cancel();
             Error::DiscRead {
                 sector: lba as u64,
                 status: None,
@@ -417,7 +415,7 @@ fn stops_on_damage(
             }
         })
     });
-    (r, flag)
+    (r, op)
 }
 
 // Sweeps a 64-sector disc whose reads fail from sector 32 on, and returns the image's bytes
@@ -428,11 +426,11 @@ fn image_past_the_damage(
     on_fail: impl FnMut() + Send + 'static,
 ) -> Vec<u8> {
     let d = disc(64);
-    let (mut r, flag) = stops_on_damage(64, 32, on_fail);
+    let (mut r, op) = stops_on_damage(64, 32, on_fail);
     let mut o = opts(resume, true);
     o.batch_sectors = Some(32);
-    o.halt = Some(flag);
-    let res = sweep(&d, &mut r, iso, &o).expect("a stop is not an error");
+    let res = sweep_with(&op, &d, &mut r, iso, &o);
+    let res = res.value().expect("a stop is not an error");
     assert!(res.halted);
     let map = mapfile::Mapfile::load(&d.mapfile_for(iso)).unwrap();
     assert_eq!(
@@ -556,12 +554,12 @@ fn a_long_gap_fill_is_sent_in_bounded_items() {
     let iso = dir.path().join("fill.iso");
     let sectors = 64 + 70_000u32;
     let d = disc(sectors);
-    let (mut r, flag) = stops_on_damage(sectors, 0, || {});
+    let (mut r, op) = stops_on_damage(sectors, 0, || {});
     let mut o = opts(false, true);
     o.batch_sectors = Some(64);
-    o.halt = Some(flag);
     LONGEST_FILL.with(|m| m.set(0));
-    sweep(&d, &mut r, &iso, &o).expect("a stop is not an error");
+    let res = sweep_with(&op, &d, &mut r, &iso, &o);
+    res.value().expect("a stop is not an error");
     let longest = LONGEST_FILL.with(|m| m.get());
     assert!(0 < longest && longest <= 64 << 20, "{longest}");
     let map = mapfile::Mapfile::load(&d.mapfile_for(&iso)).unwrap();
@@ -790,11 +788,11 @@ fn a_sweep_that_ends_in_damage_restores_the_drive_speed() {
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("speed.iso");
     let d = disc(64);
-    let (mut r, flag) = stops_on_damage(64, 32, || {});
+    let (mut r, op) = stops_on_damage(64, 32, || {});
     let mut o = opts(false, true);
     o.batch_sectors = Some(32);
-    o.halt = Some(flag);
-    sweep(&d, &mut r, &iso, &o).expect("a stop is not an error");
+    let res = sweep_with(&op, &d, &mut r, &iso, &o);
+    res.value().expect("a stop is not an error");
     assert!(r.speeds.contains(&0), "{:?}", r.speeds);
     assert_eq!(r.speeds.last(), Some(&0xFFFF), "{:?}", r.speeds);
 }
@@ -833,21 +831,20 @@ fn a_stop_at_the_last_read_drops_the_queued_batches() {
     let iso = dir.path().join("queued.iso");
     let sectors = 40 * 32u32;
     let d = disc(sectors);
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let raise = flag.clone();
+    let op = libfreemkv::Halt::new();
+    let raise = op.clone();
     let mut r = reader(sectors, move |lba| {
         if lba == 39 * 32 {
-            raise.store(true, std::sync::atomic::Ordering::SeqCst);
+            raise.cancel();
         }
         None
     });
     let mut o = opts(false, true);
     o.batch_sectors = Some(32);
-    o.halt = Some(flag);
     sweep::SLOW_CONSUMER.with(|c| c.set(Some((Duration::from_millis(50), Duration::ZERO))));
-    let res = sweep(&d, &mut r, &iso, &o);
+    let res = sweep_with(&op, &d, &mut r, &iso, &o);
     sweep::SLOW_CONSUMER.with(|c| c.set(None));
-    let res = res.expect("a stop is not an error");
+    let res = res.value().expect("a stop is not an error");
     assert!(res.halted);
     assert!(res.bytes_good < 20 * 32 * 2048, "{}", res.bytes_good);
 }
@@ -1135,12 +1132,16 @@ fn a_stop_before_a_fresh_sweep_keeps_the_old_image() {
         }
         let map_before = std::fs::read(&mf).ok();
         // With no map a resume has nothing to resume, and is a fresh sweep too.
-        let mut o = opts(!mapped, true);
-        o.halt = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            true,
-        )));
-
-        let res = sweep(&d, &mut reader(64, |_| None), &iso, &o).expect("a stop is not an error");
+        let op = libfreemkv::Halt::new();
+        op.cancel();
+        let res = sweep_with(
+            &op,
+            &d,
+            &mut reader(64, |_| None),
+            &iso,
+            &opts(!mapped, true),
+        );
+        let res = res.value().expect("a stop is not an error");
         assert!(res.halted && !res.complete, "mapped={mapped}: {res:?}");
         assert!(
             std::fs::read(&iso).unwrap() == vec![0x5Au8; 64 * 2048],
@@ -1159,20 +1160,18 @@ fn a_stop_before_a_fresh_sweep_keeps_the_old_image() {
 fn a_stop_during_a_dead_bus_read_ends_the_sweep_halted() {
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("dead.iso");
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let raised = flag.clone();
+    let op = libfreemkv::Halt::new();
+    let raised = op.clone();
     let mut r = reader(64, move |_| {
-        raised.store(true, std::sync::atomic::Ordering::SeqCst);
+        raised.cancel();
         Some(Error::ScsiError {
             opcode: libfreemkv::scsi::SCSI_READ_10,
             status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
             sense: None,
         })
     });
-    let mut o = opts(false, true);
-    o.halt = Some(flag);
-    let res = sweep(&disc(64), &mut r, &iso, &o);
-    assert!(res.as_ref().is_ok_and(|r| r.halted), "{res:?}");
+    let res = sweep_with(&op, &disc(64), &mut r, &iso, &opts(false, true));
+    assert!(res.value().is_some_and(|r| r.halted), "{res:?}");
 }
 
 // A resumed pass stamps the drive's disc on the map only when it was shown to be the
@@ -1199,15 +1198,17 @@ fn an_unproven_disc_is_not_stamped_on_a_resumed_map() {
             sectors: 8192,
             before,
         };
-        let mut o = opts(true, true);
-        o.halt = stop.then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
-        let res = sweep(&d, &mut r, &iso, &o);
+        let op = libfreemkv::Halt::new();
+        if stop {
+            op.cancel();
+        }
+        let res = sweep_with(&op, &d, &mut r, &iso, &opts(true, true));
         let map = mapfile::Mapfile::load(&d.mapfile_for(&iso)).unwrap();
         (res, map.disc_hash().map(str::to_string))
     };
 
     let (res, hash) = stamped(b'B', true, Box::new(|_, _| None));
-    assert!(res.as_ref().is_ok_and(|r| r.halted), "{res:?}");
+    assert!(res.value().is_some_and(|r| r.halted), "{res:?}");
     assert_eq!(hash, None, "after a Stop");
 
     let dead: Before = Box::new(|_, _| {
@@ -1218,7 +1219,7 @@ fn an_unproven_disc_is_not_stamped_on_a_resumed_map() {
         })
     });
     let (res, hash) = stamped(b'B', false, dead);
-    assert!(res.is_err(), "{res:?}");
+    assert!(matches!(res, EngineOutcome::Failed(_)), "{res:?}");
     assert_eq!(hash, None, "over a dead bus");
 
     let unreadable: Before = Box::new(|lba, count| {
@@ -1233,11 +1234,11 @@ fn an_unproven_disc_is_not_stamped_on_a_resumed_map() {
         })
     });
     let (res, hash) = stamped(b'B', false, unreadable);
-    res.expect("the pass goes on");
+    assert!(matches!(res, EngineOutcome::Done(_)), "{res:?}");
     assert_eq!(hash, None, "with a descriptor that does not read");
 
     let (res, hash) = stamped(b'A', false, Box::new(|_, _| None));
-    res.expect("the same disc");
+    assert!(matches!(res, EngineOutcome::Done(_)), "{res:?}");
     assert_eq!(
         hash,
         Some("b".repeat(40)),
@@ -1263,19 +1264,20 @@ fn a_hung_output_reports_the_pending_of_its_own_scope() {
                 .unwrap();
             m.flush().unwrap();
         }
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let raise = flag.clone();
+        let op = libfreemkv::Halt::new();
+        let raise = op.clone();
         let mut r = reader(4096, move |lba| {
             if lba == 1056 {
-                raise.store(true, std::sync::atomic::Ordering::SeqCst);
+                raise.cancel();
             }
             None
         });
         let mut o = opts(resume, true);
         o.batch_sectors = Some(32);
-        o.halt = Some(flag);
         sweep::SLOW_CONSUMER.with(|c| c.set(Some((Duration::from_secs(12), Duration::ZERO))));
-        let res = sweep_scoped(&d, &mut r, &iso, &o, &[(1024, 64)]);
+        let scope = Some(sector_scope_to_bytes(&[(1024, 64)]));
+        let halt = EngineHalt::new(&op, None);
+        let res = sweep_titled(&d, &mut r, &iso, &o, scope, &halt, None);
         sweep::SLOW_CONSUMER.with(|c| c.set(None));
         let res = res.expect("a stop is not an error");
         assert!(res.halted, "resume={resume}");
@@ -1826,10 +1828,10 @@ fn a_stop_during_a_failed_read_ends_the_sweep_halted() {
     for (skip_on_error, sense_key, asc) in [(false, 0x03u8, 0x11u8), (true, 0x06, 0x28)] {
         let dir = tempfile::tempdir().unwrap();
         let iso = dir.path().join("failed.iso");
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let raised = flag.clone();
+        let op = libfreemkv::Halt::new();
+        let raised = op.clone();
         let mut r = reader(64, move |lba| {
-            raised.store(true, std::sync::atomic::Ordering::SeqCst);
+            raised.cancel();
             Some(Error::DiscRead {
                 sector: u64::from(lba),
                 status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
@@ -1840,10 +1842,8 @@ fn a_stop_during_a_failed_read_ends_the_sweep_halted() {
                 }),
             })
         });
-        let mut o = opts(false, skip_on_error);
-        o.halt = Some(flag);
-        let res = sweep(&disc(64), &mut r, &iso, &o);
-        assert!(res.as_ref().is_ok_and(|r| r.halted), "{res:?}");
+        let res = sweep_with(&op, &disc(64), &mut r, &iso, &opts(false, skip_on_error));
+        assert!(res.value().is_some_and(|r| r.halted), "{res:?}");
         let map = mapfile::Mapfile::load(&disc(64).mapfile_for(&iso)).unwrap();
         assert_eq!(
             map.ranges_with(&[mapfile::SectorStatus::NonTried]),

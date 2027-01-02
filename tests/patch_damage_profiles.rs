@@ -12,7 +12,7 @@ mod ticks;
 
 use disc::blank_disc;
 use fn_reader::fn_reader;
-use freemkv_engine::test_api::{CopyOptions, PatchOptions};
+use freemkv_engine::test_api::{CopyOptions, PatchOptions, patch_with};
 use freemkv_engine::{Mapfile, SectorStatus};
 use libfreemkv::ScsiSense;
 use libfreemkv::error::Error;
@@ -20,8 +20,6 @@ use libfreemkv::progress::PassKind;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use ticks::Ticks;
 
 const SECTOR: u64 = 2048;
@@ -306,12 +304,12 @@ fn patch_block_sectors_zero_does_not_busy_spin() {
     let iso = dir.path().join("disc.iso");
     plant(&iso, sectors, &(100..110));
 
-    let halt = Arc::new(AtomicBool::new(false));
+    let op = libfreemkv::Halt::new();
     let mut counts = Vec::new();
     let mut reader = fn_reader(sectors, |_, count, buf| {
         counts.push(count);
         if counts.len() >= READ_BUDGET {
-            halt.store(true, Ordering::Relaxed);
+            op.cancel();
         }
         buf.fill(0);
         Ok(())
@@ -319,13 +317,11 @@ fn patch_block_sectors_zero_does_not_busy_spin() {
     let ticks = Ticks::default();
     let opts = PatchOptions {
         block_sectors: Some(0),
-        wedged_threshold: 0,
         progress: Some(&ticks),
-        halt: Some(halt.clone()),
         ..Default::default()
     };
-    let out = freemkv_engine::test_api::patch(&blank_disc(sectors), &mut reader, &iso, &opts)
-        .expect("patch returns Ok");
+    let out = patch_with(&op, &blank_disc(sectors), &mut reader, &iso, &opts);
+    let out = out.value().expect("patch returns Ok");
 
     assert!(!out.halted, "the pass used up its {READ_BUDGET} reads");
     assert!(counts.iter().all(|&count| count >= 1), "{counts:?}");

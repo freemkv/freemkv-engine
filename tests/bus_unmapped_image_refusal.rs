@@ -143,7 +143,7 @@ fn patch_refuses_to_write_into_an_existing_image() {
         let mut mf = Mapfile::create(&mf_path, total, "test").unwrap();
         mf.record(0, total, SectorStatus::NonTrimmed).unwrap();
     }
-    let popts = PatchOptions::for_patch_pass(false, None, None);
+    let popts = PatchOptions::for_patch_pass(false, None);
     let Err(err) = freemkv_engine::test_api::patch(&disc(), &mut lost_clip(), &iso, &popts) else {
         panic!("{SPEC_BD_3_7_NOTE}");
     };

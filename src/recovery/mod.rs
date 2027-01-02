@@ -46,7 +46,7 @@ mod pass_abort_tests;
 // left unread, the pass is a patch of the damaged sectors. An image with nothing left to do is
 // kept; bytes past the disc's end are cut once the image was shown to be of the disc in the
 // drive. One of the other raw/decrypt mode is overwritten; one known to be another disc's is
-// refused (E6011). `halt` already holds `opts.halt`. Reports `main_title` (an index into
+// refused (E6011). Reports `main_title` (an index into
 // `disc.titles`; `None`: title 0) as the main title in its sweep's or patch's progress.
 pub(crate) fn copy_titled(
     disc: &libfreemkv::Disc,
@@ -214,7 +214,6 @@ pub(crate) fn copy_titled(
         batch_sectors: None,
         skip_on_error: opts.multipass,
         progress: opts.progress,
-        halt: opts.halt.clone(),
         keys: opts.keys.clone(),
     };
     sweep_titled(disc, reader, path, &sweep_opts, None, halt, main_title)
@@ -282,7 +281,7 @@ fn patch_internal(
 ) -> Result<CopyResult> {
     let patch_opts = PatchOptions {
         keys: opts.keys.clone(),
-        ..PatchOptions::for_patch_pass(opts.decrypt, opts.progress, opts.halt.clone())
+        ..PatchOptions::for_patch_pass(opts.decrypt, opts.progress)
     };
     let pr = patch::patch_titled(disc, reader, path, &patch_opts, halt, main_title, None)?;
     if pr.wedged_exit {
@@ -318,7 +317,7 @@ thread_local! {
     pub(crate) static FIRST_BLANKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-// A sweep under `halt`, which already holds `opts.halt`, reporting `main_title` (an index into
+// A sweep under `halt`, reporting `main_title` (an index into
 // `disc.titles`; `None`: title 0) as the main title in its progress.
 pub(crate) fn sweep_titled(
     disc: &libfreemkv::Disc,
@@ -338,7 +337,6 @@ pub struct CopyOptions<'a> {
     pub decrypt: bool,
     pub multipass: bool,
     pub progress: Option<&'a dyn libfreemkv::Events>,
-    pub halt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The rip's up-front key set (KU §3.2): a decrypting pass reads through its whole-disc
     /// reader and gates on it, with no lookup. `None` holds no key: a decrypting pass over an
     /// AACS disc refuses (E7022) whatever keys the disc banked (KU-X1).
@@ -412,9 +410,6 @@ pub struct SweepOptions<'a> {
     pub batch_sectors: Option<u16>,
     pub skip_on_error: bool,
     pub progress: Option<&'a dyn libfreemkv::Events>,
-    /// Another stop, for the entries of `test_api`: a run stops through its own halt.
-    #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
-    pub halt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The rip's up-front key set (KU §3.2): a decrypting pass reads through its whole-disc
     /// reader and gates on it, with no lookup. `None` holds no key: a decrypting pass over an
     /// AACS disc refuses (E7022) whatever keys the disc banked (KU-X1).
@@ -429,21 +424,12 @@ pub struct PatchOptions<'a> {
     /// (1 → Scrape, >1 → Trim). It does NOT size any read: the handler chain
     /// owns read sizing and bisection.
     pub block_sectors: Option<u16>,
-    /// Diagnostics only — logged as `recovery=` at pass start and read by
-    /// nothing. Per-read effort is the handler chain's `ReadParams`.
-    pub full_recovery: bool,
     /// Labels the reported [`PassKind`](libfreemkv::progress::PassKind) only.
     /// It does NOT order the walk: `PatchCtx::run` sorts the bad ranges by
     /// (size desc, pos asc), a total order over disjoint runs, so any
     /// pre-ordering is unobservable.
     pub reverse: bool,
-    /// Diagnostics only: logged at pass start. Nothing counts wedged reads against it;
-    /// [`PatchOutcome::wedged_exit`] is set from a handler's transport fault.
-    pub wedged_threshold: u64,
     pub progress: Option<&'a dyn libfreemkv::Events>,
-    /// Another stop, for the entries of `test_api`: a run stops through its own halt.
-    #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
-    pub halt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The rip's up-front key set (KU §3.2): a decrypting pass reads through its whole-disc
     /// reader and gates on it, with no lookup. `None` holds no key: a decrypting pass over an
     /// AACS disc refuses (E7022) whatever keys the disc banked (KU-X1).
@@ -454,19 +440,12 @@ impl<'a> PatchOptions<'a> {
     /// `multipass_rip`'s patch loop and the staged pass in `plan.rs`) so they can't drift
     /// apart on a future tuning change. None of its values sizes a read or ends a pass: see
     /// each field.
-    pub fn for_patch_pass(
-        decrypt: bool,
-        progress: Option<&'a dyn libfreemkv::Events>,
-        halt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Self {
+    pub fn for_patch_pass(decrypt: bool, progress: Option<&'a dyn libfreemkv::Events>) -> Self {
         PatchOptions {
             decrypt,
             block_sectors: Some(32),
-            full_recovery: true,
             reverse: true,
-            wedged_threshold: 50,
             progress,
-            halt,
             keys: None,
         }
     }

@@ -48,7 +48,7 @@ fn patch_refuses_an_image_shorter_than_the_mapfile_describes() {
     // …but the image on disk is half that long.
     std::fs::write(&iso, vec![0u8; (full / 2) as usize]).unwrap();
 
-    let opts = PatchOptions::for_patch_pass(true, None, None);
+    let opts = PatchOptions::for_patch_pass(true, None);
     let err = match patch(&disc, &mut NoReader, &iso, &opts) {
         Err(e) => e,
         Ok(_) => panic!("a truncated image must not be patched and called good"),
@@ -91,7 +91,7 @@ fn patch_refuses_a_mapfile_that_does_not_cover_the_disc() {
     // is satisfied — this must still be refused.
     std::fs::write(&iso, vec![0u8; half as usize]).unwrap();
 
-    let opts = PatchOptions::for_patch_pass(true, None, None);
+    let opts = PatchOptions::for_patch_pass(true, None);
     let err = match patch(&disc, &mut NoReader, &iso, &opts) {
         Err(e) => e,
         Ok(out) => panic!(
@@ -129,7 +129,7 @@ fn patch_accepts_an_image_of_the_length_the_mapfile_describes() {
 
     // Nothing bad to patch, so this returns without reading a sector; any
     // refusal at all (not just ImageTruncated) fails the healthy resume.
-    let opts = PatchOptions::for_patch_pass(true, None, None);
+    let opts = PatchOptions::for_patch_pass(true, None);
     let out = match patch(&disc, &mut NoReader, &iso, &opts) {
         Ok(out) => out,
         Err(e) => panic!("an image of exactly the right length must be accepted: {e:?}"),
@@ -176,7 +176,7 @@ fn patch_no_work_on_large_media_never_reads_source() {
             &disc,
             &mut source,
             &iso,
-            &PatchOptions::for_patch_pass(true, None, None),
+            &PatchOptions::for_patch_pass(true, None),
         )
         .unwrap();
         assert_eq!(source.reads, 0, "{mode}: no metadata or payload read");
@@ -221,48 +221,30 @@ impl libfreemkv::SectorSource for NoWorkSource {
 fn patch_no_work_precancelled_stops_before_source_reads() {
     let mut missed = Vec::new();
     for (decrypt, with_keys) in [(true, true), (true, false), (false, true), (false, false)] {
-        for entry in ["op", "extra", "legacy"] {
-            let dir = tempfile::tempdir().unwrap();
-            let iso = dir.path().join("disc.iso");
-            let disc = guard_disc(4096);
-            let full = disc.capacity_bytes;
-            let map_path = disc.mapfile_for(&iso);
-            let mut map = mapfile::Mapfile::create(&map_path, full, "vTEST").unwrap();
-            map.record(0, full, mapfile::SectorStatus::Finished)
-                .unwrap();
-            map.flush().unwrap();
-            let image = vec![0xA5; full as usize];
-            std::fs::write(&iso, &image).unwrap();
-            let before = std::fs::read(&map_path).unwrap();
-            let op = libfreemkv::Halt::new();
-            let mut opts = PatchOptions::for_patch_pass(decrypt, None, None);
-            opts.keys = with_keys.then(libfreemkv::keys::KeyRing::none);
-            if entry == "op" {
-                op.cancel();
-            } else {
-                opts.halt = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                    true,
-                )));
-            }
-            let mut source = NoWorkSource { reads: 0 };
-            if entry == "legacy" {
-                let result = patch(&disc, &mut source, &iso, &opts);
-                if !matches!(result, Err(Error::Halted)) {
-                    missed.push(format!(
-                        "{entry}, decrypt={decrypt}, keys={with_keys}: {result:?}"
-                    ));
-                }
-            } else {
-                let result = patch_with(&op, &disc, &mut source, &iso, &opts);
-                if !matches!(result, crate::EngineOutcome::Stopped(None)) {
-                    missed.push(format!(
-                        "{entry}, decrypt={decrypt}, keys={with_keys}: {result:?}"
-                    ));
-                }
-            }
-            assert_eq!(source.reads, 0, "{entry}");
-            assert_eq!(std::fs::read(&iso).unwrap(), image, "{entry}");
-            assert_eq!(std::fs::read(&map_path).unwrap(), before, "{entry}");
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        let disc = guard_disc(4096);
+        let full = disc.capacity_bytes;
+        let map_path = disc.mapfile_for(&iso);
+        let mut map = mapfile::Mapfile::create(&map_path, full, "vTEST").unwrap();
+        map.record(0, full, mapfile::SectorStatus::Finished)
+            .unwrap();
+        map.flush().unwrap();
+        let image = vec![0xA5; full as usize];
+        std::fs::write(&iso, &image).unwrap();
+        let before = std::fs::read(&map_path).unwrap();
+        let op = libfreemkv::Halt::new();
+        let mut opts = PatchOptions::for_patch_pass(decrypt, None);
+        opts.keys = with_keys.then(libfreemkv::keys::KeyRing::none);
+        op.cancel();
+        let mut source = NoWorkSource { reads: 0 };
+        let result = patch_with(&op, &disc, &mut source, &iso, &opts);
+        let case = format!("decrypt={decrypt}, keys={with_keys}");
+        assert_eq!(source.reads, 0, "{case}");
+        assert!(std::fs::read(&iso).unwrap() == image, "{case}");
+        assert_eq!(std::fs::read(&map_path).unwrap(), before, "{case}");
+        if !matches!(result, crate::EngineOutcome::Stopped(None)) {
+            missed.push(format!("{case}: {result:?}"));
         }
     }
     assert!(
@@ -277,7 +259,7 @@ fn patch_no_work_still_refuses_invalid_inputs_before_source_reads() {
         let dir = tempfile::tempdir().unwrap();
         let iso = dir.path().join("disc.iso");
         let mut disc = guard_disc(4096);
-        let mut opts = PatchOptions::for_patch_pass(true, None, None);
+        let mut opts = PatchOptions::for_patch_pass(true, None);
         if gate == "identity" {
             use crate::test_fixtures::{Answer, Calls, K1, bd_image, resolve};
             let fx = bd_image(&[Some(K1)], 1);
@@ -368,7 +350,7 @@ fn patch_nonempty_decrypted_work_keeps_names_and_writes_plaintext() {
     map.record(0, full, mapfile::SectorStatus::NonTrimmed)
         .unwrap();
     map.flush().unwrap();
-    let mut opts = PatchOptions::for_patch_pass(true, None, None);
+    let mut opts = PatchOptions::for_patch_pass(true, None);
     opts.keys = Some(keys);
     let out = patch(&fx.disc, &mut fx.source(), &iso, &opts).unwrap();
     assert_eq!(
@@ -422,7 +404,7 @@ fn patch_does_not_apply_the_truncation_gate_to_a_non_regular_destination() {
         0,
         "precondition: the character device measures as zero-length"
     );
-    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let opts = PatchOptions::for_patch_pass(false, None);
     let r = patch(&disc, &mut NoReader, dev_null, &opts);
     let _ = std::fs::remove_file(&mapfile_path);
     match r {
@@ -624,7 +606,7 @@ fn trace_two_range_pass(tag: &str, a: (u32, u32), b: (u32, u32)) -> Vec<u32> {
     std::fs::write(&iso, vec![0u8; full as usize]).unwrap();
 
     let mut reader = TraceReader { lbas: Vec::new() };
-    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let opts = PatchOptions::for_patch_pass(false, None);
     patch(&disc, &mut reader, &iso, &opts).expect("the pass itself must complete");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -820,7 +802,7 @@ fn a_poisoned_snapshot_lock_does_not_cascade_the_panic() {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     };
-    let opts = PatchOptions::for_patch_pass(true, Some(&reporter), None);
+    let opts = PatchOptions::for_patch_pass(true, Some(&reporter));
     let state = PatchLoopState::new(0, 1, 0);
     let disc = guard_disc(4);
     assert!(!report_patch_progress(
@@ -871,7 +853,7 @@ fn patch_bad_sectors(tag: &str, lbas: &[u32], reader: &mut FixedErrReader) -> Pa
     }
     mf.flush().unwrap();
     std::fs::write(&iso, vec![0u8; full as usize]).unwrap();
-    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let opts = PatchOptions::for_patch_pass(false, None);
     patch(&disc, reader, &iso, &opts).expect("a dead bus ends the pass, it does not fail it")
 }
 
@@ -1071,7 +1053,7 @@ fn skipped_damage_does_not_hold_the_bar_short() {
             *done.lock().unwrap() = Some((p.work_done, p.work_total));
         }
     };
-    let opts = PatchOptions::for_patch_pass(true, Some(&reporter), None);
+    let opts = PatchOptions::for_patch_pass(true, Some(&reporter));
     let state = PatchLoopState {
         skipped: 2048,
         ..PatchLoopState::new(0, 1, 3 * 2048)
@@ -1336,7 +1318,7 @@ fn sense_error(lba: u32, sense_key: u8, asc: u8) -> Error {
 fn a_patch_keeps_the_excess_of_an_image_it_cannot_compare() {
     let disc = guard_disc(8);
     let (_dir, iso) = scratch_patch(&disc, &[0u8; 12 * 2048], |_| {});
-    let opts = PatchOptions::for_patch_pass(true, None, None);
+    let opts = PatchOptions::for_patch_pass(true, None);
     patch(&disc, &mut NoReader, &iso, &opts).expect("nothing to read");
     assert_eq!(std::fs::metadata(&iso).unwrap().len(), 12 * 2048);
 }
@@ -1357,7 +1339,7 @@ fn patch_refuses_an_image_of_the_other_mode() {
             before: |_: u32, _: u16| None,
         };
         // A raw pass (`decrypt: false`).
-        let opts = PatchOptions::for_patch_pass(false, None, None);
+        let opts = PatchOptions::for_patch_pass(false, None);
         let r = patch(&disc, &mut reader, &iso, &opts);
         (r, std::fs::read(&iso).unwrap())
     };
@@ -1375,18 +1357,18 @@ fn patch_refuses_an_image_of_the_other_mode() {
 fn a_stop_during_the_last_read_is_a_stop_without_a_reporter() {
     let disc = guard_disc(2000);
     let (_dir, iso) = scratch_patch(&disc, &vec![0u8; 2000 * 2048], |map| bad_at(map, &[100]));
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let raise = flag.clone();
+    let op = libfreemkv::Halt::new();
+    let raise = op.clone();
     let mut reader = Scripted {
         fill: 0x5A,
         before: move |_: u32, _: u16| {
-            raise.store(true, std::sync::atomic::Ordering::SeqCst);
+            raise.cancel();
             None
         },
     };
-    let opts = PatchOptions::for_patch_pass(false, None, Some(flag));
-    let out = patch(&disc, &mut reader, &iso, &opts).expect("a stop is not an error");
-    assert!(out.halted);
+    let opts = PatchOptions::for_patch_pass(false, None);
+    let out = patch_with(&op, &disc, &mut reader, &iso, &opts);
+    assert!(out.value().expect("a stop is not an error").halted);
 }
 
 // Once the image cannot be written the pass ends at the next read, not at the next recovery.
@@ -1417,7 +1399,7 @@ fn a_failed_write_ends_the_pass_at_the_next_read() {
             })
         },
     };
-    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let opts = PatchOptions::for_patch_pass(false, None);
     let r = patch(&disc, &mut reader, &iso, &opts);
     assert!(matches!(r, Err(Error::IoError { .. })), "{r:?}");
     assert!(failed < 20, "{failed} reads after the write failed");
@@ -1434,7 +1416,7 @@ fn reported_work(bad: &[u32], before: impl FnMut(u32, u16) -> Option<Error> + Se
         }
     };
     let mut reader = Scripted { fill: 0x5A, before };
-    let opts = PatchOptions::for_patch_pass(false, Some(&reporter), None);
+    let opts = PatchOptions::for_patch_pass(false, Some(&reporter));
     patch(&disc, &mut reader, &iso, &opts).expect("the pass completes");
     done.lock().unwrap().clone()
 }
@@ -1520,7 +1502,7 @@ fn patch_after_unit_attention(
         reported: false,
         bad_reads: 0,
     };
-    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let opts = PatchOptions::for_patch_pass(false, None);
     let r = patch(&disc, &mut reader, &iso, &opts);
     let map = mapfile::Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
     let bad = map.ranges_with(&[mapfile::SectorStatus::NonTrimmed]);
@@ -1589,7 +1571,7 @@ fn patch_labelled(
         sectors: 200,
         before,
     };
-    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let opts = PatchOptions::for_patch_pass(false, None);
     let r = patch(&disc, &mut reader, &iso, &opts);
     let map = mapfile::Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
     let bad = map.ranges_with(&[mapfile::SectorStatus::NonTrimmed]);
@@ -1651,7 +1633,7 @@ fn a_patch_with_nothing_to_do_checks_the_disc_before_it_cuts() {
             sectors: 200,
             before: Box::new(|_, _| None),
         };
-        let opts = PatchOptions::for_patch_pass(false, None, None);
+        let opts = PatchOptions::for_patch_pass(false, None);
         let r = patch(&disc, &mut reader, &iso, &opts);
         (r, std::fs::read(&iso).unwrap())
     };
@@ -1692,7 +1674,7 @@ fn a_patch_keeps_the_excess_when_no_descriptor_was_read() {
         sectors: 200,
         before: Box::new(|_, _| None),
     };
-    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let opts = PatchOptions::for_patch_pass(false, None);
     patch(&disc, &mut reader, &iso, &opts).expect("nothing to compare");
     assert_eq!(std::fs::metadata(&iso).unwrap().len(), 210 * 2048);
 }
@@ -1722,8 +1704,8 @@ fn a_stop_during_the_last_check_of_the_disc_is_a_stop() {
     let mut image = vec![0u8; 200 * 2048];
     image[16 * 2048..48 * 2048].fill(0x33);
     let (_dir, iso) = scratch_patch(&disc, &image, |map| bad_at(map, &[100, 150]));
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let raise = flag.clone();
+    let op = libfreemkv::Halt::new();
+    let raise = op.clone();
     let (mut first, mut checks) = (true, 0);
     let mut reader = Scripted {
         fill: 0x33,
@@ -1736,14 +1718,14 @@ fn a_stop_during_the_last_check_of_the_disc_is_a_stop() {
             }
             checks += 1;
             if checks == 3 {
-                raise.store(true, std::sync::atomic::Ordering::SeqCst);
+                raise.cancel();
             }
             Some(sense_error(lba, 0x03, 0x11))
         },
     };
-    let opts = PatchOptions::for_patch_pass(false, None, Some(flag));
-    let out = patch(&disc, &mut reader, &iso, &opts).expect("a Stop is not an error");
-    assert!(out.halted);
+    let opts = PatchOptions::for_patch_pass(false, None);
+    let out = patch_with(&op, &disc, &mut reader, &iso, &opts);
+    assert!(out.value().expect("a Stop is not an error").halted);
     let map = mapfile::Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
     assert_eq!(
         map.ranges_with(&[mapfile::SectorStatus::NonTrimmed]),
@@ -1771,7 +1753,7 @@ fn patch_with_part_of_the_descriptors(
                 .then(|| sense_error(lba, 0x03, 0x11))
         },
     };
-    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let opts = PatchOptions::for_patch_pass(false, None);
     let r = patch(&disc, &mut reader, &iso, &opts);
     let map = mapfile::Mapfile::load(&disc.mapfile_for(&iso)).unwrap();
     (r, map.ranges_with(&[mapfile::SectorStatus::NonTrimmed]))
@@ -1819,7 +1801,7 @@ fn a_scoped_patch_lists_only_its_own_damage() {
         fill: 0x5A,
         before: |lba: u32, _: u16| Some(sense_error(lba, 0x03, 0x11)),
     };
-    let opts = PatchOptions::for_patch_pass(false, Some(&reporter), None);
+    let opts = PatchOptions::for_patch_pass(false, Some(&reporter));
     patch_titled(
         &disc,
         &mut reader,
@@ -2073,7 +2055,7 @@ fn a_stopped_patch_on_an_abandoned_output_reports_the_blanked_units_it_saved() {
         },
     };
     let halt = crate::EngineHalt::new(&op, None);
-    let opts = PatchOptions::for_patch_pass(false, None, None);
+    let opts = PatchOptions::for_patch_pass(false, None);
     crate::recovery::FIRST_BLANKED.set(40);
     crate::recovery::TEARDOWN_ERROR.set(Some(|| Error::Halted));
     let out = patch_titled(&disc, &mut reader, &iso, &opts, &halt, None, None);

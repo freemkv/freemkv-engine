@@ -1,11 +1,9 @@
 //! The engine's one cancellation view (stop design v5 §4.2) and the result shape of its
 //! `_with` entries (§2.6).
 //!
-//! [`EngineHalt`] is the op token OR'd with an optional narrower flag (the option structs'
-//! `halt` fields, unchanged) and, on the entries that take a Sink (remux, multipass, recovery),
-//! its `should_cancel` probe.
-//! Every cancellation read in engine production code goes through
-//! [`EngineHalt::is_cancelled`]; the patch pass latch is exempt (§4.2).
+//! [`EngineHalt`] is the op token OR'd with an optional narrower flag and, on the entries that
+//! take a Sink (remux, multipass, recovery), its `should_cancel` probe. Every cancellation read
+//! in engine production code goes through [`EngineHalt::is_cancelled`]; the patch pass latch is exempt (§4.2).
 
 use crate::sink::Sink;
 use libfreemkv::halt::{Halt, WAIT_SLICE};
@@ -65,7 +63,7 @@ impl std::fmt::Debug for EngineHalt<'_> {
 }
 
 impl EngineHalt<'static> {
-    /// The view a `_with` entry builds from its `&Halt` and the options' `halt` field.
+    /// The view a `_with` entry builds from its `&Halt` and an optional narrower flag.
     pub(crate) fn new(op: &Halt, extra: Option<Arc<AtomicBool>>) -> Self {
         Self {
             op: op.clone(),

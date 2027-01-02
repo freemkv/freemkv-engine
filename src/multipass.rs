@@ -428,7 +428,6 @@ pub(crate) fn recover(
             batch_sectors: None,
             skip_on_error: true,
             progress: Some(&bridge),
-            halt: None,
             keys: job.keys.clone(),
         };
         let mut reads = DriveReads {
@@ -536,7 +535,7 @@ pub(crate) fn recover(
             let bridge = ProgressBridge::new(sink);
             let patch_opts = PatchOptions {
                 keys: job.keys.clone(),
-                ..PatchOptions::for_patch_pass(!job.raw, Some(&bridge), None)
+                ..PatchOptions::for_patch_pass(!job.raw, Some(&bridge))
             };
             let mut reads = DriveReads {
                 inner: host.reader(),
@@ -818,14 +817,13 @@ pub(crate) fn one_pass(
     job: &Job,
     multipass: bool,
     sink: &dyn Sink,
-    (halt, op): (&crate::EngineHalt<'_>, &libfreemkv::Halt),
+    halt: &crate::EngineHalt<'_>,
 ) -> crate::Result<crate::CopyResult> {
     let bridge = ProgressBridge::new(sink);
     let opts = CopyOptions {
         decrypt: !job.raw,
         multipass,
         progress: Some(&bridge),
-        halt: Some(op.as_arc().clone()),
         keys: job.keys.clone(),
     };
     let main_title = progress_main_title(disc, job);

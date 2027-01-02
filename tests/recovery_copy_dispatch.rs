@@ -6,14 +6,14 @@
 mod disc;
 
 use disc::blank_disc;
-use freemkv_engine::test_api::{CopyOptions, SweepOptions};
+use freemkv_engine::test_api::{CopyOptions, SweepOptions, patch_with, sweep_with};
 use freemkv_engine::{Mapfile, SectorStatus};
 use libfreemkv::disc::AacsState;
-use libfreemkv::{ContentFormat, Disc, DiscFormat};
+use libfreemkv::{ContentFormat, Disc, DiscFormat, Halt};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 // What a pass asked of the drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,8 +33,8 @@ enum DriveEvent {
 struct MockReader {
     sectors: u32,
     bad: HashSet<u32>,
-    /// A halt flag to raise once this many reads were asked for.
-    halt_after: Option<(usize, Arc<AtomicBool>)>,
+    /// A token to cancel once this many reads were asked for.
+    halt_after: Option<(usize, Halt)>,
     events: Vec<DriveEvent>,
 }
 
@@ -89,7 +89,7 @@ impl libfreemkv::sector::SectorSource for MockReader {
         if let Some((after, halt)) = &self.halt_after
             && self.reads().len() >= *after
         {
-            halt.store(true, Ordering::Relaxed);
+            halt.cancel();
         }
         if let Some(bad) = bad {
             return Err(libfreemkv::error::Error::DiscRead {
@@ -962,12 +962,12 @@ fn resume_with_pre_existing_unreadable_is_not_complete() {
 // polls `should_cancel()`; it used to discard the answer.
 #[test]
 fn cancelling_reporter_stops_the_patch_chain_promptly() {
-    // A front end that stops on the very first tick, through the pass's halt flag.
-    struct CancelNow(Arc<AtomicBool>);
+    // A front end that stops on the very first tick.
+    struct CancelNow(Halt);
     impl libfreemkv::Events for CancelNow {
         fn event(&self, e: &libfreemkv::Event<'_>) {
             if let libfreemkv::Event::Pass(_) = e {
-                self.0.store(true, Ordering::Relaxed);
+                self.0.cancel();
             }
         }
     }
@@ -983,11 +983,11 @@ fn cancelling_reporter_stops_the_patch_chain_promptly() {
 
     // Pass N: patch that bad range with a reporter that cancels immediately.
     let mut reader = MockReader::with_bad(sectors, 100..160);
-    let stop = Arc::new(AtomicBool::new(false));
-    let reporter = CancelNow(stop.clone());
-    let popts =
-        freemkv_engine::test_api::PatchOptions::for_patch_pass(false, Some(&reporter), Some(stop));
-    let out = freemkv_engine::test_api::patch(&disc, &mut reader, &iso_path, &popts).unwrap();
+    let op = Halt::new();
+    let reporter = CancelNow(op.clone());
+    let popts = freemkv_engine::test_api::PatchOptions::for_patch_pass(false, Some(&reporter));
+    let out = patch_with(&op, &disc, &mut reader, &iso_path, &popts);
+    let out = out.value().unwrap();
 
     let n = reader.reads().len();
     assert!(out.halted, "a cancelling reporter must halt the pass");
@@ -1083,7 +1083,7 @@ fn unaligned_mapfile_ranges_never_produce_unaligned_records() {
     std::fs::write(&iso_path, vec![0u8; sectors as usize * 2048]).unwrap();
 
     let mut reader = MockReader::clean(sectors);
-    let popts = freemkv_engine::test_api::PatchOptions::for_patch_pass(false, None, None);
+    let popts = freemkv_engine::test_api::PatchOptions::for_patch_pass(false, None);
     freemkv_engine::test_api::patch(&disc, &mut reader, &iso_path, &popts).unwrap();
 
     let after = Mapfile::load(&mf_path).unwrap();
@@ -1198,7 +1198,7 @@ fn mapfile_from_a_different_disc_is_refused() {
     // The same guard must hold for a DIRECT patch() call: `patch` is half of
     // the exposed sweep/patch pair a front-end drives itself on resume, and
     // it used to trust the loaded mapfile without checking disc identity.
-    let patch_opts = freemkv_engine::test_api::PatchOptions::for_patch_pass(false, None, None);
+    let patch_opts = freemkv_engine::test_api::PatchOptions::for_patch_pass(false, None);
     let r = freemkv_engine::test_api::patch(&disc_b, &mut reader, &iso_path, &patch_opts);
     assert!(
         matches!(
@@ -1266,16 +1266,12 @@ fn a_fresh_sweep_truncates_the_image_left_by_a_previous_run() {
     // The previous disc's image, every byte recognisable.
     std::fs::write(&iso_path, vec![0xFFu8; total as usize]).unwrap();
 
-    let halt = Arc::new(AtomicBool::new(false));
+    let op = Halt::new();
     let mut reader = MockReader::clean(sectors);
-    reader.halt_after = Some((2, halt.clone()));
-    let opts = SweepOptions {
-        resume: false,
-        halt: Some(halt),
-        ..plain_sweep_opts(false, true)
-    };
-    let r =
-        freemkv_engine::test_api::sweep(&disc, &mut reader, &iso_path, &opts).expect("fresh sweep");
+    reader.halt_after = Some((2, op.clone()));
+    let opts = plain_sweep_opts(false, true);
+    let r = sweep_with(&op, &disc, &mut reader, &iso_path, &opts);
+    let r = r.value().expect("fresh sweep");
     assert!(
         r.halted,
         "the premise of this test is a region the sweep never reaches — if it \
@@ -1310,15 +1306,12 @@ fn a_resume_into_an_empty_image_pre_sizes_it_to_the_disc() {
     std::fs::write(&iso_path, b"").unwrap();
     plant_map(&disc, &iso_path, &[]);
 
-    let halt = Arc::new(AtomicBool::new(false));
+    let op = Halt::new();
     let mut reader = MockReader::clean(sectors);
-    reader.halt_after = Some((2, halt.clone()));
-    let opts = SweepOptions {
-        halt: Some(halt),
-        ..plain_sweep_opts(true, true)
-    };
-    let r = freemkv_engine::test_api::sweep(&disc, &mut reader, &iso_path, &opts)
-        .expect("resume sweep");
+    reader.halt_after = Some((2, op.clone()));
+    let opts = plain_sweep_opts(true, true);
+    let r = sweep_with(&op, &disc, &mut reader, &iso_path, &opts);
+    let r = r.value().expect("resume sweep");
     assert!(r.halted, "the reader was supposed to halt this sweep");
 
     assert_eq!(

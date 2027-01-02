@@ -3303,16 +3303,7 @@ fn single_passes_report_the_audio_picked_main_title() {
     let (_dir, iso) = scratch_iso("one-pass");
     let (op, log) = (libfreemkv::Halt::new(), EventLog::default());
     let halt = crate::EngineHalt::new(&op, None);
-    one_pass(
-        &disc,
-        &mut reader(),
-        &iso,
-        &job(&iso),
-        true,
-        &log,
-        (&halt, &op),
-    )
-    .unwrap();
+    one_pass(&disc, &mut reader(), &iso, &job(&iso), true, &log, &halt).unwrap();
     assert!(
         sizes(&log).iter().all(|&z| z == variant_size),
         "{:?}",

@@ -678,10 +678,7 @@ fn image(
             let multi = plan.multipass;
             let copied = match staged {
                 Some(s) => scoped_pass(disc, reader, path, &job, multi, s, sink, &eh),
-                None => {
-                    let halts = (&eh, halt);
-                    crate::multipass::one_pass(disc, reader, path, &job, multi, sink, halts)
-                }
+                None => crate::multipass::one_pass(disc, reader, path, &job, multi, sink, &eh),
             };
             if let Ok(c) = &copied {
                 crate::run::report_wedge(sink, c, &eh);
@@ -752,7 +749,7 @@ fn scoped_pass(
     let mut copy = if multipass && crate::Mapfile::load(&map_path).is_ok_and(|m| patchable(&m)) {
         let opts = crate::recovery::PatchOptions {
             keys: job.keys.clone(),
-            ..crate::recovery::PatchOptions::for_patch_pass(decrypt, Some(&bridge), None)
+            ..crate::recovery::PatchOptions::for_patch_pass(decrypt, Some(&bridge))
         };
         let p =
             crate::recovery::patch_titled(disc, reader, path, &opts, eh, main_title, Some(&scope))?;
@@ -764,7 +761,6 @@ fn scoped_pass(
             batch_sectors: None,
             skip_on_error: multipass,
             progress: Some(&bridge),
-            halt: None,
             keys: job.keys.clone(),
         };
         crate::recovery::sweep_titled(disc, reader, path, &opts, Some(scope), eh, main_title)?
