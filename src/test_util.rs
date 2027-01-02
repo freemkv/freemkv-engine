@@ -2,6 +2,7 @@
 //! for this crate's own unit tests). Never enabled in a release build.
 //!
 //! - [`unit_key_ro`]: a spec-laid-out `Unit_Key_RO.inf` (KS-12, KS-13, KS-14).
+//! - [`mkb`]: an MKB that a processing key opens.
 //! - [`aacs_state`]: the one sanctioned way to build an [`AacsState`] outside the
 //!   library (consumer guard tests ban `AacsState { .. }` literals).
 //! - [`encrypted_bd_image`]: a real UDF image whose stream files are AACS-encrypted
@@ -19,7 +20,7 @@ use crate::error::Result;
 use crate::sector::SectorSource;
 use std::sync::{Arc, Mutex};
 
-pub use ::aacs::test_util::unit_key_ro;
+pub use ::aacs::test_util::{mkb, unit_key_ro};
 
 /// Builds an [`AacsState`] for a test: start from [`aacs_state`], set what the test
 /// needs, then [`AacsStateBuilder::build`]. Defaults: AACS 1.0, no bus encryption,

@@ -395,10 +395,14 @@ impl Run<'_> {
                     let (path, outcome) = match (keys.is_empty(), matched) {
                         (false, _) => (vec![KeyNode::FoundUnitKeys], KeyOutcome::Resolved),
                         // The source's own reason (e.g. `NoVid`: `MissingVid`), else a bare no-key.
-                        (true, true) if no_vid => (
-                            vec![KeyNode::MatchedDisc, KeyNode::NoVid],
-                            KeyOutcome::MissingVid,
-                        ),
+                        (true, _) if no_vid => {
+                            let disc = if matched {
+                                KeyNode::MatchedDisc
+                            } else {
+                                KeyNode::NoEntry
+                            };
+                            (vec![disc, KeyNode::NoVid], KeyOutcome::MissingVid)
+                        }
                         (true, true) => (
                             vec![KeyNode::MatchedDisc, KeyNode::NoDerivableKey],
                             KeyOutcome::NoKey,
