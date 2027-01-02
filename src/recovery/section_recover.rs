@@ -195,10 +195,8 @@ pub(super) trait RecoverySink {
 
 /// What a pass reads through: a sector source that may widen reads to whole units.
 pub(super) trait PatchReader: SectorSource {
-    /// As `UnitAligned::unit_block_end`; a source without units keeps `end`.
-    fn unit_block_end(&self, _start: u64, end: u64) -> u64 {
-        end
-    }
+    /// As `UnitAligned::unit_block_end`.
+    fn unit_block_end(&self, start: u64, end: u64) -> u64;
 
     /// Units the reads so far could not decrypt.
     fn blanked_units(&self) -> u64 {
