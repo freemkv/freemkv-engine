@@ -1,5 +1,5 @@
-//! Removing partial files and deleting locks on every exit, and calls on a slow share that
-//! a Stop can leave.
+//! Removing the partial file and deleting the lock on every exit, and calls on a slow share
+//! that a Stop can leave.
 
 use crate::engine_halt::EngineHalt;
 use libfreemkv::halt::WAIT_SLICE;
@@ -35,66 +35,40 @@ pub(super) fn on_share<T: Send + 'static>(
     }
 }
 
-// Every exit of a landing, a panic included: the files not published are removed, then the
-// locks are deleted while held (§4.2). On a worker, so a hung mount costs the caller `wait`
-// at most; a lock stays held until the removals it covers end.
+// Every exit of a landing, a panic included: the partial file is removed unless published, then
+// the lock is deleted while held (§4.2). On a worker, so a hung mount costs the caller `wait`
+// at most; the lock stays held until the removal it covers ends.
 pub(super) struct Cleanup {
-    pub(super) partials: Vec<PathBuf>,
-    pub(super) locks: Vec<ArtifactLock>,
+    pub(super) partial: Option<PathBuf>,
+    pub(super) lock: Option<ArtifactLock>,
     pub(super) remove: fn(&Path) -> io::Result<()>,
     pub(super) wait: Duration,
-    // A removal a Stop left running, and its file: waited for before that file's own removal.
-    pub(super) busy: Option<Busy>,
 }
 
-// A file, and a channel that closes once its removal has ended.
-type Busy = (PathBuf, std::sync::mpsc::Receiver<()>);
+// What the cleanup worker takes: the file to remove, and the lock to delete after it.
+type Work = (Option<PathBuf>, Option<ArtifactLock>);
 
-impl Cleanup {
-    pub(super) fn disarm(&mut self, published: &Path) {
-        self.partials.retain(|p| p != published);
+fn clean((partial, lock): Work, remove: fn(&Path) -> io::Result<()>) {
+    if let Some(p) = partial
+        && let Err(e) = remove(&p)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            target: "freemkv::engine",
+            path = %p.display(),
+            "could not remove a partial file: {e}"
+        );
     }
-}
-
-// What the cleanup worker takes: the files to remove, the locks to delete after them, and a
-// removal still running.
-type Work = (Vec<PathBuf>, Vec<ArtifactLock>, Option<Busy>);
-
-fn delete_lock(lock: ArtifactLock) {
-    if let Err(e) = lock.delete() {
+    if let Some(lock) = lock
+        && let Err(e) = lock.delete()
+    {
         tracing::warn!(target: "freemkv::engine", "could not delete the artifact lock: {e}");
     }
 }
 
-fn clean((partials, mut locks, mut busy): Work, remove: fn(&Path) -> io::Result<()>) {
-    for p in partials {
-        if let Some((_, ended)) = busy.take_if(|(path, _)| *path == p) {
-            let _ = ended.recv();
-        }
-        match remove(&p) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => tracing::warn!(
-                target: "freemkv::engine",
-                path = %p.display(),
-                "could not remove a partial file: {e}"
-            ),
-            _ => {}
-        }
-        // The stage's lock goes with the stage: removing the next file may hang on its share.
-        let own = libfreemkv::io::artifact_lock::lock_path(&p);
-        if let Some(i) = locks.iter().position(|l| l.path() == own) {
-            delete_lock(locks.remove(i));
-        }
-    }
-    locks.into_iter().for_each(delete_lock);
-}
-
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let work = (
-            std::mem::take(&mut self.partials),
-            std::mem::take(&mut self.locks),
-            self.busy.take(),
-        );
+        let work = (self.partial.take(), self.lock.take());
         let (slot, remove) = (Arc::new(std::sync::Mutex::new(Some(work))), self.remove);
         // Captures only a fn pointer, so it is `Copy`: run here if no thread starts.
         let run = move |slot: &std::sync::Mutex<Option<Work>>| {

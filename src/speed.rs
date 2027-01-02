@@ -232,7 +232,7 @@ pub(crate) fn activity(
     }
 }
 
-// The estimator of one `mux`, `sync`, `verify` or `copy` pass.
+// The estimator of one `mux`, `sync` or `verify` pass.
 pub(crate) fn file_speed() -> SpeedEstimator {
     let mut speed = SpeedEstimator::new();
     speed.set_between_files(true);

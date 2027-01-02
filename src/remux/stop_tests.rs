@@ -52,25 +52,10 @@ enum DirSync {
     Fail,
 }
 
-#[derive(Default)]
-struct WritePlan {
-    // Bytes accepted before every later write blocks until `release`.
-    block_after: Option<u64>,
-    // Reports each write whole but drops its last byte.
-    short: bool,
-    // Writes zeros in place of the data.
-    zeros: bool,
-    // How long closing the destination takes (a share flushing on close).
-    slow_close: Duration,
-    // The delay before each write that completes another MiB.
-    delay: Duration,
-}
-
 struct FakeIo {
     timing: RemuxTiming,
     sync: SyncPlan,
     read: ReadPlan,
-    write: WritePlan,
     remover: fn(&Path) -> io::Result<()>,
     toucher: fn(&std::fs::File),
     opener: fn(&Path) -> io::Result<std::fs::File>,
@@ -89,14 +74,12 @@ impl FakeIo {
         Self {
             timing: RemuxTiming {
                 verify_stall: WINDOW,
-                copy_stall: WINDOW,
                 activity_every: Duration::from_millis(10),
                 lock_beat: Duration::from_millis(10),
                 cleanup_wait: Duration::from_secs(5),
             },
             sync,
             read,
-            write: WritePlan::default(),
             remover: |path| std::fs::remove_file(path),
             toucher: |file| {
                 let _ = file.set_modified(std::time::SystemTime::now());
@@ -199,23 +182,6 @@ impl RemuxIo for FakeIo {
         }))
     }
 
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        Ok(Box::new(Faulty {
-            inner: file,
-            block_after: self.write.block_after,
-            short: self.write.short,
-            zeros: self.write.zeros,
-            slow_close: self.write.slow_close,
-            delay: self.write.delay,
-            written: 0,
-            release: self.release.clone(),
-        }))
-    }
-
     fn timing(&self) -> RemuxTiming {
         self.timing
     }
@@ -228,58 +194,6 @@ impl RemuxIo for FakeIo {
     }
     fn opener(&self) -> fn(&Path) -> io::Result<std::fs::File> {
         self.opener
-    }
-}
-
-// A copy destination per `WritePlan`.
-struct Faulty {
-    inner: std::fs::File,
-    block_after: Option<u64>,
-    short: bool,
-    zeros: bool,
-    slow_close: Duration,
-    delay: Duration,
-    written: u64,
-    release: Arc<AtomicBool>,
-}
-
-impl Drop for Faulty {
-    fn drop(&mut self) {
-        std::thread::sleep(self.slow_close);
-    }
-}
-
-impl Write for Faulty {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.block_after.is_some_and(|b| self.written >= b) {
-            while !self.release.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        let n = match self.block_after {
-            Some(b) => buf.len().min(
-                usize::try_from(b.saturating_sub(self.written))
-                    .unwrap()
-                    .max(1),
-            ),
-            None => buf.len(),
-        };
-        let data = if self.zeros {
-            vec![0; n]
-        } else {
-            buf[..n].to_vec()
-        };
-        let kept = if self.short { n - 1 } else { n };
-        if (self.written + n as u64) >> 20 != self.written >> 20 {
-            std::thread::sleep(self.delay);
-        }
-        self.inner.write_all(&data[..kept])?;
-        self.written += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
     }
 }
 
@@ -362,7 +276,7 @@ fn run(
 ) -> io::Result<RemuxReport> {
     let halt = EngineHalt::new(op, None).with_sink(sink);
     let j = job(target.to_path_buf(), true);
-    land_verified(&j, 0, &title(600.0), sink, &halt, rio, None, mux)
+    land_verified(&j, 0, &title(600.0), sink, &halt, rio, mux)
 }
 
 fn good() -> Vec<u8> {
@@ -456,11 +370,10 @@ fn remux_lock_wait_times_out_on_a_frozen_holder() {
     let dir = tempfile::tempdir().unwrap();
     let (target, mtime) = old_target(dir.path());
     let _held = Cleanup {
-        partials: Vec::new(),
-        locks: vec![ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()],
+        partial: None,
+        lock: Some(ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()),
         remove: OsRemuxIo.remover(),
         wait: Duration::from_secs(5),
-        busy: None,
     };
     let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
     let muxed = AtomicBool::new(false);
@@ -488,8 +401,7 @@ fn remux_durable_sync_is_stall_based_and_stoppable() {
     let slow = SyncPlan {
         pieces: 16,
         gap: WINDOW / 5,
-        stall_at: None,
-        stop: None,
+        ..SyncPlan::default()
     };
     let rio = FakeIo::new(slow, ReadPlan::default());
     let t0 = Instant::now();
@@ -634,8 +546,7 @@ fn remux_should_cancel_still_cancels_everywhere() {
     let blocked = SyncPlan {
         pieces: 2,
         gap: WINDOW * 3,
-        stall_at: None,
-        stop: None,
+        ..SyncPlan::default()
     };
     let rio = FakeIo::new(blocked, ReadPlan::default());
     let at = flip(&w);
@@ -648,11 +559,10 @@ fn remux_should_cancel_still_cancels_everywhere() {
     untouched(&target, mtime);
     // (c) while waiting for the sidecar lock: no `.partial` is ever created.
     let held = Cleanup {
-        partials: Vec::new(),
-        locks: vec![ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()],
+        partial: None,
+        lock: Some(ArtifactLock::acquire(&target, &[], &Halt::new()).unwrap()),
         remove: OsRemuxIo.remover(),
         wait: Duration::from_secs(5),
-        busy: None,
     };
     let w = Arc::new(Watch::default());
     let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
@@ -743,8 +653,7 @@ fn remux_sync_emits_activity_while_healthy() {
     let healthy = SyncPlan {
         pieces: 40,
         gap: Duration::from_millis(20),
-        stall_at: None,
-        stop: None,
+        ..SyncPlan::default()
     };
     let rio = FakeIo::new(healthy, ReadPlan::default());
     let w = Watch::default();
@@ -1029,8 +938,7 @@ fn remux_holder_stays_observable_during_sync_and_verify() {
     let slow_sync = SyncPlan {
         pieces: 10,
         gap: Duration::from_millis(20),
-        stall_at: None,
-        stop: None,
+        ..SyncPlan::default()
     };
     let slow_read = ReadPlan {
         chunk: 8,
@@ -1051,179 +959,6 @@ fn remux_holder_stays_observable_during_sync_and_verify() {
         "no holder progress visible during the sync"
     );
     assert_ne!(at[1].1, at[2].1, "no holder progress visible during verify");
-}
-
-// `run` for the staged path: mux into `stage`, copy beside the target, then replace.
-fn run_staged(
-    target: &Path,
-    stage: &Path,
-    sink: &dyn Sink,
-    op: &Halt,
-    rio: &dyn RemuxIo,
-    mux: impl FnOnce(&str) -> io::Result<libfreemkv::MuxOutcome>,
-) -> io::Result<RemuxReport> {
-    let halt = EngineHalt::new(op, None).with_sink(sink);
-    let j = job(target.to_path_buf(), true);
-    land_verified(&j, 0, &title(600.0), sink, &halt, rio, Some(stage), mux)
-}
-
-// The staged copy to the library share is a wait like every other (§3.1 HR1, §4.2): a Stop
-// ends a copy blocked in a write within the Stop latency, a copy with no bytes written for
-// the window fails E9073, and the target is untouched either way.
-#[test]
-fn remux_staged_copy_is_stall_based_and_stoppable() {
-    // Stops 50 ms into the copy phase, holding the stage open to see its blocks freed.
-    struct StopInCopy {
-        stage: PathBuf,
-        copy_at: Mutex<Option<Instant>>,
-        // When the cancel was first reported.
-        stopped_at: Mutex<Option<Instant>>,
-        held: Mutex<Option<std::fs::File>>,
-    }
-    impl Sink for StopInCopy {
-        fn event(&self, e: &Event<'_>) {
-            if matches!(e, Event::Phase { name: "copy" }) {
-                *self.held.lock().unwrap() = std::fs::File::open(&self.stage).ok();
-                *self.copy_at.lock().unwrap() = Some(Instant::now());
-            }
-        }
-        fn should_cancel(&self) -> bool {
-            let at = *self.copy_at.lock().unwrap();
-            let stop = at.is_some_and(|t| t.elapsed() >= Duration::from_millis(50));
-            if stop {
-                self.stopped_at
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(Instant::now);
-            }
-            stop
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let stage = dir.path().join("7.mkv.partial");
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.write.block_after = Some(16);
-    // Unblocks the write long after the Stop, so a copy that ignores Stop still ends.
-    let release = rio.release.clone();
-    cancel_later(
-        move || release.store(true, Ordering::SeqCst),
-        STOP_LATENCY * 5,
-    );
-    let sink = StopInCopy {
-        stage: stage.clone(),
-        copy_at: Mutex::default(),
-        stopped_at: Mutex::default(),
-        held: Mutex::default(),
-    };
-    let e = run_staged(
-        &target,
-        &stage,
-        &sink,
-        &Halt::new(),
-        &rio,
-        writes(good(), true),
-    );
-    let landed = Instant::now();
-    let stopped_at = sink.stopped_at.lock().unwrap().expect("the Stop was seen");
-    let held = sink.held.lock().unwrap().take().expect("the stage existed");
-    assert_eq!(
-        held.metadata().unwrap().len(),
-        0,
-        "a leaked copy pins the stage"
-    );
-    let e = e.unwrap_err();
-    assert!(libfreemkv::is_halt(&e), "{e}");
-    assert!(
-        landed.saturating_duration_since(stopped_at) < STOP_LATENCY,
-        "the Stop waited out the blocked write"
-    );
-    untouched(&target, mtime);
-    assert!(!stage.exists());
-
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.write.block_after = Some(16);
-    let never = Halt::new();
-    let t0 = Instant::now();
-    let e = run_staged(
-        &target,
-        &stage,
-        &Events::default(),
-        &never,
-        &rio,
-        writes(good(), true),
-    );
-    let e = e.unwrap_err();
-    let stalled = libfreemkv::Error::TimedOut { op: "copy" };
-    assert_eq!(e.to_string(), stalled.to_string());
-    assert!(t0.elapsed() < WINDOW + STALL_SLACK);
-    untouched(&target, mtime);
-    assert!(!stage.exists());
-}
-
-// A staged copy that lands short fails after its sync, before verify, and the old target stays.
-#[test]
-fn remux_staged_copy_size_mismatch_keeps_old_target() {
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let stage = dir.path().join("7.mkv.partial");
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.write.short = true;
-    let sink = Events::default();
-    let e = run_staged(
-        &target,
-        &stage,
-        &sink,
-        &Halt::new(),
-        &rio,
-        writes(good(), true),
-    );
-    let e = e.unwrap_err();
-    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
-    let events = sink.0.lock().unwrap().clone();
-    assert_eq!(
-        events.last().map(String::as_str),
-        Some("phase:sync"),
-        "{events:?}"
-    );
-    untouched(&target, mtime);
-    assert!(!stage.exists());
-}
-
-// The library copy is verified itself: a copy that fails verify never replaces the target.
-#[test]
-fn remux_staged_copy_that_fails_verify_keeps_old_target() {
-    let dir = tempfile::tempdir().unwrap();
-    let (target, mtime) = old_target(dir.path());
-    let stage = dir.path().join("7.mkv.partial");
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.write.zeros = true;
-    let sink = Events::default();
-    let e = run_staged(
-        &target,
-        &stage,
-        &sink,
-        &Halt::new(),
-        &rio,
-        writes(good(), true),
-    );
-    let e = e.unwrap_err();
-    assert!(!libfreemkv::is_halt(&e), "{e}");
-    let events = sink.0.lock().unwrap().clone();
-    let tail: Vec<&str> = events
-        .iter()
-        .rev()
-        .take(3)
-        .rev()
-        .map(String::as_str)
-        .collect();
-    assert_eq!(
-        tail,
-        ["phase:sync", "phase:verify", "verify:false"],
-        "{events:?}"
-    );
-    untouched(&target, mtime);
-    assert!(!stage.exists());
 }
 
 #[cfg(unix)]
@@ -1261,152 +996,6 @@ fn the_folder_sync_warning_names_a_stop_only_when_it_was_one() {
     assert!(!said.contains("stopped during"), "{said}");
 }
 
-// A share may flush for minutes when the copy is closed. No byte counter moves then, so the
-// copy must not wait on the close to report.
-#[test]
-fn a_slow_close_of_the_staged_copy_is_not_a_stall() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let stage = dir.path().join("7.mkv.partial");
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.write.slow_close = WINDOW * 2;
-    run_staged(
-        &target,
-        &stage,
-        &Events::default(),
-        &Halt::new(),
-        &rio,
-        writes(good(), true),
-    )
-    .expect("a slow close is no stall");
-    assert_eq!(std::fs::read(&target).unwrap(), good());
-}
-
-// A Stop returns although removing the partial files hangs, as on a dead share.
-#[test]
-fn a_stop_returns_although_the_cleanup_hangs() {
-    // Stops once the copy phase starts, noting when it first said so.
-    #[derive(Default)]
-    struct StopInCopy {
-        copying: AtomicBool,
-        stopped_at: Mutex<Option<Instant>>,
-    }
-    impl Sink for StopInCopy {
-        fn event(&self, e: &Event<'_>) {
-            if matches!(e, Event::Phase { name: "copy" }) {
-                self.copying.store(true, Ordering::SeqCst);
-            }
-        }
-        fn should_cancel(&self) -> bool {
-            let stop = self.copying.load(Ordering::SeqCst);
-            if stop {
-                let mut at = self.stopped_at.lock().unwrap();
-                at.get_or_insert_with(Instant::now);
-            }
-            stop
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (target, _) = old_target(dir.path());
-    let stage = dir.path().join("7.mkv.partial");
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.write.block_after = Some(16);
-    rio.timing.cleanup_wait = Duration::from_millis(200);
-    rio.remover = |path| {
-        std::thread::sleep(Duration::from_secs(5));
-        std::fs::remove_file(path)
-    };
-    let release = rio.release.clone();
-    cancel_later(
-        move || release.store(true, Ordering::SeqCst),
-        STOP_LATENCY * 5,
-    );
-    let sink = StopInCopy::default();
-    let e = run_staged(
-        &target,
-        &stage,
-        &sink,
-        &Halt::new(),
-        &rio,
-        writes(good(), true),
-    )
-    .unwrap_err();
-    let landed = Instant::now();
-    assert!(libfreemkv::is_halt(&e), "{e}");
-    let stopped_at = sink.stopped_at.lock().unwrap().expect("the Stop was seen");
-    let waited = landed.saturating_duration_since(stopped_at);
-    assert!(
-        waited < STOP_LATENCY + Duration::from_millis(500),
-        "{waited:?}"
-    );
-}
-
-// A staged remux writes elsewhere until its copy: a waiter on `<target>.lock` must still see
-// `<target>.partial` move.
-#[test]
-fn a_staged_remux_shows_its_progress_beside_the_target() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let stage = dir.path().join("7.mkv.partial");
-    let beside = partial_path(&target);
-    let mut seen = Vec::new();
-    let mux = |dest: &str| -> io::Result<libfreemkv::MuxOutcome> {
-        let path = dest.strip_prefix("mkv://").unwrap();
-        let bytes = good();
-        for step in 1..=5 {
-            std::fs::write(path, &bytes[..bytes.len() * step / 5])?;
-            std::thread::sleep(Duration::from_millis(50));
-            seen.push(std::fs::metadata(&beside).and_then(|m| m.modified()).ok());
-        }
-        Ok(outcome(true))
-    };
-    let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    run_staged(&target, &stage, &Events::default(), &Halt::new(), &rio, mux).expect("lands");
-    assert!(seen.iter().all(Option::is_some), "{seen:?}");
-    assert!(seen.windows(2).any(|w| w[0] != w[1]), "{seen:?}");
-    assert!(!beside.exists());
-}
-
-// A partial file left on the share by a killed run does not fail the next staged remux.
-#[test]
-fn a_staged_remux_replaces_a_leftover_partial() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let stage = dir.path().join("7.mkv.partial");
-    std::fs::write(partial_path(&target), b"junk").unwrap();
-    let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    let mux = writes(good(), true);
-    run_staged(&target, &stage, &Events::default(), &Halt::new(), &rio, mux).expect("lands");
-    assert_eq!(std::fs::read(&target).unwrap(), good());
-}
-
-// The copy to the share reports how fast it goes and how long is left.
-#[test]
-fn a_staged_copy_reports_speed_and_time_left() {
-    #[derive(Default)]
-    struct Copying(AtomicBool);
-    impl Sink for Copying {
-        fn progress(&self, p: &crate::sink::Progress) {
-            if p.pass == "copy" && p.speed_bps > 0 && p.eta_secs.is_some() {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let stage = dir.path().join("7.mkv.partial");
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.write.delay = Duration::from_millis(20);
-    rio.timing.activity_every = Duration::from_millis(10);
-    let mut bytes = good();
-    bytes.resize(16 << 20, 0);
-    let sink = Copying::default();
-    // The padding makes the copy long enough to tick; the probe ignores bytes after the segment.
-    let mux = writes(bytes, true);
-    let _ = run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux);
-    assert!(sink.0.load(Ordering::SeqCst));
-}
-
 // Sync and verify report a speed, and sync a time left: a front end reads 0 as a stall.
 // Verify reads only the header and the index, so it has no time left.
 #[test]
@@ -1423,8 +1012,7 @@ fn remux_sync_and_verify_report_their_speed() {
     let healthy = SyncPlan {
         pieces: 40,
         gap: Duration::from_millis(20),
-        stall_at: None,
-        stop: None,
+        ..SyncPlan::default()
     };
     let slow = ReadPlan {
         chunk: 8,
@@ -1489,96 +1077,6 @@ fn a_stop_is_seen_while_a_lock_beat_hangs() {
     }
 }
 
-// Two remuxes given one stage take turns on it: the second waits for the first, and each
-// lands its own bytes.
-#[test]
-fn two_remuxes_never_share_one_stage() {
-    let dir = tempfile::tempdir().unwrap();
-    for sub in ["a", "b", "ssd"] {
-        std::fs::create_dir(dir.path().join(sub)).unwrap();
-    }
-    let a = dir.path().join("a/Movie.mkv");
-    let b = dir.path().join("b/Movie.mkv");
-    let stage = dir.path().join("ssd/1.mkv.partial");
-    let (go, wait) = std::sync::mpsc::channel::<()>();
-    let (t1, s1) = (a.clone(), stage.clone());
-    let first = std::thread::spawn(move || {
-        let (sink, op) = (Events::default(), Halt::new());
-        run_staged(&t1, &s1, &sink, &op, &OsRemuxIo, |dest| {
-            let path = dest.strip_prefix("mkv://").unwrap().to_string();
-            std::fs::write(&path, good())?;
-            wait.recv().unwrap(); // holds the stage with its output written
-            Ok(outcome(true))
-        })
-    });
-    let t0 = Instant::now();
-    while !stage.exists() && t0.elapsed() < Duration::from_secs(30) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(stage.exists(), "the first remux wrote its stage");
-    let second_muxed = Arc::new(AtomicBool::new(false));
-    let (t2, s2, seen) = (b.clone(), stage.clone(), second_muxed.clone());
-    let second = std::thread::spawn(move || {
-        let (sink, op) = (Events::default(), Halt::new());
-        run_staged(&t2, &s2, &sink, &op, &OsRemuxIo, |dest| {
-            seen.store(true, Ordering::SeqCst);
-            writes(mkv(600.0, Some(597), 2), true)(dest)
-        })
-    });
-    std::thread::sleep(Duration::from_millis(300));
-    let early = second_muxed.load(Ordering::SeqCst);
-    go.send(()).unwrap();
-    let (first, second) = (first.join().unwrap(), second.join().unwrap());
-    assert!(!early, "two writers on one stage");
-    first.expect("the first lands");
-    second.expect("the second proceeds after the first");
-    assert_eq!(std::fs::read(&a).unwrap(), good());
-    assert_eq!(std::fs::read(&b).unwrap(), mkv(600.0, Some(597), 2));
-    assert!(!sidecar_for(&stage).exists(), "the stage's lock is gone");
-}
-
-// A remux waiting on a stage watches the stage, which its holder must keep changing while it
-// copies to the share.
-#[test]
-fn a_stage_stays_observable_during_the_copy() {
-    struct Stamps {
-        stage: PathBuf,
-        at: Mutex<Vec<(String, Option<std::time::SystemTime>)>>,
-    }
-    impl Sink for Stamps {
-        fn event(&self, e: &Event<'_>) {
-            if let Event::Phase { name } = e {
-                let m = std::fs::metadata(&self.stage).and_then(|m| m.modified());
-                self.at.lock().unwrap().push((name.to_string(), m.ok()));
-            }
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let stage = dir.path().join("7.mkv.partial");
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.write.delay = Duration::from_millis(20);
-    rio.timing.activity_every = Duration::from_millis(10);
-    let mut bytes = good();
-    bytes.resize(16 << 20, 0);
-    let sink = Stamps {
-        stage: stage.clone(),
-        at: Mutex::default(),
-    };
-    let mux = writes(bytes, true);
-    let _ = run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux);
-    let at = sink.at.lock().unwrap().clone();
-    let copy = at.iter().position(|(n, _)| n == "copy").expect("copied");
-    let sync = at[copy..]
-        .iter()
-        .find(|(n, _)| n == "sync")
-        .expect("synced");
-    assert_ne!(
-        at[copy].1, sync.1,
-        "no holder progress visible on the stage"
-    );
-}
-
 // The mux's final flush changes neither size nor mtime: its progress must move the file a
 // lock waiter watches.
 #[test]
@@ -1603,72 +1101,37 @@ fn a_remux_holder_stays_observable_during_the_muxs_final_flush() {
     assert!(stamps.windows(2).any(|w| w[0] != w[1]), "{stamps:?}");
 }
 
-// The stage's lock goes with the stage, although removing the file on the share then hangs.
+// A Stop returns although removing the partial file hangs, as on a dead share. The target's lock
+// stays until that removal ends: it could take a later remux's file.
 #[test]
-fn a_hung_share_does_not_keep_the_stages_lock() {
-    let dir = tempfile::tempdir().unwrap();
-    let (target, _) = old_target(dir.path());
-    let stage = dir.path().join("7.mkv.partial");
-    let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    rio.write.short = true;
-    rio.timing.cleanup_wait = Duration::from_millis(200);
-    rio.remover = |path| {
-        if path.ends_with("Movie.mkv.partial") {
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        std::fs::remove_file(path)
-    };
-    let mux = writes(good(), true);
-    let sink = Events::default();
-    run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux).unwrap_err();
-    assert!(!sidecar_for(&stage).exists(), "the stage's lock is held");
-}
-
-// Stops once a call on the share hangs; holds when that began.
-struct StopOnHang(&'static Mutex<Option<Instant>>);
-impl Sink for StopOnHang {
-    fn should_cancel(&self) -> bool {
-        self.0.lock().unwrap().is_some()
-    }
-}
-
-// The first call hangs until `release`, noting when it began.
-fn hang_once(hung: &Mutex<Option<Instant>>, release: &AtomicBool) {
-    let mut at = hung.lock().unwrap();
-    if at.is_some() {
-        return;
-    }
-    *at = Some(Instant::now());
-    drop(at);
-    while !release.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-// The target's lock stays until the abandoned removal ends: it could take a later remux's file.
-#[test]
-fn a_stop_ends_a_hung_removal_on_the_targets_share() {
-    static HUNG: Mutex<Option<Instant>> = Mutex::new(None);
+fn a_stop_returns_although_the_cleanup_hangs() {
     static RELEASE: AtomicBool = AtomicBool::new(false);
     let dir = tempfile::tempdir().unwrap();
     let (target, mtime) = old_target(dir.path());
-    let stage = dir.path().join("7.mkv.partial");
     let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
     rio.timing.cleanup_wait = Duration::from_millis(200);
     rio.remover = |path| {
-        if path.ends_with("Movie.mkv.partial") {
-            hang_once(&HUNG, &RELEASE);
+        while !RELEASE.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
         }
         std::fs::remove_file(path)
     };
     cancel_later(|| RELEASE.store(true, Ordering::SeqCst), STOP_LATENCY * 10);
-    let mux = writes(good(), true);
-    let sink = StopOnHang(&HUNG);
-    let e = run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux).unwrap_err();
-    let landed = Instant::now();
+    let op = Halt::new();
+    let mut stopped_at = None;
+    let e = run(&target, &Events::default(), &op, &rio, |dest| {
+        writes(good(), true)(dest)?;
+        stopped_at = Some(Instant::now());
+        op.cancel();
+        Ok(outcome(false))
+    })
+    .unwrap_err();
+    let waited = stopped_at.expect("the mux ran").elapsed();
     assert!(libfreemkv::is_halt(&e), "{e}");
-    let began = HUNG.lock().unwrap().expect("it hung");
-    assert!(landed.saturating_duration_since(began) < STOP_LATENCY);
+    assert!(
+        waited < STOP_LATENCY + Duration::from_millis(500),
+        "{waited:?}"
+    );
     assert!(
         sidecar_for(&target).exists(),
         "the lock went before the removal it covers"
@@ -1679,107 +1142,36 @@ fn a_stop_ends_a_hung_removal_on_the_targets_share() {
         std::thread::sleep(Duration::from_millis(5));
     }
     untouched(&target, mtime);
-    assert!(!stage.exists(), "the stage is left behind");
 }
 
 #[test]
 fn a_stop_ends_a_hung_open_on_the_targets_share() {
+    // When the open began to hang: the Sink stops from then on.
     static HUNG: Mutex<Option<Instant>> = Mutex::new(None);
     static RELEASE: AtomicBool = AtomicBool::new(false);
+    struct StopOnHang;
+    impl Sink for StopOnHang {
+        fn should_cancel(&self) -> bool {
+            HUNG.lock().unwrap().is_some()
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
     let (target, mtime) = old_target(dir.path());
-    let stage = dir.path().join("7.mkv.partial");
     let mut rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
     rio.opener = |path| {
-        if path.ends_with("Movie.mkv.partial") {
-            hang_once(&HUNG, &RELEASE);
+        *HUNG.lock().unwrap() = Some(Instant::now());
+        while !RELEASE.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
         }
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
+        std::fs::File::open(path)
     };
     cancel_later(|| RELEASE.store(true, Ordering::SeqCst), STOP_LATENCY * 10);
     let mux = writes(good(), true);
-    let sink = StopOnHang(&HUNG);
-    let e = run_staged(&target, &stage, &sink, &Halt::new(), &rio, mux).unwrap_err();
+    let e = run(&target, &StopOnHang, &Halt::new(), &rio, mux).unwrap_err();
     let landed = Instant::now();
     assert!(libfreemkv::is_halt(&e), "{e}");
     let began = HUNG.lock().unwrap().expect("it hung");
     assert!(landed.saturating_duration_since(began) < STOP_LATENCY);
     RELEASE.store(true, Ordering::SeqCst);
     untouched(&target, mtime);
-    assert!(!stage.exists(), "the stage is left behind");
-}
-
-// A remux queued on the target watches `<target>.partial`: it must change while this one
-// waits for its stage.
-#[test]
-fn a_remux_waiting_for_its_stage_shows_progress_beside_the_target() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let stage = dir.path().join("7.mkv.partial");
-    let held = ArtifactLock::acquire(&stage, &[], &Halt::new()).unwrap();
-    let mut theirs = vec![0u8];
-    std::fs::write(&stage, &theirs).unwrap();
-    let (t, s) = (target.clone(), stage.clone());
-    let waiter = std::thread::spawn(move || {
-        let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-        let mux = writes(good(), true);
-        run_staged(&t, &s, &Events::default(), &Halt::new(), &rio, mux)
-    });
-    let beside = partial_path(&target);
-    let mut stamps = Vec::new();
-    let t0 = Instant::now();
-    while stamps.len() < 2 && t0.elapsed() < Duration::from_secs(5) {
-        theirs.push(0);
-        std::fs::write(&stage, &theirs).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        if let Ok(m) = std::fs::metadata(&beside).and_then(|m| m.modified())
-            && !stamps.contains(&m)
-        {
-            stamps.push(m);
-        }
-    }
-    held.delete().unwrap();
-    waiter.join().unwrap().expect("lands");
-    assert_eq!(stamps.len(), 2, "no progress beside the target");
-    assert_eq!(std::fs::read(&target).unwrap(), good());
-    assert!(!beside.exists() && !stage.exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn a_busy_stage_that_is_the_targets_partial_is_refused_untouched() {
-    let dir = tempfile::tempdir().unwrap();
-    let lib = dir.path().join("lib");
-    std::fs::create_dir(&lib).unwrap();
-    let link = dir.path().join("link");
-    std::os::unix::fs::symlink(&lib, &link).unwrap();
-    let (target, _) = old_target(&lib);
-    let stage = link.join("Movie.mkv.partial");
-    let held = ArtifactLock::acquire(&stage, &[], &Halt::new()).unwrap();
-    std::fs::write(&stage, b"theirs").unwrap();
-    let rio = FakeIo::new(SyncPlan::default(), ReadPlan::default());
-    let muxed = AtomicBool::new(false);
-    let e = run_staged(
-        &target,
-        &stage,
-        &Events::default(),
-        &Halt::new(),
-        &rio,
-        |_| {
-            muxed.store(true, Ordering::SeqCst);
-            Ok(outcome(true))
-        },
-    )
-    .unwrap_err();
-    assert_eq!(
-        crate::error_code(&e),
-        Some(libfreemkv::error::E_REMUX_STAGING_INVALID),
-        "{e}"
-    );
-    assert!(!muxed.load(Ordering::SeqCst));
-    assert_eq!(std::fs::read(&stage).unwrap(), b"theirs");
-    held.delete().unwrap();
 }

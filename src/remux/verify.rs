@@ -11,7 +11,6 @@ use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 // A muxed runtime may differ from the title's by this much (whichever is larger).
 const RUNTIME_SLACK_SECS: f64 = 10.0;
@@ -130,43 +129,30 @@ pub(super) fn verify_watched(
         })?;
     let beat_file = std::fs::OpenOptions::new().write(true).open(path).ok();
     let beat = LockBeat::new(beat_file, timing.lock_beat, rio.toucher());
-    let speed = std::cell::RefCell::new(file_speed());
+    let mut speed = file_speed();
     // The probe reads the header and the index only, never `total` bytes: no time left.
     let report = |done: u64| crate::sink::Progress {
         eta_secs: None,
-        ..rated(&mut speed.borrow_mut(), "verify", done, total)
+        ..rated(&mut speed, "verify", done, total)
     };
-    let probe = watch_worker(
-        &rx,
-        &read,
-        "verify",
-        timing.verify_stall,
-        halt,
-        sink,
-        timing,
-        beat,
-        &report,
-    )?;
+    let probe = watch_worker(&rx, &read, halt, sink, timing, beat, report)?;
     check_probe(path, title, probe?)
 }
 
-// Waits halt-aware on a worker whose forward progress is the byte count `moved`, reported
-// through `report` and `beat`: `Halted` on a cancel, `TimedOut { op }` after `stall` with no
-// progress. Either return leaks the worker.
-#[allow(clippy::too_many_arguments)]
+// Waits halt-aware on the verify worker, whose forward progress is the byte count `moved`,
+// reported through `report` and `beat`: `Halted` on a cancel, `TimedOut` after `verify_stall`
+// with no progress. Either return leaks the worker.
 pub(super) fn watch_worker<T>(
     rx: &std::sync::mpsc::Receiver<T>,
     moved: &AtomicU64,
-    op: &'static str,
-    stall: Duration,
     halt: &EngineHalt<'_>,
     sink: &dyn Sink,
     timing: RemuxTiming,
     mut beat: LockBeat,
-    report: &dyn Fn(u64) -> crate::sink::Progress,
+    mut report: impl FnMut(u64) -> crate::sink::Progress,
 ) -> io::Result<T> {
     let progress = libfreemkv::halt::Liveness::new();
-    let mut timer = StallTimer::new(stall, &progress);
+    let mut timer = StallTimer::new(timing.verify_stall, &progress);
     let (mut every, mut seen) = (Activity::new(timing.activity_every), 0);
     loop {
         let done = rx.recv_timeout(WAIT_SLICE);
@@ -185,7 +171,7 @@ pub(super) fn watch_worker<T>(
                 return Ok(result);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(libfreemkv::Error::WorkerLost { op }.into());
+                return Err(libfreemkv::Error::WorkerLost { op: "verify" }.into());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -193,7 +179,7 @@ pub(super) fn watch_worker<T>(
             return Err(libfreemkv::Error::Halted.into());
         }
         if timer.poll(&progress) == Stall::Expired {
-            return Err(libfreemkv::Error::TimedOut { op }.into());
+            return Err(libfreemkv::Error::TimedOut { op: "verify" }.into());
         }
     }
 }

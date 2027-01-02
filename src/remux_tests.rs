@@ -247,230 +247,7 @@ pub(super) fn land(
     mux: impl FnOnce(&str) -> io::Result<libfreemkv::MuxOutcome>,
 ) -> io::Result<RemuxReport> {
     let halt = EngineHalt::new(&Halt::new(), None).with_sink(sink);
-    land_verified(job, idx, title, sink, &halt, &OsRemuxIo, None, mux)
-}
-
-#[test]
-fn staged_remux_replaces_only_after_copy_and_verification() {
-    let dir = tempfile::tempdir().unwrap();
-    let stage = dir.path().join("ssd");
-    let nas = dir.path().join("nas");
-    std::fs::create_dir_all(&stage).unwrap();
-    std::fs::create_dir_all(&nas).unwrap();
-    let target = nas.join("Movie.mkv");
-    let local_partial = stage.join("1.mkv.partial");
-    std::fs::write(&target, b"old").unwrap();
-    let new = mkv(600.0, Some(598), 2);
-    let sink = Events::default();
-    let halt = EngineHalt::new(&Halt::new(), None).with_sink(&sink);
-    let report = land_verified(
-        &job(target.clone(), true),
-        0,
-        &title(600.0),
-        &sink,
-        &halt,
-        &OsRemuxIo,
-        Some(&local_partial),
-        writes(new.clone(), true),
-    )
-    .unwrap();
-    assert!(report.replaced);
-    assert_eq!(std::fs::read(&target).unwrap(), new);
-    assert!(!local_partial.exists());
-    assert!(!partial_path(&target).exists());
-    assert!(sink.0.lock().unwrap().contains(&"phase:copy".to_string()));
-}
-
-#[test]
-fn staged_remux_failure_preserves_existing_target() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let local_partial = dir.path().join("1.mkv.partial");
-    std::fs::write(&target, b"old").unwrap();
-    let sink = Events::default();
-    let halt = EngineHalt::new(&Halt::new(), None).with_sink(&sink);
-    let result = land_verified(
-        &job(target.clone(), true),
-        0,
-        &title(600.0),
-        &sink,
-        &halt,
-        &OsRemuxIo,
-        Some(&local_partial),
-        writes(mkv(600.0, Some(598), 2), false),
-    );
-    let e = result.unwrap_err();
-    assert!(
-        !libfreemkv::is_halt(&e),
-        "an incomplete mux is a failure: {e}"
-    );
-    assert_eq!(e.kind(), io::ErrorKind::Other);
-    assert_eq!(e.to_string(), "E9078: 1");
-    assert_eq!(std::fs::read(&target).unwrap(), b"old");
-    assert!(!local_partial.exists());
-    assert!(!partial_path(&target).exists());
-}
-
-// A staged partial that is the target or `<target>.partial` would overwrite the library
-// file or delete its own source: refused before the lock, the mux or any file change.
-#[test]
-fn a_staging_path_on_the_target_or_its_partial_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    std::fs::write(&target, b"old").unwrap();
-    let target_partial = partial_path(&target);
-    for staged in [&target, &target_partial] {
-        let sink = Events::default();
-        let halt = EngineHalt::new(&Halt::new(), None).with_sink(&sink);
-        let muxed = AtomicBool::new(false);
-        let e = land_verified(
-            &job(target.clone(), true),
-            0,
-            &title(600.0),
-            &sink,
-            &halt,
-            &OsRemuxIo,
-            Some(staged),
-            |dest| {
-                muxed.store(true, Ordering::SeqCst);
-                writes(mkv(600.0, Some(598), 2), true)(dest)
-            },
-        )
-        .unwrap_err();
-        assert_eq!(
-            e.kind(),
-            io::ErrorKind::InvalidInput,
-            "{}",
-            staged.display()
-        );
-        let code = libfreemkv::error::E_REMUX_STAGING_INVALID;
-        assert_eq!(crate::error_code(&e), Some(code), "{e}");
-        assert!(!muxed.load(Ordering::SeqCst));
-        assert_eq!(std::fs::read(&target).unwrap(), b"old");
-        assert!(!target_partial.exists());
-    }
-}
-
-// The public staged entry: an image that cannot open leaves no partial anywhere.
-#[test]
-fn remux_iso_staged_with_an_unopenable_image_leaves_nothing_behind() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let staged = dir.path().join("7.mkv.partial");
-    std::fs::write(&target, b"old").unwrap();
-    let sink = Events::default();
-    let keys = KeyParams::default();
-    let e = remux_iso_staged(&job(target.clone(), true), &keys, &sink, &staged).unwrap_err();
-    assert!(!libfreemkv::is_halt(&e), "{e}");
-    assert_eq!(std::fs::read(&target).unwrap(), b"old");
-    assert!(!staged.exists() && !partial_path(&target).exists());
-    let refused = remux_iso_staged(&job(target.clone(), false), &keys, &sink, &staged);
-    assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-}
-
-#[test]
-fn staged_copy_refuses_to_overwrite_an_existing_partial() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("source.mkv");
-    let destination = dir.path().join("target.mkv.partial");
-    std::fs::write(&source, b"new").unwrap();
-    std::fs::write(&destination, b"other writer").unwrap();
-    let token = Halt::new();
-    let sink = Events::default();
-    let halt = EngineHalt::new(&token, None).with_sink(&sink);
-    let timing = RemuxTiming::default();
-    let err = copy_staged(&source, &destination, &halt, &sink, &OsRemuxIo, timing).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-    assert_eq!(std::fs::read(&destination).unwrap(), b"other writer");
-}
-
-// The staged copy is exact both ways, the kernel path (a plain file) and the writer path,
-// over a source longer than a buffer and not a multiple of one; progress ends at the total.
-#[test]
-fn the_staged_copy_is_exact_through_a_file_and_through_a_writer() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("s.mkv");
-    let data: Vec<u8> = (0..(3 << 20) + 12_345).map(|i| (i % 251) as u8).collect();
-    std::fs::write(&source, &data).unwrap();
-    for (n, as_file) in [true, false].into_iter().enumerate() {
-        let out = dir.path().join(format!("d{n}.partial"));
-        let file = create_new_file(&out).unwrap();
-        let mut dst = match as_file {
-            true => StagedDst::File(file),
-            false => StagedDst::Writer(Box::new(file)),
-        };
-        let (copied, quit) = (AtomicU64::new(0), AtomicBool::new(false));
-        let mut src = std::fs::File::open(&source).unwrap();
-        let n = copy_all(&mut src, &mut dst, &copied, &quit).unwrap();
-        drop(dst);
-        assert_eq!(n, data.len() as u64);
-        assert_eq!(copied.load(Ordering::Relaxed), n);
-        assert!(std::fs::read(&out).unwrap() == data, "file path {as_file}");
-    }
-}
-
-// A copy the caller gave up on stops before writing anything more, on either path.
-#[test]
-fn a_quit_staged_copy_stops_halted() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("s.mkv");
-    std::fs::write(&source, b"bytes").unwrap();
-    for (n, as_file) in [true, false].into_iter().enumerate() {
-        let out = dir.path().join(format!("q{n}.partial"));
-        let file = create_new_file(&out).unwrap();
-        let mut dst = match as_file {
-            true => StagedDst::File(file),
-            false => StagedDst::Writer(Box::new(file)),
-        };
-        let (copied, quit) = (AtomicU64::new(0), AtomicBool::new(true));
-        let mut src = std::fs::File::open(&source).unwrap();
-        let e = copy_all(&mut src, &mut dst, &copied, &quit).unwrap_err();
-        assert!(libfreemkv::is_halt(&e), "{e}");
-        drop(dst);
-        assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
-    }
-}
-
-#[test]
-fn the_os_remux_io_hands_the_copy_a_plain_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("f.partial");
-    assert!(OsRemuxIo.create_new_file(&out).unwrap().is_some());
-    let again = OsRemuxIo.create_new_file(&out).unwrap_err();
-    assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
-    assert!(DroppingIo.create_new_file(&out).unwrap().is_none());
-}
-
-// A destination that accepts writes but keeps no bytes: the copy counts `total`, the file holds 0.
-struct DroppingIo;
-impl RemuxIo for DroppingIo {
-    fn sync(&self, f: &std::fs::File, h: &Halt, p: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-        OsRemuxIo.sync(f, h, p)
-    }
-    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-        OsRemuxIo.open_read(path)
-    }
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
-        drop(OsRemuxIo.create_new(path)?);
-        Ok(Box::new(io::sink()))
-    }
-    fn timing(&self) -> RemuxTiming {
-        RemuxTiming::default()
-    }
-}
-
-#[test]
-fn a_staged_copy_short_on_disk_is_a_size_mismatch() {
-    let dir = tempfile::tempdir().unwrap();
-    let (source, destination) = (dir.path().join("s.mkv"), dir.path().join("d.partial"));
-    std::fs::write(&source, b"new bytes").unwrap();
-    let token = Halt::new();
-    let sink = Events::default();
-    let halt = EngineHalt::new(&token, None).with_sink(&sink);
-    let timing = RemuxTiming::default();
-    let e = copy_staged(&source, &destination, &halt, &sink, &DroppingIo, timing).unwrap_err();
-    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
-    assert_eq!(e.to_string(), "E9080: 0/9");
+    land_verified(job, idx, title, sink, &halt, &OsRemuxIo, mux)
 }
 
 // A worker that drops its sender without reporting is WorkerLost naming the op (E9081).
@@ -485,62 +262,9 @@ fn a_lost_worker_is_its_code_naming_the_op() {
     let beat = LockBeat::new(None, timing.lock_beat, OsRemuxIo.toucher());
     let moved = AtomicU64::new(0);
     let report = |n: u64| activity("verify", n, 1);
-    let e = watch_worker(
-        &rx,
-        &moved,
-        "verify",
-        timing.verify_stall,
-        &halt,
-        &sink,
-        timing,
-        beat,
-        &report,
-    )
-    .unwrap_err();
+    let e = watch_worker(&rx, &moved, &halt, &sink, timing, beat, report).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::Other);
     assert_eq!(e.to_string(), "E9081: verify");
-}
-
-#[test]
-fn stop_during_staged_copy_keeps_old_target() {
-    struct StopOnCopy(std::sync::atomic::AtomicBool);
-    impl Sink for StopOnCopy {
-        fn event(&self, event: &Event<'_>) {
-            if matches!(event, Event::Phase { name: "copy" }) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-
-        fn should_cancel(&self) -> bool {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Movie.mkv");
-    let local_partial = dir.path().join("1.mkv.partial");
-    std::fs::write(&target, b"old").unwrap();
-    let sink = StopOnCopy(std::sync::atomic::AtomicBool::new(false));
-    let token = Halt::new();
-    let halt = EngineHalt::new(&token, None).with_sink(&sink);
-    let result = land_verified(
-        &job(target.clone(), true),
-        0,
-        &title(600.0),
-        &sink,
-        &halt,
-        &OsRemuxIo,
-        Some(&local_partial),
-        writes(mkv(600.0, Some(598), 2), true),
-    );
-    let e = result.unwrap_err();
-    assert!(
-        libfreemkv::is_halt(&e),
-        "a Stop is Halted, not a failure: {e}"
-    );
-    assert_eq!(std::fs::read(&target).unwrap(), b"old");
-    assert!(!local_partial.exists());
-    assert!(!partial_path(&target).exists());
 }
 
 // ── A hand-built MKV: EBML header, Segment, Info, one track, Cues ──────
@@ -1087,38 +811,6 @@ fn a_stop_mid_mux_is_halted_and_an_incomplete_mux_is_e9078() {
     assert!(!partial_path(&target).exists());
 }
 
-// The staged copy's speed/ETA come from the one SpeedEstimator: a single sample shows no
-// speed yet, and no tick exceeds its plausibility cap, however fast a local copy runs.
-#[test]
-fn staged_copy_speed_comes_from_the_speed_estimator() {
-    #[derive(Default)]
-    struct Ticks(Mutex<Vec<crate::sink::Progress>>);
-    impl Sink for Ticks {
-        fn progress(&self, p: &crate::sink::Progress) {
-            self.0.lock().unwrap().push(p.clone());
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (source, destination) = (dir.path().join("s.mkv"), dir.path().join("d.partial"));
-    std::fs::write(&source, vec![7u8; 64 << 20]).unwrap();
-    let token = Halt::new();
-    let sink = Ticks::default();
-    let halt = EngineHalt::new(&token, None).with_sink(&sink);
-    let timing = RemuxTiming {
-        activity_every: Duration::from_secs(3600),
-        ..RemuxTiming::default()
-    };
-    let _ = copy_staged(&source, &destination, &halt, &sink, &DroppingIo, timing);
-    let mut ticks = sink.0.lock().unwrap().clone();
-    ticks.retain(|t| t.pass == "copy");
-    assert!(!ticks.is_empty(), "the copy reports its progress");
-    assert_eq!(ticks[0].speed_bps, 0, "one sample is no speed yet");
-    assert!(
-        ticks.iter().all(|t| t.speed_bps <= 16384 << 20),
-        "{ticks:?}"
-    );
-}
-
 // A remux's TitleDone carries the title's verdict as `mux_image_titles` reports it: an
 // incomplete mux (E9078) or a stopped one (Halted) is TitleDone(Err), never Ok.
 #[test]
@@ -1149,36 +841,12 @@ impl RemuxIo for NoPublishIo {
     fn publish(&self, landing: &Path, target: &Path) -> io::Result<()> {
         NoPublishErrno(45).publish(landing, target)
     }
-    fn sync(&self, f: &std::fs::File, h: &Halt, p: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-        OsRemuxIo.sync(f, h, p)
-    }
-    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-        OsRemuxIo.open_read(path)
-    }
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
-        OsRemuxIo.create_new(path)
-    }
-    fn timing(&self) -> RemuxTiming {
-        RemuxTiming::default()
-    }
 }
 
 // As [`NoPublishIo`], the refusal wrapping the OS error `errno` (libfreemkv's publish reports
 // Linux's EINVAL from `RENAME_NOREPLACE` as `Unsupported` around it).
 struct NoPublishErrno(i32);
 impl RemuxIo for NoPublishErrno {
-    fn sync(&self, f: &std::fs::File, h: &Halt, p: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-        OsRemuxIo.sync(f, h, p)
-    }
-    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-        OsRemuxIo.open_read(path)
-    }
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
-        OsRemuxIo.create_new(path)
-    }
-    fn timing(&self) -> RemuxTiming {
-        RemuxTiming::default()
-    }
     fn publish(&self, _: &Path, _: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -1196,7 +864,7 @@ fn unpublished(target: &Path, bytes: &[u8], rio: &dyn RemuxIo) -> io::Error {
     let halt = EngineHalt::new(&Halt::new(), None).with_sink(&sink);
     let j = job(target.to_path_buf(), false);
     let mux = writes(bytes.to_vec(), true);
-    land_verified(&j, 0, &title(600.0), &sink, &halt, rio, None, mux).unwrap_err()
+    land_verified(&j, 0, &title(600.0), &sink, &halt, rio, mux).unwrap_err()
 }
 
 // The refusal libfreemkv makes of Linux's EINVAL (no RENAME_NOREPLACE on NFS or a FUSE share)
@@ -1267,18 +935,6 @@ impl<'a> KeepRace<'a> {
     }
 }
 impl RemuxIo for KeepRace<'_> {
-    fn sync(&self, f: &std::fs::File, h: &Halt, p: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-        OsRemuxIo.sync(f, h, p)
-    }
-    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-        OsRemuxIo.open_read(path)
-    }
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
-        OsRemuxIo.create_new(path)
-    }
-    fn timing(&self) -> RemuxTiming {
-        RemuxTiming::default()
-    }
     fn keep(&self, landing: &Path, name: &Path) -> io::Result<()> {
         if !self.ran.swap(true, Ordering::SeqCst) {
             (self.during)(name);
@@ -1402,18 +1058,6 @@ fn a_failed_keep_leaves_a_symlink_to_its_placeholder() {
 // OS primitives as `KeepRace`, but the identity of a file can never be read.
 struct BlindKeep<'a>(KeepRace<'a>);
 impl RemuxIo for BlindKeep<'_> {
-    fn sync(&self, f: &std::fs::File, h: &Halt, p: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-        self.0.sync(f, h, p)
-    }
-    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-        self.0.open_read(path)
-    }
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
-        self.0.create_new(path)
-    }
-    fn timing(&self) -> RemuxTiming {
-        self.0.timing()
-    }
     fn keep(&self, landing: &Path, name: &Path) -> io::Result<()> {
         self.0.keep(landing, name)
     }
@@ -1490,39 +1134,32 @@ fn an_unpublished_remux_error_shows_its_text_once_in_the_chain() {
 fn an_unsupported_no_replace_publish_keeps_the_verified_output() {
     let dir = tempfile::tempdir().unwrap();
     let new = mkv(600.0, Some(598), 2);
-    for staged in [false, true] {
-        let target = dir.path().join(format!("Movie-{staged}.mkv"));
-        let local = dir.path().join(format!("{staged}.mkv.partial"));
-        let sink = Events::default();
-        let token = Halt::new();
-        let halt = EngineHalt::new(&token, None).with_sink(&sink);
-        let remux = |mux: &dyn Fn(&str) -> io::Result<libfreemkv::MuxOutcome>| {
-            let j = job(target.clone(), false);
-            let stage = staged.then_some(local.as_path());
-            land_verified(&j, 0, &title(600.0), &sink, &halt, &NoPublishIo, stage, mux)
-        };
-        let e = remux(&|dest| writes(new.clone(), true)(dest)).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
-        let code = libfreemkv::error::E_IO_ERROR;
-        assert_eq!(crate::error_code(&e), Some(code), "staged {staged}: {e}");
-        let kept = verified_path(&target);
-        assert_eq!(RemuxUnpublished::of(&e).map(|u| &u.kept), Some(&kept));
-        assert!(!target.exists(), "staged {staged}: nothing published");
-        assert_eq!(std::fs::read(&kept).unwrap(), new, "staged {staged}");
-        assert!(
-            !partial_path(&target).exists() && !local.exists(),
-            "staged {staged}"
-        );
-        let lock = dir.path().join(format!("Movie-{staged}.mkv.lock"));
-        assert!(!lock.exists(), "staged {staged}: the lock is released");
-        // A retry whose mux fails sweeps its own partial, never the kept copy.
-        let fail = |dest: &str| {
-            std::fs::write(dest.strip_prefix("mkv://").unwrap(), b"half")?;
-            Err(io::Error::other("E6000: 12"))
-        };
-        assert!(remux(&fail).is_err());
-        assert_eq!(std::fs::read(&kept).unwrap(), new, "staged {staged}: retry");
-    }
+    let target = dir.path().join("Movie.mkv");
+    let sink = Events::default();
+    let token = Halt::new();
+    let halt = EngineHalt::new(&token, None).with_sink(&sink);
+    let remux = |mux: &dyn Fn(&str) -> io::Result<libfreemkv::MuxOutcome>| {
+        let j = job(target.clone(), false);
+        land_verified(&j, 0, &title(600.0), &sink, &halt, &NoPublishIo, mux)
+    };
+    let e = remux(&|dest| writes(new.clone(), true)(dest)).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
+    let code = libfreemkv::error::E_IO_ERROR;
+    assert_eq!(crate::error_code(&e), Some(code), "{e}");
+    let kept = verified_path(&target);
+    assert_eq!(RemuxUnpublished::of(&e).map(|u| &u.kept), Some(&kept));
+    assert!(!target.exists(), "nothing published");
+    assert_eq!(std::fs::read(&kept).unwrap(), new);
+    assert!(!partial_path(&target).exists());
+    let lock = dir.path().join("Movie.mkv.lock");
+    assert!(!lock.exists(), "the lock is released");
+    // A retry whose mux fails sweeps its own partial, never the kept copy.
+    let fail = |dest: &str| {
+        std::fs::write(dest.strip_prefix("mkv://").unwrap(), b"half")?;
+        Err(io::Error::other("E6000: 12"))
+    };
+    assert!(remux(&fail).is_err());
+    assert_eq!(std::fs::read(&kept).unwrap(), new, "retry");
 }
 
 // With `replace` the publication is a plain rename: its failure is coded (E5000, its own
@@ -1552,7 +1189,7 @@ fn an_unsupported_replacing_rename_keeps_nothing() {
     let mux = writes(mkv(600.0, Some(598), 2), true);
     let rio = NoPublishErrno(45);
     let j = job(target.clone(), true);
-    let e = land_verified(&j, 0, &title(600.0), &sink, &halt, &rio, None, mux).unwrap_err();
+    let e = land_verified(&j, 0, &title(600.0), &sink, &halt, &rio, mux).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
     let code = libfreemkv::error::E_IO_ERROR;
     assert_eq!(crate::error_code(&e), Some(code), "{e}");
@@ -1613,7 +1250,7 @@ fn a_remux_keys_the_audio_picked_cut_alone() {
     let target = dir.path().join("known.mkv");
     let sink = Events::default();
     let job = branch_job(iso.clone(), target.clone());
-    let report = remux_opening(&job, opts, &sink, &Halt::new(), None).expect("remuxes");
+    let report = remux_opening(&job, opts, &sink, &Halt::new()).expect("remuxes");
     assert!(report.outcome.completed);
     assert!(sink.0.lock().unwrap().contains(&"start:1".to_string()));
     // Resolving from sources: one request, and for title 1 alone (only its key K2 is held,
@@ -1625,7 +1262,7 @@ fn a_remux_keys_the_audio_picked_cut_alone() {
         ..OpenImageOptions::resolve(f)
     };
     let job = branch_job(iso, dir.path().join("resolved.mkv"));
-    remux_opening(&job, opts, &Events::default(), &Halt::new(), None).expect("remuxes");
+    remux_opening(&job, opts, &Events::default(), &Halt::new()).expect("remuxes");
     assert_eq!(
         calls.len(),
         1,
@@ -1770,15 +1407,6 @@ fn the_final_sync_step_is_always_reported() {
             on(10, 10);
             Ok(())
         }
-        fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-            OsRemuxIo.open_read(path)
-        }
-        fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
-            OsRemuxIo.create_new(path)
-        }
-        fn timing(&self) -> RemuxTiming {
-            RemuxTiming::default()
-        }
     }
     #[derive(Default)]
     struct Done(Mutex<Vec<u64>>);
@@ -1820,17 +1448,16 @@ fn a_partial_file_guard_removes_its_file_unless_disarmed() {
     let path = dir.path().join("t.partial");
     std::fs::write(&path, b"x").unwrap();
     let guard = || Cleanup {
-        partials: vec![path.clone()],
-        locks: Vec::new(),
+        partial: Some(path.clone()),
+        lock: None,
         remove: OsRemuxIo.remover(),
         wait: Duration::from_secs(5),
-        busy: None,
     };
     drop(guard());
     assert!(!path.exists());
     std::fs::write(&path, b"x").unwrap();
     let mut guard = guard();
-    guard.disarm(&path);
+    guard.partial = None;
     drop(guard);
     assert!(path.exists());
 }
@@ -1882,18 +1509,6 @@ fn a_title_index_one_past_the_end_is_out_of_range() {
 fn a_replacing_publish_that_hits_an_existing_name_is_a_plain_io_error() {
     struct Racy;
     impl RemuxIo for Racy {
-        fn sync(&self, f: &std::fs::File, h: &Halt, p: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-            OsRemuxIo.sync(f, h, p)
-        }
-        fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-            OsRemuxIo.open_read(path)
-        }
-        fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
-            OsRemuxIo.create_new(path)
-        }
-        fn timing(&self) -> RemuxTiming {
-            RemuxTiming::default()
-        }
         fn replace(&self, _landing: &Path, _target: &Path) -> io::Result<()> {
             Err(io::ErrorKind::AlreadyExists.into())
         }
@@ -1961,64 +1576,10 @@ fn a_remux_marks_the_asked_audio_language_default() {
             default_audio_language: asked.map(str::to_string),
             ..job(target.clone(), false)
         };
-        remux_opening(&job, opts, &Events::default(), &Halt::new(), None).expect("remuxes");
+        remux_opening(&job, opts, &Events::default(), &Halt::new()).expect("remuxes");
         let want = [("eng".to_string(), !german), ("deu".to_string(), german)];
         assert_eq!(default_flags(&target), want, "asked for {asked:?}");
     }
-}
-
-// The watchdog calls a copy stalled after 60 s without progress, so progress must follow the
-// bytes: a slow destination that took the first MiB has moved the count.
-#[cfg(unix)]
-#[test]
-fn a_slow_staged_copy_reports_progress_for_every_mib() {
-    use std::os::fd::OwnedFd;
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("s.mkv");
-    let data: Vec<u8> = (0..4 << 20).map(|i: u32| (i % 251) as u8).collect();
-    std::fs::write(&source, &data).unwrap();
-    // A pipe takes only what its reader drains: the destination's speed is this test's.
-    let (mut slow, end) = std::io::pipe().unwrap();
-    let mut dst = StagedDst::File(std::fs::File::from(OwnedFd::from(end)));
-    let (copied, quit) = (AtomicU64::new(0), AtomicBool::new(false));
-    std::thread::scope(|s| {
-        let (copied, quit) = (&copied, &quit);
-        let copy = s.spawn(move || {
-            let mut src = std::fs::File::open(&source).unwrap();
-            let n = copy_all(&mut src, &mut dst, copied, quit);
-            drop(dst);
-            n
-        });
-        let mut got = vec![0u8; 2 << 20];
-        slow.read_exact(&mut got).unwrap();
-        let t0 = Instant::now();
-        while copied.load(Ordering::Relaxed) < 1 << 20 && t0.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let seen = copied.load(Ordering::Relaxed);
-        slow.read_to_end(&mut got).unwrap();
-        assert_eq!(copy.join().unwrap().unwrap(), data.len() as u64);
-        assert!(got == data);
-        assert!(seen >= 1 << 20, "2 MiB were taken, {seen} bytes reported");
-    });
-}
-
-// Longer than any one copy call (16 MiB at most): every chunk is copied and counted.
-#[test]
-fn a_staged_copy_of_several_chunks_is_exact() {
-    let dir = tempfile::tempdir().unwrap();
-    let (source, out) = (dir.path().join("s.mkv"), dir.path().join("d.partial"));
-    let data: Vec<u8> = (0..(33 << 20) + 12_345)
-        .map(|i: u32| (i % 251) as u8)
-        .collect();
-    std::fs::write(&source, &data).unwrap();
-    let mut dst = StagedDst::File(create_new_file(&out).unwrap());
-    let (copied, quit) = (AtomicU64::new(0), AtomicBool::new(false));
-    let mut src = std::fs::File::open(&source).unwrap();
-    let n = copy_all(&mut src, &mut dst, &copied, &quit).unwrap();
-    assert_eq!(n, data.len() as u64);
-    assert_eq!(copied.load(Ordering::Relaxed), n);
-    assert!(std::fs::read(&out).unwrap() == data);
 }
 
 // A Sink keeping its warning lines.
@@ -2033,37 +1594,31 @@ impl Sink for Warns {
 }
 
 // Remux `job` over its image, keyed from a keydb holding K1 and K2.
-fn keyed_remux(job: &RemuxJob, sink: &dyn Sink, staged: Option<&Path>) -> io::Result<RemuxReport> {
+fn keyed_remux(job: &RemuxJob, sink: &dyn Sink) -> io::Result<RemuxReport> {
     use crate::test_fixtures::{Answer, Calls, K1, K2, factory};
     let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
     let opts = OpenImageOptions::resolve(f);
-    remux_opening(job, opts, sink, &Halt::new(), staged)
+    remux_opening(job, opts, sink, &Halt::new())
 }
 
-// A landing removes or replaces its target, `.partial` and staging file: none of them may be
-// the image being read.
+// A landing removes or replaces its target and `.partial`: neither may be the image being read.
 #[test]
 fn a_remux_never_lands_on_its_own_image() {
     use crate::test_fixtures::{K1, bd_image};
     let fx = bd_image(&[Some(K1)], 1);
     let refused = libfreemkv::Error::RemuxStagingInvalid.code();
-    for case in ["target", "partial", "staged"] {
+    for case in ["target", "partial"] {
         let dir = tempfile::tempdir().unwrap();
-        let name = match case {
-            "partial" => "Movie.mkv.partial",
-            _ => "d.iso",
+        let target = dir.path().join("Movie.mkv");
+        let iso = match case {
+            "target" => fx.write(dir.path(), "Movie.mkv"),
+            _ => fx.write(dir.path(), "Movie.mkv.partial"),
         };
-        let iso = fx.write(dir.path(), name);
-        let target = match case {
-            "target" => iso.clone(),
-            _ => dir.path().join("Movie.mkv"),
-        };
-        let staged = (case == "staged").then_some(iso.as_path());
         let j = RemuxJob {
             iso: ImageSource::Iso(iso.clone()),
             ..job(target, true)
         };
-        let r = keyed_remux(&j, &crate::NoopSink, staged);
+        let r = keyed_remux(&j, &crate::NoopSink);
         let e = r.map(|_| ()).expect_err(case);
         assert_eq!(crate::error_code(&e), Some(refused), "{case}: {e}");
         assert!(std::fs::read(&iso).unwrap() == fx.img.image, "{case}");
@@ -2077,7 +1632,7 @@ fn a_remux_never_lands_on_its_own_image() {
         iso: ImageSource::Dir(folder),
         ..job(clip.clone(), true)
     };
-    let r = keyed_remux(&j, &crate::NoopSink, None);
+    let r = keyed_remux(&j, &crate::NoopSink);
     let e = r.map(|_| ()).expect_err("a folder");
     assert_eq!(crate::error_code(&e), Some(refused), "{e}");
     assert!(std::fs::read(&clip).unwrap() == before);
@@ -2137,7 +1692,7 @@ fn refused_remux_of(
     if let Some(change) = after_open {
         after_scan(path, change);
     }
-    let r = keyed_remux(&j, &crate::NoopSink, None);
+    let r = keyed_remux(&j, &crate::NoopSink);
     crate::image::scan_hook::clear();
     let e = r.map(|_| ()).expect_err("unread");
     let scoped_code = libfreemkv::Error::ImageScoped {
@@ -2187,7 +1742,7 @@ fn a_remux_says_when_it_could_not_check_for_unread_sectors() {
         ..job(dir.path().join("Movie.mkv"), true)
     };
     let sink = Warns::default();
-    let r = keyed_remux(&j, &sink, None);
+    let r = keyed_remux(&j, &sink);
     crate::image::scan_hook::clear();
     r.expect("remuxes");
     let said = sink.0.into_inner().unwrap();
@@ -2227,7 +1782,7 @@ fn a_remux_for_an_absent_language_keeps_the_audio() {
         ..job(target.clone(), true)
     };
     let sink = Warns::default();
-    keyed_remux(&j, &sink, None).expect("remuxes");
+    keyed_remux(&j, &sink).expect("remuxes");
     assert_eq!(default_flags(&target), [("eng".to_string(), true)]);
     let warned = sink.0.into_inner().unwrap();
     let named = warned.iter().filter(|l| l.contains("jpn")).count();
@@ -2347,7 +1902,7 @@ fn a_remux_keeps_only_the_streams_asked_for() {
             streams,
             ..job(target.clone(), false)
         };
-        remux_opening(&job, opts, &Events::default(), &Halt::new(), None).expect("remuxes");
+        remux_opening(&job, opts, &Events::default(), &Halt::new()).expect("remuxes");
         let tracks: Vec<String> = default_flags(&target).into_iter().map(|t| t.0).collect();
         let want: &[&str] = if german { &["eng", "deu"] } else { &["eng"] };
         assert_eq!(tracks, want, "{n}");
@@ -2361,37 +1916,20 @@ impl RemuxIo for LinkIo {
     fn publish(&self, landing: &Path, target: &Path) -> io::Result<()> {
         std::fs::hard_link(landing, target)
     }
-    fn sync(&self, f: &std::fs::File, h: &Halt, p: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-        OsRemuxIo.sync(f, h, p)
-    }
-    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-        OsRemuxIo.open_read(path)
-    }
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
-        OsRemuxIo.create_new(path)
-    }
-    fn timing(&self) -> RemuxTiming {
-        RemuxTiming::default()
-    }
 }
 
 #[test]
 fn a_landing_left_by_a_linking_publish_is_removed() {
     let dir = tempfile::tempdir().unwrap();
     let new = mkv(600.0, Some(598), 2);
-    for staged in [false, true] {
-        let target = dir.path().join(format!("Movie-{staged}.mkv"));
-        let local = dir.path().join(format!("{staged}.mkv.partial"));
-        let sink = Events::default();
-        let halt = EngineHalt::new(&Halt::new(), None).with_sink(&sink);
-        let j = job(target.clone(), false);
-        let stage = staged.then_some(local.as_path());
-        let mux = writes(new.clone(), true);
-        land_verified(&j, 0, &title(600.0), &sink, &halt, &LinkIo, stage, mux).expect("published");
-        assert_eq!(std::fs::read(&target).unwrap(), new, "staged {staged}");
-        assert!(!partial_path(&target).exists(), "staged {staged}");
-        assert!(!local.exists(), "staged {staged}");
-    }
+    let target = dir.path().join("Movie.mkv");
+    let sink = Events::default();
+    let halt = EngineHalt::new(&Halt::new(), None).with_sink(&sink);
+    let j = job(target.clone(), false);
+    let mux = writes(new.clone(), true);
+    land_verified(&j, 0, &title(600.0), &sink, &halt, &LinkIo, mux).expect("published");
+    assert_eq!(std::fs::read(&target).unwrap(), new);
+    assert!(!partial_path(&target).exists());
 }
 
 // The target may appear while a remux waits for the lock: refused before the mux.
@@ -2414,70 +1952,6 @@ fn a_target_that_appeared_during_the_lock_wait_is_refused_before_the_mux() {
     assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
     assert!(!partial_path(&target).exists());
     assert!(!libfreemkv::io::artifact_lock::lock_path(&target).exists());
-}
-
-// A replacing remux of a stage that names `target` another way: refused before the mux, the
-// target (`old`, or absent) as it was.
-fn assert_stage_alias_refused(target: &Path, staged: &Path, old: Option<&[u8]>) {
-    let sink = Events::default();
-    let halt = EngineHalt::new(&Halt::new(), None).with_sink(&sink);
-    let mut muxed = false;
-    let mux = |dest: &str| -> io::Result<libfreemkv::MuxOutcome> {
-        muxed = true;
-        let path = dest.strip_prefix("mkv://").unwrap();
-        std::fs::write(path, mkv(600.0, Some(598), 2))?;
-        Ok(outcome(true))
-    };
-    let j = job(target.to_path_buf(), true);
-    let title = title(600.0);
-    let e = land_verified(&j, 0, &title, &sink, &halt, &OsRemuxIo, Some(staged), mux).unwrap_err();
-    let row = staged.display();
-    let code = libfreemkv::error::E_REMUX_STAGING_INVALID;
-    assert_eq!(crate::error_code(&e), Some(code), "{row}: {e}");
-    assert!(!muxed, "{row}");
-    assert_eq!(std::fs::read(target).ok().as_deref(), old, "{row}");
-    assert!(!partial_path(target).exists(), "{row}");
-    assert!(
-        !libfreemkv::io::artifact_lock::lock_path(target).exists(),
-        "{row}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_staging_path_naming_the_target_through_a_link_is_refused() {
-    use std::os::unix::fs::symlink;
-    let dir = tempfile::tempdir().unwrap();
-    let (lib, link) = (dir.path().join("lib"), dir.path().join("link"));
-    std::fs::create_dir(&lib).unwrap();
-    symlink(&lib, &link).unwrap();
-    let target = lib.join("Movie.mkv");
-    std::fs::write(&target, b"old").unwrap();
-    assert_stage_alias_refused(&target, &link.join("Movie.mkv"), Some(b"old"));
-    std::fs::remove_file(&target).unwrap();
-    assert_stage_alias_refused(&target, &link.join("Movie.mkv"), None);
-    std::fs::write(&target, b"old").unwrap();
-    assert_stage_alias_refused(&target, &link.join("Movie.mkv.partial"), Some(b"old"));
-    let stage = dir.path().join("stage");
-    std::fs::create_dir(&stage).unwrap();
-    let staged = stage.join("x.mkv");
-    std::fs::write(&staged, b"old").unwrap();
-    let linked = lib.join("L.mkv");
-    symlink(&staged, &linked).unwrap();
-    assert_stage_alias_refused(&linked, &staged, Some(b"old"));
-}
-
-// Only a case-insensitive folder makes these one file; elsewhere there is nothing to check.
-#[test]
-fn a_staging_path_in_another_letter_case_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("probe"), b"").unwrap();
-    if !dir.path().join("PROBE").exists() {
-        return;
-    }
-    let target = dir.path().join("Movie.mkv");
-    std::fs::write(&target, b"old").unwrap();
-    assert_stage_alias_refused(&target, &dir.path().join("movie.mkv"), Some(b"old"));
 }
 
 // A Stop that lands once the last title's mux has opened its output: the real mux returns
@@ -2635,18 +2109,6 @@ impl RemuxIo for FaultyPublish {
     fn publish(&self, _: &Path, _: &Path) -> io::Result<()> {
         Err(io::Error::other(self.0))
     }
-    fn sync(&self, f: &std::fs::File, h: &Halt, p: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-        OsRemuxIo.sync(f, h, p)
-    }
-    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-        OsRemuxIo.open_read(path)
-    }
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
-        OsRemuxIo.create_new(path)
-    }
-    fn timing(&self) -> RemuxTiming {
-        RemuxTiming::default()
-    }
 }
 
 // A publication that may have left a file at the target says so, naming it.
@@ -2664,7 +2126,7 @@ fn a_publish_fault_names_what_it_may_have_left() {
         let mux = writes(mkv(600.0, Some(598), 1), true);
         let j = job(target.clone(), false);
         let rio = FaultyPublish(fault);
-        let e = land_verified(&j, 0, &title(600.0), &sink, &halt, &rio, None, mux).unwrap_err();
+        let e = land_verified(&j, 0, &title(600.0), &sink, &halt, &rio, mux).unwrap_err();
         assert_eq!(crate::error_code(&e), Some(libfreemkv::error::E_IO_ERROR));
         let warned = sink.0.lock().unwrap().clone();
         let name = target.display().to_string();
@@ -2723,7 +2185,7 @@ fn a_default_language_no_track_has_is_reported() {
             ..job(dir.path().join(format!("{n}.mkv")), false)
         };
         let sink = Warns::default();
-        remux_opening(&job, opts, &sink, &Halt::new(), None).expect("remuxes");
+        remux_opening(&job, opts, &sink, &Halt::new()).expect("remuxes");
         let warned = sink.0.lock().unwrap().clone();
         let said = warned.iter().any(|l| l.contains(asked));
         assert_eq!(said, warns, "{asked}: {warned:?}");
@@ -2734,9 +2196,9 @@ fn a_default_language_no_track_has_is_reported() {
 #[test]
 fn a_remux_pass_is_not_capped_at_a_drives_speed() {
     let mut speed = file_speed();
-    rated(&mut speed, "copy", 1, 1 << 41);
+    rated(&mut speed, "sync", 1, 1 << 41);
     std::thread::sleep(Duration::from_millis(20));
-    let tick = rated(&mut speed, "copy", 1 << 40, 1 << 41);
+    let tick = rated(&mut speed, "sync", 1 << 40, 1 << 41);
     assert!(tick.speed_bps > 1024 << 20, "{tick:?}");
 }
 

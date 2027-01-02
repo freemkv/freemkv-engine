@@ -8,7 +8,6 @@
 
 mod beats;
 mod cleanup;
-mod copy;
 mod landing;
 mod mux_titles;
 mod rio;
@@ -35,15 +34,13 @@ use crate::sink::{Event, Sink, Tap};
 use libfreemkv::Halt;
 use libfreemkv::keys::KeyScope;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 // Names the test modules take from `super::*`.
 #[cfg(test)]
 use beats::{Activity, LockBeat};
 #[cfg(test)]
 use cleanup::Cleanup;
-#[cfg(test)]
-use copy::{StagedDst, copy_all, copy_staged};
 #[cfg(all(test, unix))]
 use landing::target_present;
 #[cfg(test)]
@@ -54,7 +51,7 @@ use landing::{
 #[cfg(test)]
 use mux_titles::OpenedWatch;
 #[cfg(test)]
-use rio::{ReadSeek, RemuxIo, RemuxTiming, create_new_file};
+use rio::{ReadSeek, RemuxIo, RemuxTiming};
 #[cfg(test)]
 use verify::{check_probe, watch_worker};
 
@@ -68,6 +65,8 @@ use libfreemkv::halt::{Stall, StallTimer};
 use libfreemkv::io::ArtifactLock;
 #[cfg(test)]
 use std::io::{Read, Seek, Write};
+#[cfg(test)]
+use std::path::Path;
 #[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
@@ -220,28 +219,6 @@ pub fn remux_iso_with(
     remux_iso_sources(job, key_source_factory(keys), sink, halt)
 }
 
-/// Remux to a local partial file, then copy a verified result to a partial beside the target
-/// before the atomic replacement. The caller owns the staging location; the engine removes both
-/// partial files on every exit but the unsupported publish [`remux_iso`] describes, which keeps
-/// the verified one beside the target. A folder that does not answer is also as [`remux_iso`]
-/// describes. It holds `<staged_partial>.lock` while it runs, so two remuxes given one path take
-/// turns; the caller must not hold that lock. A folder that cannot keep a lock file is only
-/// logged: the remux goes on without the lock, and the caller then keeps others off that path.
-pub fn remux_iso_staged(
-    job: &RemuxJob,
-    keys: &KeyParams,
-    sink: &dyn Sink,
-    staged_partial: &Path,
-) -> io::Result<RemuxReport> {
-    remux_iso_sources_at(
-        job,
-        key_source_factory(keys),
-        sink,
-        &Halt::new(),
-        Some(staged_partial),
-    )
-}
-
 // `remux_iso_with` over any key sources: one open, one resolution round for the job's title
 // (KU §3.2), then its mux through that set.
 pub(crate) fn remux_iso_sources(
@@ -250,18 +227,8 @@ pub(crate) fn remux_iso_sources(
     sink: &dyn Sink,
     halt: &Halt,
 ) -> io::Result<RemuxReport> {
-    remux_iso_sources_at(job, sources, sink, halt, None)
-}
-
-fn remux_iso_sources_at(
-    job: &RemuxJob,
-    sources: libfreemkv::KeySourceFactory,
-    sink: &dyn Sink,
-    halt: &Halt,
-    staged_partial: Option<&Path>,
-) -> io::Result<RemuxReport> {
     let opts = OpenImageOptions::resolve(sources);
-    remux_opening(job, opts, sink, halt, staged_partial)
+    remux_opening(job, opts, sink, halt)
 }
 
 // The remux of `job` over an image opened with `base` (its keys and, in a test, a disc).
@@ -270,7 +237,6 @@ fn remux_opening(
     base: OpenImageOptions,
     sink: &dyn Sink,
     halt: &Halt,
-    staged_partial: Option<&Path>,
 ) -> io::Result<RemuxReport> {
     let _awake = crate::KeepAwake::acquire();
     // §4.2: "cancellation is `EngineHalt::is_cancelled() = op.is_cancelled() || extra ||
@@ -281,7 +247,7 @@ fn remux_opening(
         ..Tap::over(sink)
     };
     refuse_existing(job)?;
-    refuse_own_source(job, staged_partial)?;
+    refuse_own_source(job)?;
     utf8_source(&job.iso)?;
     sink.event(&Event::Phase { name: "open" });
     // The open, its title and its keys all run under one halt (KU §2.3 step 13). The title
@@ -311,20 +277,11 @@ fn remux_opening(
     let mut options = mux_options(false);
     options.default_audio_language =
         crate::streams::canonical_or_raw(job.default_audio_language.as_deref());
-    land_verified(
-        job,
-        idx,
-        title,
-        sink,
-        &halt,
-        &OsRemuxIo,
-        staged_partial,
-        |dest| {
-            with_mux_beat(dest, sink, &halt, &OsRemuxIo, |sink| {
-                mux_opened_title(&opened, &keys, idx, selection, dest, &options, sink)
-            })
-        },
-    )
+    land_verified(job, idx, title, sink, &halt, &OsRemuxIo, |dest| {
+        with_mux_beat(dest, sink, &halt, &OsRemuxIo, |sink| {
+            mux_opened_title(&opened, &keys, idx, selection, dest, &options, sink)
+        })
+    })
 }
 
 // The job's stream choice as PIDs for `title`; an unknown language tag is E9083.

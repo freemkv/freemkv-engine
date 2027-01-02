@@ -1,9 +1,8 @@
 //! Landing a remux: the target checks, mux → sync → verify → replace, and what is kept
 //! when the target's filesystem cannot publish.
 
-use super::beats::{Activity, Beacon, LockBeat};
+use super::beats::{Activity, LockBeat};
 use super::cleanup::{Cleanup, on_share};
-use super::copy::copy_staged;
 use super::mux_titles::finished;
 use super::rio::{RemuxIo, RemuxTiming};
 use super::verify::{verified_runtime, verify_watched};
@@ -42,14 +41,12 @@ fn aliases(p: &Path, other: &Path) -> bool {
 
 // E9079 when the landing would remove or replace what it reads. Replacing a symlink leaves
 // the file it points to, so only an image's own path or a plain alias of it counts.
-pub(super) fn refuse_own_source(job: &RemuxJob, staged: Option<&Path>) -> io::Result<()> {
-    let partial = partial_path(&job.target);
-    let landing = [Some(job.target.as_path()), Some(partial.as_path()), staged];
+pub(super) fn refuse_own_source(job: &RemuxJob) -> io::Result<()> {
     let writes = |p: &Path| match &job.iso {
         ImageSource::Iso(iso) => p == iso || aliases(p, iso),
         ImageSource::Dir(root) => crate::plan::writes_over(root, p),
     };
-    if landing.into_iter().flatten().any(writes) {
+    if writes(&job.target) || writes(&partial_path(&job.target)) {
         return Err(libfreemkv::Error::RemuxStagingInvalid.into());
     }
     Ok(())
@@ -216,12 +213,7 @@ pub(super) fn partial_path(target: &Path) -> PathBuf {
 }
 
 pub(super) fn remove_stale_partial(path: &Path) -> io::Result<()> {
-    gone(std::fs::remove_file(path))
-}
-
-// A removal's result: a file that was not there is removed.
-fn gone(removed: io::Result<()>) -> io::Result<()> {
-    match removed {
+    match std::fs::remove_file(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed,
     }
@@ -249,7 +241,6 @@ fn warn_of_loss(outcome: &libfreemkv::MuxOutcome, target: &Path, replaced: bool,
 }
 
 // Mux (via `mux`, given the partial file's sink URL), verify, and move into place.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn land_verified(
     job: &RemuxJob,
     idx: usize,
@@ -257,16 +248,11 @@ pub(super) fn land_verified(
     sink: &dyn Sink,
     halt: &EngineHalt<'_>,
     rio: &dyn RemuxIo,
-    staged_partial: Option<&Path>,
     mux: impl FnOnce(&str) -> io::Result<libfreemkv::MuxOutcome>,
 ) -> io::Result<RemuxReport> {
     let timing = rio.timing();
     sink.title_opened(title);
-    let target_partial = partial_path(&job.target);
-    let partial = staged_partial.unwrap_or(&target_partial);
-    if partial == job.target || (staged_partial.is_some() && partial == target_partial) {
-        return Err(libfreemkv::Error::RemuxStagingInvalid.into());
-    }
+    let partial = partial_path(&job.target);
     // The mux takes a String URL: a non-UTF-8 path would be written under a lossy name.
     let Some(partial_str) = partial.to_str() else {
         let url = format!("mkv://{}", partial.display());
@@ -274,52 +260,17 @@ pub(super) fn land_verified(
     };
     // §4.2: "`land_verified` … takes `<target>.lock` (the §2.5 acquire loop) **before**
     // creating `.partial`"; "deleted while held on every exit" (dropped last).
-    // A waiter watches `<target>.partial`: this remux's own output, or a staged one's beacon.
     let lock = halt.linked(|h| ArtifactLock::acquire(&job.target, &[], h))?;
     let mut cleanup = Cleanup {
-        partials: Vec::new(),
-        locks: vec![lock],
+        partial: None,
+        lock: Some(lock),
         remove: rio.remover(),
         wait: timing.cleanup_wait,
-        busy: None,
     };
     // Checked again: the target may have appeared while this remux waited for the lock.
     refuse_existing(job)?;
-    // `<target>.lock` exists and is held, so it shows a stage that names the target another way
-    // (a linked folder, a second mount, letter case), with or without a file there yet.
-    use libfreemkv::io::artifact_lock::lock_path;
-    if staged_partial.is_some()
-        && (aliases(partial, &job.target) || aliases(&lock_path(partial), &lock_path(&job.target)))
-    {
-        return Err(libfreemkv::Error::RemuxStagingInvalid.into());
-    }
-    let mut beacon = None;
-    if staged_partial.is_some() {
-        // The stage is `<target>.partial` under another name, and a remux is at work in it: the
-        // beacon would remove its file.
-        if aliases(&lock_path(partial), &lock_path(&target_partial)) {
-            return Err(libfreemkv::Error::RemuxStagingInvalid.into());
-        }
-        cleanup.partials.push(target_partial.clone());
-        // Before the wait below: a remux queued on the target must see this one alive.
-        beacon = Beacon::start(partial, &target_partial, timing.lock_beat);
-        // The same name again, with nobody in it: the stage is the beacon itself.
-        if aliases(partial, &target_partial) {
-            return Err(libfreemkv::Error::RemuxStagingInvalid.into());
-        }
-        // Two remuxes may be given one stage: its own lock keeps the second off it until the
-        // first is done.
-        match halt.linked(|h| ArtifactLock::acquire(partial, &[partial], h)) {
-            Ok(l) => cleanup.locks.push(l),
-            Err(e @ (libfreemkv::Error::Halted | libfreemkv::Error::TimedOut { .. })) => {
-                return Err(e.into());
-            }
-            Err(e) => tracing::warn!(target: "freemkv::engine", "no lock on the staged file: {e}"),
-        }
-    }
-    remove_stale_partial(partial)?;
-    // First, so the stage and its lock go before the share is asked (`clean`).
-    cleanup.partials.insert(0, partial.to_path_buf());
+    remove_stale_partial(&partial)?;
+    cleanup.partial = Some(partial.clone());
 
     sink.event(&Event::Phase { name: "mux" });
     let dest = format!("mkv://{partial_str}");
@@ -332,62 +283,31 @@ pub(super) fn land_verified(
         result: result.as_ref(),
     });
     let outcome = result?;
-    durable_sync(rio, partial, halt, sink, timing)?;
+    durable_sync(rio, &partial, halt, sink, timing)?;
 
-    // Each verify (the local file, then a staged NAS copy) is its own phase and verdict.
-    let verify = |path: &Path| {
-        sink.event(&Event::Phase { name: "verify" });
-        let verified = verify_watched(path, title, halt, sink, rio, timing);
-        if !verified.as_ref().is_err_and(libfreemkv::is_halt) {
-            sink.event(&Event::Verify {
-                path,
-                ok: verified.is_ok(),
-                runtime_secs: verified_runtime(&verified),
-                expected_secs: title.duration_secs,
-            });
-        }
-        verified
-    };
-    let verified = verify(partial)?;
-
-    if staged_partial.is_some() {
-        sink.event(&Event::Phase { name: "copy" });
-        if let Some(b) = beacon.take() {
-            b.stop();
-        }
-        let (running, ended) = std::sync::mpsc::channel::<()>();
-        cleanup.busy = Some((target_partial.clone(), ended));
-        let (remove, stale) = (rio.remover(), target_partial.clone());
-        on_share(halt, move || {
-            let _running = running;
-            gone(remove(&stale))
-        })?;
-        // Another remux may wait on the stage's lock: the stage's mtime follows the copy.
-        let relay = Beacon::follow(&target_partial, partial, timing.lock_beat);
-        copy_staged(partial, &target_partial, halt, sink, rio, timing)?;
-        // Check the NAS copy itself before replacing an existing library file.
-        verify(&target_partial)?;
-        if let Some(r) = relay {
-            r.stop();
-        }
+    sink.event(&Event::Phase { name: "verify" });
+    let verified = verify_watched(&partial, title, halt, sink, rio, timing);
+    if !verified.as_ref().is_err_and(libfreemkv::is_halt) {
+        sink.event(&Event::Verify {
+            path: &partial,
+            ok: verified.is_ok(),
+            runtime_secs: verified_runtime(&verified),
+            expected_secs: title.duration_secs,
+        });
     }
+    let verified = verified?;
 
     sink.event(&Event::Phase { name: "replace" });
     // Re-checked: the target may have appeared while the title muxed.
     refuse_existing(job)?;
     let replaced = target_present(&job.target)?;
-    let landing = if staged_partial.is_some() {
-        &target_partial
-    } else {
-        partial
-    };
     // §2.6: "**Done after Stop** only if the commit … happened before `t_cancel`"; the rename
     // is the commit, so a Stop that arrived before it leaves the target untouched.
     if halt.is_cancelled() {
         return Err(libfreemkv::Error::Halted.into());
     }
     warn_of_loss(&outcome, &job.target, replaced, sink);
-    if let Err(e) = land(landing, job, rio) {
+    if let Err(e) = land(&partial, job, rio) {
         if !job.replace {
             warn_of_publish_fault(&e, &job.target, sink);
         }
@@ -395,9 +315,9 @@ pub(super) fn land_verified(
         // mux again, so the verified output is kept for a manual publish.
         if !job.replace
             && e.kind() == io::ErrorKind::Unsupported
-            && let Some(kept) = keep_unpublished(landing, &job.target, sink, rio)
+            && let Some(kept) = keep_unpublished(&partial, &job.target, sink, rio)
         {
-            cleanup.disarm(landing);
+            cleanup.partial = None;
             let kind = e.kind();
             return Err(io::Error::new(kind, RemuxUnpublished { kept, error: e }));
         }
@@ -405,12 +325,12 @@ pub(super) fn land_verified(
     }
     // A publish by hard link can leave the landing behind: still the target's own file, it is
     // ours to remove, and at once. A renamed landing's name is free for another host.
-    if aliases(landing, &job.target)
-        && let Err(e) = (rio.remover())(landing)
+    if aliases(&partial, &job.target)
+        && let Err(e) = (rio.remover())(&partial)
     {
         tracing::warn!(target: "freemkv::engine", "could not remove a partial file: {e}");
     }
-    cleanup.disarm(landing);
+    cleanup.partial = None;
     // The rename committed: a Stop or a failure during the folder sync cuts only the sync
     // short (§2.6, §4.4), and the caller is still told the target was replaced.
     match sync_parent(rio, &job.target, halt) {
