@@ -495,7 +495,8 @@ fn a_stopped_sweep_leaves_a_full_length_image_without_old_bytes() {
 // say what is already read: trusting it would leave holes in the image.
 #[test]
 fn a_resume_that_cannot_trust_its_map_reads_the_whole_disc() {
-    let cases: [(&str, fn(&Rip)); 5] = [
+    type Leave = fn(&Rip);
+    let cases: [(&str, Leave); 5] = [
         ("the map of a smaller disc", |r| {
             r.map_of(100, &[(0..100, Finished)]);
             r.image_of(0, 100);
