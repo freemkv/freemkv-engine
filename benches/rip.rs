@@ -27,17 +27,18 @@ static GLOBAL: alloc::Counting = alloc::Counting;
 
 const SECTOR: usize = 2048;
 
-// A valid 48 kHz AC-3 syncframe (`frmsizecod` 0..37) with a correct frame CRC.
-fn ac3_frame(frmsizecod: u8) -> Vec<u8> {
-    use packetizer::codec::{ac3::ac3_frame_size, crc::crc16_ansi};
-    let size = ac3_frame_size(&[0x0B, 0x77, 0, 0, frmsizecod]);
+// A valid 48 kHz AC-3 syncframe of the `size` that its `frmsizecod` stands for, with a correct
+// CRC. Made by hand, as bench.yml runs this file on versions from before the format crates too.
+fn ac3_frame(frmsizecod: u8, size: usize) -> Vec<u8> {
+    let shift = |crc: u16, _| (crc << 1) ^ if crc & 0x8000 != 0 { 0x8005 } else { 0 };
+    let add = |crc: u16, b: &u8| (0..8).fold(crc ^ (u16::from(*b) << 8), shift);
     let mut frame = vec![0u8; size];
     frame[0] = 0x0B;
     frame[1] = 0x77;
     frame[4] = frmsizecod;
     frame[5] = 0x08 << 3;
-    let c = crc16_ansi(&frame[2..size - 2]);
-    frame[size - 2..].copy_from_slice(&c.to_be_bytes());
+    let crc = frame[2..size - 2].iter().fold(0, add);
+    frame[size - 2..].copy_from_slice(&crc.to_be_bytes());
     frame
 }
 const GOP: u64 = 24;
@@ -204,7 +205,7 @@ fn bluray(path: &Path, len: u64) -> DiscTitle {
     let audio = [0x1100u16, 0x1101];
     let mut out = std::io::BufWriter::new(std::fs::File::create(path).expect("image"));
     let (mut noise, mut cc, mut packets) = (Noise(0x2545_F491), [0u8; 3], 0u64);
-    let frame = ac3_frame(30);
+    let frame = ac3_frame(30, 1792);
     let (mut picture, mut sound) = (0u64, 0u64);
     while packets * 192 < len {
         // 4 slices, 40 to 240 KB: about 27 Mbit/s.
@@ -367,7 +368,7 @@ fn dvd(path: &Path, len: u64) -> DiscTitle {
     let scrambler = Scrambler::new();
     let mut out = std::io::BufWriter::new(std::fs::File::create(path).expect("image"));
     let (mut noise, mut packs) = (Noise(0x1234_5678), 0u64);
-    let frame = ac3_frame(28);
+    let frame = ac3_frame(28, 1536);
     let (mut picture, mut sound) = (0u64, 0u64);
     while packs * (SECTOR as u64) < len {
         // About 7 Mbit/s: a picture fills its packs, the first with a PTS.
