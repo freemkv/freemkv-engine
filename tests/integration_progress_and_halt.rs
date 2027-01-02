@@ -3,750 +3,302 @@
 
 #[path = "common/disc.rs"]
 mod disc;
+#[path = "common/fn_reader.rs"]
+mod fn_reader;
+#[path = "common/ticks.rs"]
+mod ticks;
 
 use disc::blank_disc;
-use freemkv_engine::{CopyOptions, Mapfile, SectorStatus};
-use libfreemkv::error::Result;
-use libfreemkv::{
-    ContentFormat, Disc, DiscFormat, DiscTitle, Extent, FileSectorSource, SectorSource,
-};
+use fn_reader::fn_reader;
+use freemkv_engine::{CopyOptions, CopyResult, Mapfile, SectorStatus, copy};
+use libfreemkv::error::{Error, Result};
+use libfreemkv::{DiscTitle, Extent, FileSectorSource, SectorSource};
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use ticks::Ticks;
 
 const SECTOR_SIZE: usize = 2048;
 
-// ── helpers ────────────────────────────────────────────────────────────────
-
-/// The whole image must be one NonTrimmed run: pending bytes alone also count
-/// never-attempted (NonTried) bytes, so a sweep that stopped early would hide.
-fn assert_all_nontrimmed(iso: &std::path::Path, total: u64) {
+// Every sector must be NonTrimmed, and the result must say so. Pending bytes alone also count
+// never-attempted (NonTried) ones, so a sweep that stopped early would hide.
+fn assert_all_nontrimmed(iso: &std::path::Path, r: &CopyResult, sectors: u32) {
+    let total = u64::from(sectors) * SECTOR_SIZE as u64;
     let map = Mapfile::load(&freemkv_engine::mapfile_path_for(iso)).unwrap();
-    let nt: u64 = map
-        .ranges_with(&[SectorStatus::NonTrimmed])
-        .iter()
-        .map(|&(_, len)| len)
-        .sum();
-    assert_eq!(nt, total, "every byte must be NonTrimmed");
-    assert!(
-        map.ranges_with(&[SectorStatus::NonTried]).is_empty(),
-        "no sector may stay NonTried after Pass 1"
+    assert_eq!(
+        map.ranges_with(&[SectorStatus::NonTrimmed]),
+        vec![(0, total)],
+        "every byte must be NonTrimmed"
     );
+    assert_eq!(r.bytes_total, total);
+    assert_eq!(r.bytes_good, 0);
+    assert_eq!(
+        r.bytes_unreadable, 0,
+        "a pass never marks Unreadable; the multipass loop promotes after its last patch pass"
+    );
+    assert_eq!(r.bytes_pending, total);
+    assert!(!r.complete, "NonTrimmed regions are work for the next pass");
+    assert!(!r.halted);
 }
 
-/// Returns zeroed sectors. Always succeeds. Counts each call.
-struct ZeroSectorReader {
-    capacity: u32,
-    calls: Arc<AtomicU64>,
-}
-
-impl ZeroSectorReader {
-    fn new(capacity: u32) -> Self {
-        Self {
-            capacity,
-            calls: Arc::new(AtomicU64::new(0)),
-        }
+// What a drive answers on a damaged disc: CHECK CONDITION, MEDIUM ERROR, L-EC UNCORRECTABLE.
+// Not the crate's own `Error::DiscRead`, the signal after classification.
+fn medium_error() -> Error {
+    Error::ScsiError {
+        opcode: libfreemkv::scsi::SCSI_READ_10,
+        status: libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION,
+        sense: Some(libfreemkv::ScsiSense {
+            sense_key: libfreemkv::scsi::SENSE_KEY_MEDIUM_ERROR,
+            asc: 0x11,
+            ascq: 0x05,
+        }),
     }
 }
 
-impl SectorSource for ZeroSectorReader {
-    fn read_sectors(
-        &mut self,
-        _lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        let bytes = count as usize * SECTOR_SIZE;
-        buf[..bytes].fill(0);
-        Ok(bytes)
-    }
-
-    fn capacity_sectors(&self) -> u32 {
-        self.capacity
-    }
+fn dead_disc(_lba: u32, _count: u16, _buf: &mut [u8]) -> Result<()> {
+    Err(medium_error())
 }
 
-struct HaltingZeroSectorReader {
-    capacity: u32,
-    halt: Arc<AtomicBool>,
-    reads: Arc<AtomicU64>,
-    halt_after_reads: u64,
-}
-
-impl SectorSource for HaltingZeroSectorReader {
-    fn read_sectors(
-        &mut self,
-        _lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        let n = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
-        if n == self.halt_after_reads {
-            self.halt.store(true, Ordering::Relaxed);
-        }
-        let bytes = count as usize * SECTOR_SIZE;
-        buf[..bytes].fill(0);
-        Ok(bytes)
-    }
-
-    fn capacity_sectors(&self) -> u32 {
-        self.capacity
+fn multipass_opts() -> CopyOptions<'static> {
+    CopyOptions {
+        multipass: true,
+        ..Default::default()
     }
 }
-
-/// Build a Disc instance with a known capacity, no titles, no encryption.
-/// Sufficient for `copy` (which only uses capacity_sectors + decrypt keys).
-fn synthetic_disc(capacity_sectors: u32) -> Disc {
-    Disc {
-        volume_id: String::new(),
-        format: DiscFormat::BluRay,
-        ..blank_disc(capacity_sectors)
-    }
-}
-
-/// Build a DiscTitle with a single extent of `sector_count` sectors and no
-/// streams (DiscStream still iterates sectors and would emit BytesRead).
-fn synthetic_title(sector_count: u32) -> DiscTitle {
-    DiscTitle {
-        selection_evidence: Default::default(),
-        playlist: String::new(),
-        playlist_id: 0,
-        duration_secs: 0.0,
-        size_bytes: sector_count as u64 * SECTOR_SIZE as u64,
-        clips: Vec::new(),
-        streams: Vec::new(),
-        chapters: Vec::new(),
-        extents: vec![Extent {
-            start_lba: 0,
-            sector_count,
-        }],
-        content_format: ContentFormat::BdTs,
-        codec_privates: Vec::new(),
-    }
-}
-
-// ── copy() on_progress callback fires (regression guard) ───────────────
 
 #[test]
-fn test_disc_copy_progress_callback_fires() {
-    let disc = synthetic_disc(64);
-    let mut reader = ZeroSectorReader::new(64);
-
-    let dir = tempfile::tempdir().expect("tempdir create");
-    let iso_path = dir.path().join("d.iso");
-
-    let calls = Arc::new(AtomicU64::new(0));
-    let last_bytes = Arc::new(AtomicU64::new(0));
-
-    struct CountingReporter {
-        calls: Arc<AtomicU64>,
-        last_bytes: Arc<AtomicU64>,
-    }
-    impl libfreemkv::Events for CountingReporter {
-        fn event(&self, e: &libfreemkv::Event<'_>) {
-            if let libfreemkv::Event::Pass(p) = e {
-                self.calls.fetch_add(1, Ordering::Relaxed);
-                self.last_bytes.store(p.bytes_good_total, Ordering::Relaxed);
-            }
-        }
-    }
-    let reporter = CountingReporter {
-        calls: calls.clone(),
-        last_bytes: last_bytes.clone(),
-    };
-
+fn a_copy_reports_its_progress() {
+    let mut reader = fn_reader(64, |_, _, buf| {
+        buf.fill(0);
+        Ok(())
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let ticks = Ticks::default();
     let opts = CopyOptions {
-        decrypt: false,
-        progress: Some(&reporter),
+        progress: Some(&ticks),
         ..Default::default()
     };
 
-    let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).expect("copy ok");
+    let iso_path = dir.path().join("d.iso");
+    let result = copy(&blank_disc(64), &mut reader, &iso_path, &opts).expect("copy ok");
 
     assert!(result.complete, "copy should be complete");
-    let n = calls.load(Ordering::Relaxed);
-    let last = last_bytes.load(Ordering::Relaxed);
-    assert!(n > 0, "on_progress should fire at least once, got {n}");
-    assert!(
-        last > 0,
-        "final progress bytes should be non-zero, got {last}"
-    );
+    let ticks = ticks.0.into_inner().unwrap();
+    let last = ticks.last().expect("at least one tick");
+    assert!(last.bytes_good_total > 0, "the last tick counts good bytes");
 }
 
-// ── Halt aborts disc copy promptly ─────────────────────────────────────
-
+// "Promptly" is measured in READS: the sweep polls `halt` at the top of every batch, before the
+// read, so no read may follow the one that raised the flag.
 #[test]
 fn test_halt_aborts_disc_copy_promptly() {
-    // "Promptly" measured in READS, not seconds: the sweep polls `halt` at the
-    // top of every batch, before the read, so reads after the flag goes up
-    // must be exactly zero — no wall-clock budget, no scheduler dependence.
-    let capacity_sectors: u32 = 60_000; // ~1000 batches at 60 sectors/batch
-    let halt_after_reads: u64 = 5;
+    let sectors: u32 = 60_000; // ~1000 batches at 60 sectors/batch
+    let halt_after_reads = 5;
 
     let halt = Arc::new(AtomicBool::new(false));
-    let reads = Arc::new(AtomicU64::new(0));
-    let mut reader = HaltingZeroSectorReader {
-        capacity: capacity_sectors,
-        halt: halt.clone(),
-        reads: reads.clone(),
-        halt_after_reads,
-    };
-    let disc = synthetic_disc(capacity_sectors);
-
-    let dir = tempfile::tempdir().expect("tempdir create");
+    let mut reads = 0;
+    let mut reader = fn_reader(sectors, |_, _, buf| {
+        reads += 1;
+        if reads == halt_after_reads {
+            halt.store(true, Ordering::Relaxed);
+        }
+        buf.fill(0);
+        Ok(())
+    });
+    let dir = tempfile::tempdir().unwrap();
     let iso_path = dir.path().join("d.iso");
-
     let opts = CopyOptions {
-        decrypt: false,
         halt: Some(halt.clone()),
         ..Default::default()
     };
-    let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts);
+    let r = copy(&blank_disc(sectors), &mut reader, &iso_path, &opts)
+        .expect("copy returns Ok with halted=true on halt");
 
-    let copy_result = result.expect("copy returns Ok with halted=true on halt");
-    assert!(
-        copy_result.halted,
-        "copy_result.halted should be true after halt"
-    );
-    assert!(
-        !copy_result.complete,
-        "copy_result.complete should be false when halted"
-    );
-
-    let reads_total = reads.load(Ordering::Relaxed);
+    assert!(r.halted);
+    assert!(!r.complete);
     assert_eq!(
-        reads_total,
-        halt_after_reads,
-        "the sweep issued {} read(s) after the halt flag was raised — halt must \
-         be polled before EVERY batch read (this fixture is ~1000 batches, so an \
-         unpolled halt reads all of them)",
-        reads_total.saturating_sub(halt_after_reads)
+        reads, halt_after_reads,
+        "halt must be polled before EVERY batch read"
     );
-
-    // And it really did abandon the disc rather than finish it quietly.
     assert!(
-        copy_result.bytes_good < copy_result.bytes_total,
+        r.bytes_good < r.bytes_total,
         "a halted sweep cannot have read the whole disc: bytes_good={} bytes_total={}",
-        copy_result.bytes_good,
-        copy_result.bytes_total
+        r.bytes_good,
+        r.bytes_total
     );
 }
 
-// ── FileSectorSource round trip ────────────────────────────────────────
-
 #[test]
 fn test_file_sector_reader_round_trip() {
-    // Build 8 sectors of pseudo-random bytes (sector-aligned).
     const N_SECTORS: usize = 8;
-    let mut data = vec![0u8; N_SECTORS * SECTOR_SIZE];
-    for (i, b) in data.iter_mut().enumerate() {
-        // Cheap PRNG: just a multiplicative pattern, deterministic for asserts.
-        *b = ((i as u64).wrapping_mul(2654435761) >> 16) as u8;
-    }
+    // A deterministic pattern that differs between sectors.
+    let data: Vec<u8> = (0..(N_SECTORS * SECTOR_SIZE) as u64)
+        .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+        .collect();
 
     let mut tmp = tempfile::NamedTempFile::new().expect("tempfile create");
     tmp.write_all(&data).expect("write data");
     tmp.flush().expect("flush");
 
-    let path = tmp.path().to_path_buf();
-    let mut fsr = FileSectorSource::open(&path).expect("open FileSectorSource");
+    let mut fsr = FileSectorSource::open(tmp.path()).expect("open FileSectorSource");
+    assert_eq!(fsr.capacity_sectors(), N_SECTORS as u32);
 
-    assert_eq!(
-        fsr.capacity_sectors(),
-        N_SECTORS as u32,
-        "capacity mismatch"
-    );
-
-    // Read each sector individually and compare.
     let mut buf = vec![0u8; SECTOR_SIZE];
-    for lba in 0..N_SECTORS as u32 {
-        let n = fsr
-            .read_sectors(lba, 1, &mut buf, false)
-            .expect("read_sectors");
+    for (lba, sector) in data.chunks(SECTOR_SIZE).enumerate() {
+        let n = fsr.read_sectors(lba as u32, 1, &mut buf, false).unwrap();
         assert_eq!(n, SECTOR_SIZE);
-        let off = lba as usize * SECTOR_SIZE;
-        assert_eq!(
-            &buf[..],
-            &data[off..off + SECTOR_SIZE],
-            "sector {lba} mismatch"
-        );
+        assert_eq!(buf, sector, "sector {lba} mismatch");
     }
 
-    // Read all sectors at once and compare.
     let mut all = vec![0u8; N_SECTORS * SECTOR_SIZE];
     let n = fsr
         .read_sectors(0, N_SECTORS as u16, &mut all, false)
-        .expect("read all sectors");
+        .unwrap();
     assert_eq!(n, N_SECTORS * SECTOR_SIZE);
     assert_eq!(all, data, "bulk read mismatch");
 }
 
-// ── Pass 1 sweeps the entire disc even when every read fails ───────────
-// copy() must reach disc end regardless of read failures; only halt exits
-// early. Expect: all NonTrimmed, bytes_good=0, bytes_unreadable=0, incomplete.
-
-/// Reader that returns Err for every read. Optionally signals a halt
-/// flag on the first read so tests can exercise the halt-during-skip-forward
-/// path deterministically (no wallclock dependency).
-struct FailingSectorReader {
-    capacity: u32,
-    /// If set, signals halt on the first `read_sectors` call. Cleared after
-    /// the first signal so subsequent reads are plain Err.
-    halt_on_first_read: Option<Arc<AtomicBool>>,
-    /// Every `read_sectors` call. The halt test asserts on this instead of on
-    /// a stopwatch. `&mut` borrow, so the test reads it back after `copy`.
-    reads: u64,
-}
-
-impl FailingSectorReader {
-    fn new(capacity: u32) -> Self {
-        Self {
-            capacity,
-            halt_on_first_read: None,
-            reads: 0,
-        }
-    }
-
-    fn with_halt_on_first_read(capacity: u32, halt: Arc<AtomicBool>) -> Self {
-        Self {
-            capacity,
-            halt_on_first_read: Some(halt),
-            reads: 0,
-        }
-    }
-}
-
-impl SectorSource for FailingSectorReader {
-    fn read_sectors(
-        &mut self,
-        _lba: u32,
-        _count: u16,
-        _buf: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        self.reads += 1;
-        if let Some(h) = self.halt_on_first_read.take() {
-            h.store(true, Ordering::Relaxed);
-        }
-        // Model a real damaged-disc read: CHECK CONDITION + MEDIUM ERROR
-        // (UNRECOVERED READ ERROR / L-EC UNCORRECTABLE), not the crate's own
-        // `Error::DiscRead` post-classification signal.
-        Err(libfreemkv::error::Error::ScsiError {
-            opcode: libfreemkv::scsi::SCSI_READ_10,
-            status: libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION,
-            sense: Some(libfreemkv::ScsiSense {
-                sense_key: libfreemkv::scsi::SENSE_KEY_MEDIUM_ERROR,
-                asc: 0x11,
-                ascq: 0x05,
-            }),
-        })
-    }
-
-    fn capacity_sectors(&self) -> u32 {
-        self.capacity
-    }
-}
-
-#[test]
-fn test_disc_copy_completes_full_disc_with_failing_reader() {
-    // 1024 sectors = 2 MB. Reader fails every read. A multipass sweep skips on
-    // error, so Pass 1 must mark every sector NonTrimmed and return cleanly.
-    let capacity_sectors: u32 = 1024;
-    let total_bytes: u64 = capacity_sectors as u64 * SECTOR_SIZE as u64;
-
-    let mut reader = FailingSectorReader::new(capacity_sectors);
-    let disc = synthetic_disc(capacity_sectors);
-
-    let dir = tempfile::tempdir().expect("tempdir create");
-    let iso_path = dir.path().join("d.iso");
-
-    let opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-
-        ..Default::default()
-    };
-
-    let result =
-        freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).expect("copy returns Ok");
-
-    // No wall-clock bound: the whole-disc NonTrimmed map proves the sweep
-    // finished rather than looping or stopping early.
-    assert_all_nontrimmed(&iso_path, total_bytes);
-
-    // Pass 1 must reach end of disc regardless of read outcomes.
-    assert_eq!(
-        result.bytes_total, total_bytes,
-        "bytes_total must match disc capacity"
-    );
-    assert_eq!(
-        result.bytes_good, 0,
-        "no reads succeeded, bytes_good must be 0"
-    );
-    assert_eq!(
-        result.bytes_unreadable, 0,
-        "Pass 1 does not mark Unreadable; the multipass loop promotes after its last patch pass"
-    );
-    assert_eq!(
-        result.bytes_pending, total_bytes,
-        "every sector must be NonTrimmed → counted as pending. \
-         Got bytes_pending={} of total {}",
-        result.bytes_pending, total_bytes
-    );
-    assert!(
-        !result.complete,
-        "complete=false because NonTrimmed regions remain (work for Pass 2)"
-    );
-    assert!(!result.halted, "no halt was set; halted must be false");
-}
-
-// ── Halt during Pass 1 skip-forward path returns promptly (deterministic) ─
-// Halt is the only legitimate early exit from Pass 1, even mid skip-forward.
-// Fixture: reader signals halt on read #1, avoiding any wallclock race.
-
+// A halt ends Pass 1 even while it is skipping forward over damage.
 #[test]
 fn test_disc_copy_halts_promptly_on_failing_reader() {
-    let capacity_sectors: u32 = 1024 * 1024; // 2 GB synthetic disc
+    let sectors: u32 = 1024 * 1024; // 2 GB
 
     let halt = Arc::new(AtomicBool::new(false));
-    let mut reader = FailingSectorReader::with_halt_on_first_read(capacity_sectors, halt.clone());
-    let disc = synthetic_disc(capacity_sectors);
-
-    let dir = tempfile::tempdir().expect("tempdir create");
+    let mut reads = 0;
+    let mut reader = fn_reader(sectors, |_, _, _| {
+        reads += 1;
+        halt.store(true, Ordering::Relaxed);
+        Err(medium_error())
+    });
+    let dir = tempfile::tempdir().unwrap();
     let iso_path = dir.path().join("d.iso");
-
     let opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-
-        halt: Some(halt),
-        ..Default::default()
+        halt: Some(halt.clone()),
+        ..multipass_opts()
     };
 
     let t0 = Instant::now();
-    let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts)
-        .expect("copy returns Ok on halt");
+    let r =
+        copy(&blank_disc(sectors), &mut reader, &iso_path, &opts).expect("copy returns Ok on halt");
     let elapsed = t0.elapsed();
-    let reads = reader.reads;
 
-    // The primary, clock-free assertion: the halt raised during read #1 means
-    // read #2 never happens. The sweep polls `halt` at the top of every batch
-    // iteration, so this is exact — it does not get less true on a slow runner.
-    assert_eq!(
-        reads,
-        1,
-        "the sweep issued {} read(s) after the reader raised halt on read #1",
-        reads.saturating_sub(1)
-    );
-    // The wall clock catches what the read count can't: the post-failure
-    // cooldown (30 s zone-entry) must itself be halt-aware, so this bound is
-    // generous vs the ~10 ms actual, yet well below the 30 s regression.
+    assert_eq!(reads, 1, "no read may follow the one that raised halt");
+    // The cooldown after a failure (30 s on entry to a damage zone) must itself end on a halt.
     assert!(
         elapsed < Duration::from_secs(10),
         "halt returned in {elapsed:?}; the post-failure cooldown is not being \
          cut short by the halt flag"
     );
-    assert!(result.halted, "result.halted must be true");
-    assert!(
-        !result.complete,
-        "halted run cannot be complete (bytes_pending > 0 expected)"
-    );
-    assert!(
-        result.bytes_pending > 0,
-        "halt fired before sweep completed; bytes_pending must be > 0"
-    );
+    assert!(r.halted);
+    assert!(!r.complete);
+    assert!(r.bytes_pending > 0, "the halt came before the sweep's end");
 }
 
-// ── Hysteresis recovers data the drive can read individually ──────────
-// Pass 1 reads in 32-sector batches; a reader whose multi-sector reads all
-// fail must mark every ECC block NonTrimmed, with zero bytes_good.
-
-struct BlockSizeFailingReader {
-    capacity: u32,
-}
-
-impl SectorSource for BlockSizeFailingReader {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        if count == 1 {
-            for chunk in buf.chunks_mut(SECTOR_SIZE) {
-                chunk.fill((lba & 0xff) as u8);
-            }
-            Ok(buf.len())
-        } else {
-            Err(libfreemkv::error::Error::ScsiError {
-                opcode: libfreemkv::scsi::SCSI_READ_10,
-                status: libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION,
-                sense: Some(libfreemkv::ScsiSense {
-                    sense_key: libfreemkv::scsi::SENSE_KEY_MEDIUM_ERROR,
-                    asc: 0x11,
-                    ascq: 0x00,
-                }),
-            })
-        }
-    }
-
-    fn capacity_sectors(&self) -> u32 {
-        self.capacity
-    }
-}
-
+// Pass 1 reads ECC blocks and never retries a failed one sector by sector: that is Pass N's job.
+// It reaches the end of the disc whatever fails.
 #[test]
 fn test_disc_copy_marks_failed_ecc_blocks_as_nontrimmed() {
-    let capacity_sectors: u32 = 256;
-    let total_bytes: u64 = capacity_sectors as u64 * SECTOR_SIZE as u64;
-
-    let mut reader = BlockSizeFailingReader {
-        capacity: capacity_sectors,
-    };
-    let disc = synthetic_disc(capacity_sectors);
-
-    let dir = tempfile::tempdir().expect("tempdir create");
+    let sectors: u32 = 1024;
+    // Single sectors read well; anything longer fails.
+    let mut reader = fn_reader(sectors, |lba, count, buf| {
+        if count > 1 {
+            return Err(medium_error());
+        }
+        buf.fill(lba as u8);
+        Ok(())
+    });
+    let dir = tempfile::tempdir().unwrap();
     let iso_path = dir.path().join("d.iso");
 
-    let opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-
-        ..Default::default()
-    };
-
-    let result =
-        freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).expect("copy returns Ok");
-
-    // Pass 1 is "fast, get the most data" — it never retries a failed batch
-    // sector-by-sector (that's Pass N's job). BlockSizeFailingReader fails
-    // multi-sector reads, so every batch → SkipBlock → whole block NonTrimmed.
-    assert_eq!(
-        result.bytes_good, 0,
-        "Pass 1 doesn't retry a failed batch per-sector — failed batches become NonTrimmed for Pass N to revisit"
-    );
-    assert_eq!(
-        result.bytes_pending, total_bytes,
-        "every sector is NonTrimmed (pending) after Pass 1, awaiting Pass N"
-    );
-    assert!(
-        !result.complete,
-        "complete=false because NonTrimmed regions remain (Pass N's work)"
-    );
-    assert_all_nontrimmed(&iso_path, total_bytes);
+    let r = copy(
+        &blank_disc(sectors),
+        &mut reader,
+        &iso_path,
+        &multipass_opts(),
+    )
+    .expect("copy returns Ok");
+    assert_all_nontrimmed(&iso_path, &r, sectors);
 }
 
-// ── PassProgress carries separate unreadable vs pending byte counts ─────
-// 2026-05-11 design: failed reads stay NonTrimmed for retry, not Unreadable,
-// until the orchestrator promotes them after the final pass.
-
+// A failed read stays NonTrimmed (pending) through a patch pass, in its result, in the mapfile
+// and in its live ticks.
 #[test]
 fn test_pass2_leaves_failed_reads_as_pending_not_unreadable() {
-    let capacity_sectors: u32 = 128;
-    let total_bytes: u64 = capacity_sectors as u64 * SECTOR_SIZE as u64;
-
-    let mut reader = FailingSectorReader::new(capacity_sectors);
-    let disc = synthetic_disc(capacity_sectors);
-
-    let dir = tempfile::tempdir().expect("tempdir create");
+    let sectors: u32 = 128;
+    let disc = blank_disc(sectors);
+    let mut reader = fn_reader(sectors, dead_disc);
+    let dir = tempfile::tempdir().unwrap();
     let iso_path = dir.path().join("d.iso");
 
+    let pass1 = copy(&disc, &mut reader, &iso_path, &multipass_opts()).expect("pass1 ok");
+    assert_all_nontrimmed(&iso_path, &pass1, sectors);
+
+    let ticks = Ticks::default();
     let opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-        ..Default::default()
+        progress: Some(&ticks),
+        ..multipass_opts()
     };
+    let pass2 = copy(&disc, &mut reader, &iso_path, &opts).expect("pass2 ok");
+    assert_all_nontrimmed(&iso_path, &pass2, sectors);
 
-    let pass1 = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).expect("pass1 ok");
-
-    assert_eq!(pass1.bytes_good, 0, "pass1: no good sectors");
-    assert_eq!(pass1.bytes_unreadable, 0, "pass1: no confirmed unreadable");
-    assert_eq!(
-        pass1.bytes_pending, total_bytes,
-        "pass1: all sectors NonTrimmed"
-    );
-    assert_all_nontrimmed(&iso_path, total_bytes);
-
-    let last_unreadable = Arc::new(AtomicU64::new(0));
-    let last_pending = Arc::new(AtomicU64::new(0));
-    let last_good = Arc::new(AtomicU64::new(0));
-    let last_dur = Arc::new(AtomicU64::new(0));
-
-    struct SnapshotReporter {
-        unreadable: Arc<AtomicU64>,
-        pending: Arc<AtomicU64>,
-        good: Arc<AtomicU64>,
-        dur: Arc<AtomicU64>,
-    }
-    impl libfreemkv::Events for SnapshotReporter {
-        fn event(&self, e: &libfreemkv::Event<'_>) {
-            let libfreemkv::Event::Pass(p) = e else {
-                return;
-            };
-            self.unreadable
-                .store(p.bytes_unreadable_total, Ordering::Relaxed);
-            self.pending.store(p.bytes_pending_total, Ordering::Relaxed);
-            self.good.store(p.bytes_good_total, Ordering::Relaxed);
-            if let Some(d) = p.disc_duration_secs {
-                self.dur.store((d * 1000.0) as u64, Ordering::Relaxed);
-            }
-        }
-    }
-    let reporter = SnapshotReporter {
-        unreadable: last_unreadable.clone(),
-        pending: last_pending.clone(),
-        good: last_good.clone(),
-        dur: last_dur.clone(),
-    };
-
-    let pass2_opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-        progress: Some(&reporter),
-        ..Default::default()
-    };
-
-    let pass2 = freemkv_engine::copy(&disc, &mut reader, &iso_path, &pass2_opts).expect("pass2 ok");
-
-    assert_eq!(
-        pass2.bytes_good, 0,
-        "pass2: still no good sectors (reader always fails)"
-    );
-    // 2026-05-11 design: pass-level retries do NOT promote failed bytes to
-    // Unreadable; they stay NonTrimmed (pending) for a later pass. Promotion
-    // is an orchestrator (autorip) concern, not the patch loop's.
-    assert_eq!(
-        pass2.bytes_unreadable, 0,
-        "pass2: a patch pass never marks Unreadable mid-multipass — the loop promotes after its final pass"
-    );
-    // bytes_pending stays at total_bytes because everything still
-    // failed and nothing got recovered or promoted out of pending.
-    assert_eq!(
-        pass2.bytes_pending, total_bytes,
-        "pass2: failed bytes remain NonTrimmed for the next pass to retry"
-    );
-
-    let observed_unreadable = last_unreadable.load(Ordering::Relaxed);
-    let observed_pending = last_pending.load(Ordering::Relaxed);
-    assert_eq!(
-        observed_unreadable, 0,
-        "progress should report zero confirmed-unreadable mid-pass under the new design"
-    );
-    assert!(
-        observed_pending > 0,
-        "progress should report pending bytes as the reader keeps failing"
-    );
-
-    // Video damage time: unreadable / total * duration
-    // With no titles on synthetic disc, disc_duration_secs = None
-    assert_eq!(
-        last_dur.load(Ordering::Relaxed),
-        0,
-        "synthetic disc has no titles, duration should be None/0"
-    );
+    let ticks = ticks.0.into_inner().unwrap();
+    let last = ticks.last().expect("at least one tick");
+    assert_eq!(last.bytes_unreadable_total, 0);
+    assert!(last.bytes_pending_total > 0);
+    assert_eq!(last.disc_duration_secs, None, "the disc has no titles");
 }
 
-// ── The patch pass's live drilldown is located against the main title ──
-// `located`/`bytes_bad_in_main_title` intersect damage with the main title's
-// extents; zero would mean the title never reached the consumer.
-
+// A patch pass locates its damage in the main title.
 #[test]
 fn test_patch_progress_locates_damage_against_the_main_title() {
-    let capacity_sectors: u32 = 128;
-    let total_bytes: u64 = capacity_sectors as u64 * SECTOR_SIZE as u64;
+    let sectors: u32 = 128;
+    let total_bytes = u64::from(sectors) * SECTOR_SIZE as u64;
 
-    let mut reader = FailingSectorReader::new(capacity_sectors);
-    let mut disc = synthetic_disc(capacity_sectors);
-    let mut title = synthetic_title(capacity_sectors);
-    title.duration_secs = 60.0;
-    disc.titles = vec![title];
-
-    let dir = tempfile::tempdir().expect("tempdir create");
+    let mut disc = blank_disc(sectors);
+    disc.titles = vec![DiscTitle {
+        duration_secs: 60.0,
+        size_bytes: total_bytes,
+        extents: vec![Extent {
+            start_lba: 0,
+            sector_count: sectors,
+        }],
+        ..DiscTitle::empty()
+    }];
+    let mut reader = fn_reader(sectors, dead_disc);
+    let dir = tempfile::tempdir().unwrap();
     let iso_path = dir.path().join("d.iso");
 
+    // Pass 1 marks the whole disc NonTrimmed: the damage the patch pass then walks.
+    copy(&disc, &mut reader, &iso_path, &multipass_opts()).expect("pass1 ok");
+
+    let ticks = Ticks::default();
     let opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-        ..Default::default()
+        progress: Some(&ticks),
+        ..multipass_opts()
     };
-    // Pass 1 marks the whole disc NonTrimmed — the damage set the patch pass
-    // then walks.
-    freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).expect("pass1 ok");
+    copy(&disc, &mut reader, &iso_path, &opts).expect("pass2 ok");
 
-    struct LocatedReporter {
-        bad_in_title: Arc<AtomicU64>,
-        num_ranges: Arc<AtomicU64>,
-        at_risk_ms: Arc<AtomicU64>,
-    }
-    impl libfreemkv::Events for LocatedReporter {
-        fn event(&self, e: &libfreemkv::Event<'_>) {
-            let libfreemkv::Event::Pass(p) = e else {
-                return;
-            };
-            self.bad_in_title
-                .store(p.bytes_bad_in_main_title, Ordering::Relaxed);
-            self.num_ranges
-                .store(p.located.num_ranges as u64, Ordering::Relaxed);
-            self.at_risk_ms
-                .store(p.located.main_at_risk_ms as u64, Ordering::Relaxed);
-        }
-    }
-    let bad_in_title = Arc::new(AtomicU64::new(0));
-    let num_ranges = Arc::new(AtomicU64::new(0));
-    let at_risk_ms = Arc::new(AtomicU64::new(0));
-    let reporter = LocatedReporter {
-        bad_in_title: bad_in_title.clone(),
-        num_ranges: num_ranges.clone(),
-        at_risk_ms: at_risk_ms.clone(),
-    };
-    let pass2_opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-        progress: Some(&reporter),
-        ..Default::default()
-    };
-    freemkv_engine::copy(&disc, &mut reader, &iso_path, &pass2_opts).expect("pass2 ok");
-
-    // Every sector of the title is damaged and the title covers the whole
-    // disc, so the drilldown must account for all of it.
+    // The title covers the whole disc, and every sector of it is damaged.
+    let ticks = ticks.0.into_inner().unwrap();
+    let last = ticks.last().expect("at least one tick");
+    assert_eq!(last.bytes_bad_in_main_title, total_bytes);
+    assert!(last.located.num_ranges >= 1);
     assert_eq!(
-        bad_in_title.load(Ordering::Relaxed),
-        total_bytes,
-        "the whole title is damaged; the live figure must say so"
-    );
-    assert!(
-        num_ranges.load(Ordering::Relaxed) >= 1,
-        "a damaged title must locate at least one range"
-    );
-    assert_eq!(
-        at_risk_ms.load(Ordering::Relaxed),
-        60_000,
+        last.located.main_at_risk_ms as u64, 60_000,
         "all 60 s of a fully damaged title are at risk"
     );
 }
 
-// Test 11 — a live progress tick never counts zero-filled damage as "good":
-// fail every read with RECOVERED ERROR so each batch is a plain zero-filled
-// SkipBlock; the advancing sweep must not fold that into bytes_good_total.
-struct MarginalSectorReader {
-    capacity: u32,
-}
-
-impl SectorSource for MarginalSectorReader {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        _count: u16,
-        _buf: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        Err(libfreemkv::error::Error::DiscRead {
-            sector: lba as u64,
+// The zero fill of a skipped block is never counted as recovered: not by any tick, and the ticks
+// put those bytes in another bucket.
+#[test]
+fn live_progress_never_reports_zero_filled_damage_as_good_bytes() {
+    let sectors: u32 = 60; // two batches: a skipping sweep reads 32-sector ECC blocks
+    // RECOVERED ERROR: each batch is a plain zero-filled skip.
+    let mut reader = fn_reader(sectors, |lba, _, _| {
+        Err(Error::DiscRead {
+            sector: lba.into(),
             status: Some(libfreemkv::scsi::SCSI_STATUS_CHECK_CONDITION),
             sense: Some(libfreemkv::ScsiSense {
                 sense_key: libfreemkv::scsi::SENSE_KEY_RECOVERED_ERROR,
@@ -754,134 +306,28 @@ impl SectorSource for MarginalSectorReader {
                 ascq: 0x01,
             }),
         })
-    }
-
-    fn capacity_sectors(&self) -> u32 {
-        self.capacity
-    }
-}
-
-/// The four totals of the tick that accounted for the FEWEST bytes: the worst case for the
-/// partition assertion. `None` until a tick arrives, so an all-zero tick is kept, not unset.
-#[derive(Default)]
-struct WorstTick(std::sync::Mutex<Option<(u64, Totals)>>);
-
-/// good, unreadable, pending, retryable.
-type Totals = (u64, u64, u64, u64);
-
-impl WorstTick {
-    fn note(&self, p: &libfreemkv::progress::PassProgress) {
-        let t = (
-            p.bytes_good_total,
-            p.bytes_unreadable_total,
-            p.bytes_pending_total,
-            p.bytes_retryable_total,
-        );
-        let sum = t.0 + t.1 + t.2; // pending includes retryable
-        let mut w = self.0.lock().unwrap();
-        if w.is_none_or(|(s, _)| sum < s) {
-            *w = Some((sum, t));
-        }
-    }
-    fn totals(&self) -> Option<Totals> {
-        self.0.lock().unwrap().map(|(_, t)| t)
-    }
-}
-
-/// Remembers the HIGHEST `bytes_good_total` any tick ever claimed, and the worst tick.
-struct MaxGoodReporter {
-    max_good: Arc<AtomicU64>,
-    worst: Arc<WorstTick>,
-}
-
-impl libfreemkv::Events for MaxGoodReporter {
-    fn event(&self, e: &libfreemkv::Event<'_>) {
-        if let libfreemkv::Event::Pass(p) = e {
-            self.max_good
-                .fetch_max(p.bytes_good_total, Ordering::Relaxed);
-            self.worst.note(p);
-        }
-    }
-}
-
-// An all-zero tick is the worst case and must survive a later, fuller one.
-#[test]
-fn the_worst_tick_tracker_keeps_an_all_zero_tick() {
-    let tick = |pending| libfreemkv::progress::PassProgress {
-        kind: libfreemkv::progress::PassKind::Sweep,
-        work_done: 0,
-        work_total: 0,
-        bytes_good_total: 0,
-        bytes_unreadable_total: 0,
-        bytes_pending_total: pending,
-        bytes_retryable_total: 0,
-        bytes_total_disc: 0,
-        disc_duration_secs: None,
-        bytes_bad_in_main_title: 0,
-        main_title_duration_secs: None,
-        main_title_size_bytes: None,
-        located: Default::default(),
-    };
-    let w = WorstTick::default();
-    w.note(&tick(0));
-    w.note(&tick(4096));
-    assert_eq!(w.totals(), Some((0, 0, 0, 0)));
-}
-
-#[test]
-fn live_progress_never_reports_zero_filled_damage_as_good_bytes() {
-    let capacity_sectors: u32 = 60; // two batches: a skipping sweep reads 32-sector ECC blocks
-    let mut reader = MarginalSectorReader {
-        capacity: capacity_sectors,
-    };
-    let disc = synthetic_disc(capacity_sectors);
-
-    let dir = tempfile::tempdir().expect("tempdir create");
+    });
+    let dir = tempfile::tempdir().unwrap();
     let iso_path = dir.path().join("d.iso");
-
-    let max_good = Arc::new(AtomicU64::new(0));
-    let worst = Arc::new(WorstTick::default());
-    let reporter = MaxGoodReporter {
-        max_good: max_good.clone(),
-        worst: worst.clone(),
-    };
-
+    let ticks = Ticks::default();
     let opts = CopyOptions {
-        decrypt: false,
-        multipass: true,
-        progress: Some(&reporter),
-        ..Default::default()
+        progress: Some(&ticks),
+        ..multipass_opts()
     };
 
-    let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts).expect("copy ok");
+    let result = copy(&blank_disc(sectors), &mut reader, &iso_path, &opts).expect("copy ok");
+    assert_eq!(result.bytes_good, 0, "fixture: every read must fail");
 
-    // Fixture check: every sector must really have failed, or the assertion
-    // below is vacuous.
-    assert_eq!(
-        result.bytes_good, 0,
-        "fixture invalid: this reader never returns data, so the pass must \
-         recover nothing"
-    );
-
-    assert_eq!(
-        max_good.load(Ordering::Relaxed),
-        0,
-        "a live tick claimed recovered bytes on a disc where every single read \
-         failed and every byte written was a zero fill"
-    );
-
-    // ...and the damage must land in a BUCKET, not merely be absent from
-    // `good`: good, unreadable and pending partition the disc
-    // (retryable is a part of pending).
-    let total = capacity_sectors as u64 * SECTOR_SIZE as u64;
-    let (g, u, p, r) = worst.totals().expect("at least one tick");
-    assert_eq!(
-        g + u + p,
-        total,
-        "the live totals must account for the whole disc: good={g} \
-         unreadable={u} pending={p} retryable={r}, disc={total} — \
-         {} bytes are in no bucket at all",
-        total.saturating_sub(g + u + p)
-    );
-    assert!(r <= p, "retryable={r} is a part of pending={p}");
+    let ticks = ticks.0.into_inner().unwrap();
+    assert!(!ticks.is_empty(), "at least one tick");
+    for t in &ticks {
+        assert_eq!(t.bytes_good_total, 0, "{t:?}");
+        // Good, unreadable and pending partition the disc; retryable is a part of pending.
+        assert_eq!(
+            t.bytes_unreadable_total + t.bytes_pending_total,
+            u64::from(sectors) * SECTOR_SIZE as u64,
+            "some bytes are in no bucket: {t:?}"
+        );
+        assert!(t.bytes_retryable_total <= t.bytes_pending_total, "{t:?}");
+    }
 }
