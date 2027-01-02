@@ -4924,7 +4924,11 @@ fn a_wedged_run_scores_its_retryable_damage() {
     let op = libfreemkv::Halt::new();
     let halt = crate::EngineHalt::new(&op, None);
     halt.note_retryable(damage);
-    let r = cut_short(&crate::sink::NoopSink, &halt, 1, 0, 0, damage, true);
+    let last = MapStats {
+        bytes_pending: damage,
+        ..MapStats::default()
+    };
+    let r = cut_short(&crate::sink::NoopSink, &halt, 1, &last, true);
     assert_eq!(r.severity, crate::DamageSeverity::Serious, "{r:?}");
 }
 
