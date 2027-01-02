@@ -7,19 +7,7 @@ fn agrees_with_libfreemkv_disc_mapfile_for() {
     let disc = libfreemkv::Disc {
         volume_id: "TEST_VOL".into(),
         meta_title: Some("TEST_VOL".into()),
-        format: libfreemkv::DiscFormat::Uhd,
-        capacity_sectors: 1024,
-        capacity_bytes: 1024 * 2048,
-        layers: 1,
-        titles: Vec::new(),
-        region: libfreemkv::disc::DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: libfreemkv::ContentFormat::BdTs,
+        ..crate::test_fixtures::blank_disc(1024)
     };
     for p in [
         "/tmp/movie.iso",

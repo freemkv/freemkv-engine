@@ -320,10 +320,8 @@ fn parity_engine_extract_tree() {
 fn copy_opts(decrypt: bool, keys: Option<KeyRing>) -> CopyOptions<'static> {
     CopyOptions {
         decrypt,
-        multipass: false,
-        progress: None,
-        halt: None,
         keys,
+        ..Default::default()
     }
 }
 

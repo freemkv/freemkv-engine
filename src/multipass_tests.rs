@@ -780,20 +780,9 @@ impl libfreemkv::SectorSource for PatternReader {
 fn test_disc(sectors: u32, titles: Vec<libfreemkv::DiscTitle>) -> libfreemkv::Disc {
     libfreemkv::Disc {
         volume_id: "TESTDISC".into(),
-        meta_title: None,
         format: libfreemkv::DiscFormat::BluRay,
-        capacity_sectors: sectors,
-        capacity_bytes: sectors as u64 * 2048,
-        layers: 1,
         titles,
-        region: libfreemkv::disc::DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: libfreemkv::ContentFormat::BdTs,
+        ..crate::test_fixtures::blank_disc(sectors)
     }
 }
 
@@ -2570,11 +2559,8 @@ fn a_resuming_decrypted_sweep_never_continues_a_raw_partial() {
     let opts = SweepOptions {
         decrypt: true,
         resume: true,
-        batch_sectors: None,
         skip_on_error: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     crate::recovery::sweep(&disc, &mut r2, &iso, &opts).expect("run 2");
     let reads = reads.lock().unwrap();

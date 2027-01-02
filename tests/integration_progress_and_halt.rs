@@ -1,8 +1,11 @@
 //! Integration tests for progress reporting, halt behavior,
 //! and the file-backed sector reader round trip.
 
+#[path = "common/disc.rs"]
+mod disc;
+
+use disc::blank_disc;
 use freemkv_engine::{CopyOptions, Mapfile, SectorStatus};
-use libfreemkv::disc::DiscRegion;
 use libfreemkv::error::Result;
 use libfreemkv::{
     ContentFormat, Disc, DiscFormat, DiscTitle, Extent, FileSectorSource, SectorSource,
@@ -100,20 +103,8 @@ impl SectorSource for HaltingZeroSectorReader {
 fn synthetic_disc(capacity_sectors: u32) -> Disc {
     Disc {
         volume_id: String::new(),
-        meta_title: None,
         format: DiscFormat::BluRay,
-        capacity_sectors,
-        capacity_bytes: capacity_sectors as u64 * SECTOR_SIZE as u64,
-        layers: 1,
-        titles: Vec::new(),
-        region: DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
+        ..blank_disc(capacity_sectors)
     }
 }
 

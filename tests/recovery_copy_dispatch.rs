@@ -6,10 +6,14 @@
 //! guard the copy-dispatch tree, the resume/mapfile reconciliation matrix, the
 //! pre-flight decrypt gate, and the Pass-1 damage-jump bookkeeping.
 
+#[path = "common/disc.rs"]
+mod disc;
+
+use disc::blank_disc;
 use freemkv_engine::{
     CopyOptions, DamageSeverity, Mapfile, SectorStatus, SweepOptions, classify_damage,
 };
-use libfreemkv::disc::{AacsState, DiscRegion};
+use libfreemkv::disc::AacsState;
 use libfreemkv::{ContentFormat, Disc, DiscFormat};
 
 // ─── classify_damage severity thresholds ────────────────────────────────────
@@ -100,19 +104,7 @@ fn make_test_disc(sectors: u32, name: &str) -> Disc {
     Disc {
         volume_id: name.into(),
         meta_title: Some(name.into()),
-        format: DiscFormat::Uhd,
-        capacity_sectors: sectors,
-        capacity_bytes: sectors as u64 * 2048,
-        layers: 1,
-        titles: Vec::new(),
-        region: DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
+        ..blank_disc(sectors)
     }
 }
 
@@ -154,11 +146,8 @@ fn multipass_copy_over_bad_sectors_returns_a_damage_report_not_an_error() {
     };
     let disc = make_test_disc(sectors, "T1");
     let opts = CopyOptions {
-        decrypt: false,
         multipass: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts)
         .expect("a multipass copy over bad sectors is a reported result, not an Err");
@@ -196,10 +185,7 @@ fn copy_decrypting_aacs_no_key_errors_and_writes_nothing() {
     disc.aacs = Some(aacs_v2()); // encrypted, no unit key → None
     let opts = CopyOptions {
         decrypt: true, // NOT --raw → decryption is required
-        multipass: false,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let err = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts)
         .expect_err("decrypting copy of AACS-no-key disc must error pre-flight");
@@ -233,11 +219,7 @@ fn copy_raw_aacs_no_key_proceeds() {
     disc.encrypted = true;
     disc.aacs = Some(aacs_v2());
     let opts = CopyOptions {
-        decrypt: false, // --raw: no decryption, no key needed
-        multipass: false,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts)
         .expect("--raw copy of an encrypted disc must proceed (the encrypted image is the goal)");
@@ -269,11 +251,8 @@ fn sweep_to_dev_null_real() {
     let disc = make_test_disc(sectors, &unique_title("T2"));
     let _cleanup = CleanupGuard(disc.mapfile_for(std::path::Path::new("/dev/null")));
     let opts = CopyOptions {
-        decrypt: false,
         multipass: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let result = freemkv_engine::copy(&disc, &mut reader, std::path::Path::new("/dev/null"), &opts)
         .expect("sweep to /dev/null must not fail with ENODEV");
@@ -310,13 +289,8 @@ fn sweep_marks_bad_region_nontrimmed_and_engages_damage_jump() {
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("dj.iso");
     let opts = SweepOptions {
-        decrypt: false,
-        resume: false,
-        batch_sectors: None, // → ecc batch (32) for UHD
         skip_on_error: true, // multipass → damage-jump engaged
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts).expect("sweep");
 
@@ -409,13 +383,8 @@ fn sweep_resume_downgrades_on_size_mismatch() {
     };
     let small_disc = make_test_disc(small_sectors, "SMALL");
     let opts0 = SweepOptions {
-        decrypt: false,
-        resume: false,
-        batch_sectors: None,
         skip_on_error: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     freemkv_engine::sweep(&small_disc, &mut small_reader, &iso_path, &opts0)
         .expect("initial small sweep");
@@ -475,13 +444,8 @@ fn sweep_resume_downgrades_on_zero_iso_with_progress_mapfile() {
         bad_sectors: std::collections::HashSet::new(),
     };
     let opts0 = SweepOptions {
-        decrypt: false,
-        resume: false,
-        batch_sectors: None,
         skip_on_error: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts0).expect("initial clean sweep");
     let mf = disc.mapfile_for(&iso_path);
@@ -563,13 +527,9 @@ fn sweep_resume_downgrades_on_corrupt_mapfile() {
         bad_sectors: std::collections::HashSet::new(),
     };
     let opts = SweepOptions {
-        decrypt: false,
         resume: true,
-        batch_sectors: None,
         skip_on_error: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let result = freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts)
         .expect("resume sweep on corrupt mapfile");
@@ -612,13 +572,8 @@ fn sweep_fresh_aborts_when_stale_mapfile_unremovable() {
         bad_sectors: std::collections::HashSet::new(),
     };
     let opts = SweepOptions {
-        decrypt: false,
-        resume: false,
-        batch_sectors: None,
         skip_on_error: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let result = freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts);
     assert!(
@@ -705,11 +660,7 @@ fn sweep_dev_null_full_good() {
     let disc = make_test_disc(sectors, &unique_title("T3"));
     let _cleanup = CleanupGuard(disc.mapfile_for(std::path::Path::new("/dev/null")));
     let opts = CopyOptions {
-        decrypt: false,
-        multipass: false,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let result = freemkv_engine::copy(&disc, &mut reader, std::path::Path::new("/dev/null"), &opts);
     assert!(
@@ -788,11 +739,8 @@ fn resume_sweeps_nontried_tail_even_with_retryable_present() {
         reads: reads.clone(),
     };
     let opts = CopyOptions {
-        decrypt: false,
         multipass: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts);
     assert!(result.is_ok(), "resume copy failed: {:?}", result.err());
@@ -882,11 +830,7 @@ fn plain_copy_resumes_nontried_tail_after_interrupt() {
     };
     // PLAIN copy — multipass: false. This is the path the bug broke.
     let opts = CopyOptions {
-        decrypt: false,
-        multipass: false,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts);
     assert!(
@@ -945,11 +889,8 @@ fn a_second_copy_pass_clears_the_damage_a_sweep_left() {
     let disc = make_test_disc(sectors, "T4");
 
     let sweep_opts = CopyOptions {
-        decrypt: false,
         multipass: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let sweep_result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &sweep_opts)
         .expect("a sweep over bad sectors is a result, not an Err");
@@ -968,11 +909,8 @@ fn a_second_copy_pass_clears_the_damage_a_sweep_left() {
         bad_sectors: std::collections::HashSet::new(),
     };
     let patch_opts = CopyOptions {
-        decrypt: false,
         multipass: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let patch_result = freemkv_engine::copy(&disc, &mut reader2, &iso_path, &patch_opts);
     assert!(
@@ -1011,11 +949,8 @@ fn patch_dev_null_direct() {
     let _cleanup = CleanupGuard(map_path.clone());
 
     let opts = || CopyOptions {
-        decrypt: false,
         multipass: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
 
     // Pass 1: three dead sectors, so the sweep leaves real damage behind.
@@ -1071,11 +1006,7 @@ fn sweep_pipeline_full_good_100_batches() {
     };
     let disc = make_test_disc(sectors, "TPipeline100");
     let opts = CopyOptions {
-        decrypt: false,
-        multipass: false,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts);
     let r = result.expect("100-batch clean sweep should succeed");
@@ -1132,11 +1063,8 @@ fn copy_dispatch_routes_to_sweep_when_nontried_gt_zero() {
     };
 
     let opts = CopyOptions {
-        decrypt: false,
         multipass: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
 
     let result = freemkv_engine::copy(&disc, &mut reader, &iso_path, &opts);
@@ -1644,13 +1572,7 @@ fn a_plain_copy_aborts_on_the_first_bad_sector_instead_of_holing_the_iso() {
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("plain.iso");
     let opts = SweepOptions {
-        decrypt: false,
-        resume: false,
-        batch_sectors: None,
-        skip_on_error: false, // plain copy: the first error is fatal
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
 
     let err = freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts)
@@ -1707,13 +1629,9 @@ fn a_resume_does_not_truncate_the_already_recovered_prefix() {
         bad_sectors: std::collections::HashSet::new(),
     };
     let opts = SweepOptions {
-        decrypt: false,
         resume: true,
-        batch_sectors: None,
         skip_on_error: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     };
     freemkv_engine::sweep(&disc, &mut reader, &iso_path, &opts).expect("resume sweep");
 
@@ -1845,23 +1763,16 @@ const SEC: u64 = libfreemkv::consts::SECTOR_BYTES_U64;
 
 fn plain_sweep_opts(resume: bool, skip_on_error: bool) -> SweepOptions<'static> {
     SweepOptions {
-        decrypt: false,
         resume,
-        batch_sectors: None,
         skip_on_error,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     }
 }
 
 fn multipass_copy_opts() -> CopyOptions<'static> {
     CopyOptions {
-        decrypt: false,
         multipass: true,
-        progress: None,
-        halt: None,
-        keys: None,
+        ..Default::default()
     }
 }
 
