@@ -3,67 +3,202 @@
 
 use crate::image::{ImageSource, OpenImageOptions, open_image_with};
 use crate::recovery::mapfile::vid_fingerprint;
-use crate::remux::MuxPlan;
+use crate::remux::{MuxPlan, remux_iso_sources};
 use crate::test_fixtures::{
-    Answer, Calls, Damage, Drive, F1, F2, Fx, K1, K2, VID, bd_image, bd_image_sized, factory,
-    fmts_factory, fmts_image, fmts_image_with, late_fmts_image, resolve,
+    Answer, Calls, Damage, Drive, F1, F2, Fx, K1, K2, StopWhen, VID, acquire, bd_image,
+    bd_image_sized, clear_folder, factory, fmts_factory, fmts_image, fmts_image_with,
+    late_fmts_image, resolve,
 };
-use crate::{Mapfile, RipOutcome, mapfile_path_for, mux_image_titles};
-use libfreemkv::error::{E_AACS_VID_NEEDS_DISC, E_NO_DISC_KEY};
-use libfreemkv::keys::{ForensicState, KeyRing, KeyScope};
-use libfreemkv::{Error, SectorSource};
-use std::path::Path;
+use crate::{Mapfile, NoopSink, OpenedImage, RipOutcome, mapfile_path_for, mux_image_titles};
+use libfreemkv::error::{
+    E_AACS_VID_NEEDS_DISC, E_DECRYPT_FAILED, E_FMTS_KEY_MISSING, E_KEY_SERVICE_UNAVAILABLE,
+    E_KEYDB_INVALID, E_NO_DISC_KEY,
+};
+use libfreemkv::keys::{AcquireOptions, ForensicState, KeyRing, KeyScope};
+use libfreemkv::{Disc, Error, SectorSource};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-// Zero `(lba, sectors)` ranges of the image at `iso`.
-fn zero_sectors(iso: &Path, ranges: &[(u32, u32)]) {
-    let mut bytes = std::fs::read(iso).unwrap();
-    for &(s, n) in ranges {
-        bytes[s as usize * 2048..(s + n) as usize * 2048].fill(0);
+type Key = [u8; 16];
+
+// A disc whose clip and title `i` is keyed `keys[i]`.
+fn bd(keys: &[Key]) -> Fx {
+    let clips: Vec<Option<Key>> = keys.iter().copied().map(Some).collect();
+    bd_image(&clips, keys.len().min(2))
+}
+
+// That disc as a drive scanned it, its volume ID `vid`.
+fn scanned(keys: &[Key], vid: Key) -> Disc {
+    let mut disc = bd(keys).disc;
+    disc.aacs.as_mut().unwrap().volume_id = vid;
+    disc
+}
+
+fn titles(v: &[usize]) -> KeyScope {
+    KeyScope::Titles(v.to_vec())
+}
+
+// The keys of `scope`, as a keydb that holds `keys` gives them.
+fn ring(fx: &Fx, scope: KeyScope, keys: &[Key]) -> KeyRing {
+    resolve(fx, scope, &[(Answer::Keydb, keys)], &Calls::default()).unwrap()
+}
+
+fn refusal<T>(r: crate::Result<T>) -> Error {
+    r.map(|_| ()).unwrap_err()
+}
+
+fn is_another_discs(r: crate::Result<OpenedImage>) -> bool {
+    matches!(
+        r,
+        Err(Error::MapfileInvalid {
+            kind: "disc-mismatch"
+        })
+    )
+}
+
+fn mux_into(
+    dir: &Path,
+    opened: &OpenedImage,
+    titles: &[usize],
+    sink: &dyn crate::Sink,
+) -> RipOutcome {
+    let dest = |idx: usize| format!("mkv://{}", dir.join(format!("t{idx}.mkv")).display());
+    mux_image_titles(opened, &MuxPlan::new(titles.to_vec()), &dest, sink)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The image of a disc, in a directory of its own.
+struct Image {
+    fx: Fx,
+    iso: PathBuf,
+    dir: tempfile::TempDir,
+}
+
+fn image(fx: Fx) -> Image {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = fx.write(dir.path(), "d.iso");
+    Image { fx, iso, dir }
+}
+
+impl Image {
+    fn src(&self) -> ImageSource {
+        ImageSource::Iso(self.iso.clone())
     }
-    std::fs::write(iso, bytes).unwrap();
-}
 
-// Zero the sectors a sweep can leave unread in a staged ISO: every MPLS and
-// `/AACS/Unit_Key_RO.inf` (EK13).
-fn damage_metadata(fx: &Fx, iso: &Path) {
-    zero_sectors(iso, &fx.metadata);
-}
+    fn open(&self, opts: OpenImageOptions) -> crate::Result<OpenedImage> {
+        open_image_with(&self.src(), opts)
+    }
 
-// The staged image's sidecar mapfile: the disc's hash, every sector Finished except
-// `unread` (`(lba, sectors)`), which the sweep left NonTrimmed.
-fn staged_sidecar(fx: &Fx, iso: &Path, unread: &[(u32, u32)]) {
-    let total = fx.img.image.len() as u64;
-    let mut map = Mapfile::create(&mapfile_path_for(iso), total, "t").unwrap();
-    map.record(0, total, crate::SectorStatus::Finished).unwrap();
-    for &(s, n) in unread {
-        let (pos, len) = (s as u64 * 2048, n as u64 * 2048);
-        map.record(pos, len, crate::SectorStatus::NonTrimmed)
+    /// Muxes `titles` beside the image.
+    fn mux(&self, opened: &OpenedImage, titles: &[usize], sink: &dyn crate::Sink) -> RipOutcome {
+        mux_into(self.dir.path(), opened, titles, sink)
+    }
+
+    fn mux_all(&self, opened: &OpenedImage, titles: &[usize]) {
+        let titles_written = titles.len();
+        let out = self.mux(opened, titles, &NoopSink);
+        assert_eq!(out, RipOutcome::Ok { titles_written });
+    }
+
+    /// Zeroes `(lba, sectors)` ranges, as a sweep leaves what it did not read.
+    fn zero(&self, ranges: &[(u32, u32)]) {
+        let mut bytes = std::fs::read(&self.iso).unwrap();
+        for &(s, n) in ranges {
+            bytes[s as usize * 2048..(s + n) as usize * 2048].fill(0);
+        }
+        std::fs::write(&self.iso, bytes).unwrap();
+    }
+
+    /// Leaves a sidecar with the header lines `identity`: every sector Finished but the
+    /// NonTrimmed ranges `unread`.
+    fn sidecar(&self, unread: &[(u32, u32)], identity: &str) {
+        let total = self.fx.img.image.len() as u64;
+        let path = mapfile_path_for(&self.iso);
+        let mut map = Mapfile::create(&path, total, "t").unwrap();
+        map.record(0, total, crate::SectorStatus::Finished).unwrap();
+        for &(s, n) in unread {
+            let (pos, len) = (u64::from(s) * 2048, u64::from(n) * 2048);
+            map.record(pos, len, crate::SectorStatus::NonTrimmed)
+                .unwrap();
+        }
+        map.flush().unwrap();
+        drop(map);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (head, rest) = text.split_once('\n').unwrap();
+        std::fs::write(&path, format!("{head}\n{identity}{rest}")).unwrap();
+    }
+
+    fn disc_line(&self) -> String {
+        let hash = &self.fx.disc.aacs.as_ref().unwrap().disc_hash;
+        format!("# freemkv-disc: {hash}\n")
+    }
+
+    fn corrupt_sidecar(&self) {
+        let text = "# freemkv-vidfp: zz\n0x0 0x800 +\n";
+        std::fs::write(mapfile_path_for(&self.iso), text).unwrap();
+    }
+
+    fn remux_job(&self, title: Option<usize>) -> crate::RemuxJob {
+        crate::RemuxJob {
+            iso: self.src(),
+            title,
+            streams: crate::StreamChoice::default(),
+            target: self.dir.path().join("remux.mkv"),
+            replace: false,
+            default_audio_language: None,
+        }
+    }
+
+    /// Unit `u` of title 1's clip at `clip`, read from the image with `keys`.
+    fn unit(&self, keys: &KeyRing, clip: u32, u: u32) -> Vec<u8> {
+        let raw = libfreemkv::FileSectorSource::open(&self.iso).unwrap();
+        let mut reader = keys.title_reader(&self.fx.disc, 1, raw).unwrap();
+        reader.set_unit_base(clip);
+        let mut buf = vec![0u8; 3 * 2048];
+        reader
+            .read_sectors(clip + u * 3, 3, &mut buf, true)
             .unwrap();
+        buf
     }
-    map.set_disc_hash(&fx.disc.aacs.as_ref().unwrap().disc_hash);
-    map.flush().unwrap();
 }
 
-fn mkv_dest(dir: &Path) -> impl Fn(usize) -> String {
-    let dir = dir.to_path_buf();
-    move |idx| format!("mkv://{}", dir.join(format!("t{idx}.mkv")).display())
+fn vidfp_line() -> String {
+    format!("# freemkv-vidfp: {}\n", hex(&vid_fingerprint(&VID)))
 }
 
-fn mux_all(opened: &crate::OpenedImage, titles: Vec<usize>, dir: &Path) -> RipOutcome {
-    let n = titles.len();
-    let out = mux_image_titles(
-        opened,
-        &MuxPlan::new(titles),
-        &mkv_dest(dir),
-        &crate::NoopSink,
-    );
-    assert_eq!(out, RipOutcome::Ok { titles_written: n });
-    out
+fn in_clear(unit: &[u8]) -> bool {
+    unit.chunks(192).all(|p| p[4] == 0x47)
 }
 
-fn titles(v: &[usize]) -> Option<KeyScope> {
-    Some(KeyScope::Titles(v.to_vec()))
+/// What a mux reported: each title's start as `(title, None)`, and each failure with its code.
+#[derive(Default)]
+struct Told(Mutex<Vec<(usize, Option<u16>)>>);
+
+impl crate::Sink for Told {
+    fn event(&self, e: &crate::Event<'_>) {
+        let said = match e {
+            crate::Event::TitleStart { idx, .. } => (*idx, None),
+            crate::Event::TitleDone {
+                idx,
+                result: Err(e),
+                ..
+            } => {
+                // The whole error, not only its code.
+                let typed = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
+                let code = typed.unwrap_or_else(|| panic!("typed: {e}")).code();
+                assert_eq!(crate::error_code(e), Some(code));
+                (*idx, Some(code))
+            }
+            _ => return,
+        };
+        self.0.lock().unwrap().push(said);
+    }
 }
+
+// ── A set the caller holds ──
 
 /// EK13 (J14, the server's staged-ISO regression): a staged ISO whose MPLS and
 /// `Unit_Key_RO.inf` sectors were never read (zeroed, marked NonTrimmed in its sidecar)
@@ -72,94 +207,54 @@ fn titles(v: &[usize]) -> Option<KeyScope> {
 /// file itself, so reads are not counted; the one metadata read is §3.2's key-file check.
 #[test]
 fn staged_iso_with_damaged_udf_muxes_from_drive_scanned_title() {
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let calls = Calls::default();
-    let set = resolve(
-        &fx,
-        KeyScope::Titles(vec![0, 1]),
-        &[(Answer::Online, &[K1, K2])],
-        &calls,
-    )
-    .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let whole = ImageSource::Iso(fx.write(dir.path(), "whole.iso"));
-    let staged = fx.write(dir.path(), "staged.iso");
-    damage_metadata(&fx, &staged);
-    staged_sidecar(&fx, &staged, &fx.metadata);
-    let rescan = crate::scan_image(&ImageSource::Iso(staged.clone())).map(|(d, _)| d.titles);
-    assert!(
-        rescan.as_ref().is_ok_and(Vec::is_empty),
-        "fixture: a rescan of the staged image scans and finds no title: {:?}",
-        rescan.map(|t| t.len())
-    );
-    let asked = calls.len();
+    let (whole, staged) = (image(bd(&[K1, K2])), image(bd(&[K1, K2])));
+    staged.zero(&staged.fx.metadata);
+    staged.sidecar(&staged.fx.metadata, &staged.disc_line());
+    let (rescanned, _) = crate::scan_image(&staged.src()).unwrap();
+    assert!(rescanned.titles.is_empty(), "fixture: no title to find");
 
-    let open = |src: &ImageSource| {
+    let set = ring(&whole.fx, titles(&[0, 1]), &[K1, K2]);
+    let muxed = [&staged, &whole].map(|image| {
         let opts = OpenImageOptions {
-            disc: Some(bd_image(&[Some(K1), Some(K2)], 2).disc),
-            scope: titles(&[0, 1]),
+            disc: Some(bd(&[K1, K2]).disc),
+            scope: Some(titles(&[0, 1])),
             ..OpenImageOptions::known(set.clone())
         };
-        open_image_with(src, opts).unwrap()
-    };
-    let got = tempfile::tempdir().unwrap();
-    let want = tempfile::tempdir().unwrap();
-    let opened = open(&ImageSource::Iso(staged));
-    assert!(opened.prescanned && opened.sources.is_none());
-    mux_all(&opened, vec![0, 1], got.path());
-    mux_all(&open(&whole), vec![0, 1], want.path());
-    for t in ["t0.mkv", "t1.mkv"] {
-        let (g, w) = (got.path().join(t), want.path().join(t));
-        let probe = |p: &Path| crate::remux::verify_mkv(p, &fx.disc.titles[0]).unwrap();
-        assert_eq!(probe(&g).tracks.len(), 1, "{t}");
-        assert_eq!(probe(&g).last_cue_secs, probe(&w).last_cue_secs, "{t}");
-        let bytes = |p: &Path| std::fs::read(p).unwrap();
-        assert!(
-            bytes(&g) == bytes(&w),
-            "{t}: byte-equal to the whole image's mux"
-        );
-    }
-    assert_eq!(calls.len(), asked, "a Known set makes no request");
+        let opened = image.open(opts).unwrap();
+        assert!(opened.prescanned && opened.sources.is_none());
+        image.mux_all(&opened, &[0, 1]);
+        ["t0.mkv", "t1.mkv"].map(|t| {
+            let file = image.dir.path().join(t);
+            let probe = crate::remux::verify_mkv(&file, &whole.fx.disc.titles[0]).unwrap();
+            assert_eq!(probe.tracks.len(), 1, "{t}");
+            std::fs::read(file).unwrap()
+        })
+    });
+    assert!(muxed[0] == muxed[1], "byte-equal to the whole image's mux");
 }
 
 /// EK14 (KU §3.2 `Known`, §4.2): a set the caller holds is used as-is, with no key-service
 /// call, across open and mux.
 #[test]
 fn known_set_makes_no_key_request() {
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let d = image(bd(&[K1, K2]));
     let calls = Calls::default();
-    let set = resolve(
-        &fx,
-        KeyScope::Titles(vec![0, 1]),
-        &[(Answer::Online, &[K1, K2])],
-        &calls,
-    )
-    .unwrap();
+    let online: &[(Answer, &[Key])] = &[(Answer::Online, &[K1, K2])];
+    let set = resolve(&d.fx, titles(&[0, 1]), online, &calls).unwrap();
     let asked = calls.len();
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let opts = OpenImageOptions {
-        scope: titles(&[0, 1]),
-        ..OpenImageOptions::known(set.clone())
+    let open = |set| {
+        d.open(OpenImageOptions {
+            scope: Some(titles(&[0, 1])),
+            ..OpenImageOptions::known(set)
+        })
     };
-    let opened = open_image_with(&src, opts).unwrap();
+    let opened = open(set).unwrap();
     assert!(!opened.prescanned, "no disc given: the image was scanned");
-    mux_all(&opened, vec![0, 1], dir.path());
+    d.mux_all(&opened, &[0, 1]);
     assert_eq!(calls.len(), asked, "0 requests");
 
-    // A Known set that does not cover the scope refuses (E7022) and still asks nothing.
-    let narrow = resolve(
-        &fx,
-        KeyScope::Titles(vec![0]),
-        &[(Answer::Keydb, &[K1])],
-        &calls,
-    )
-    .unwrap();
-    let opts = OpenImageOptions {
-        scope: titles(&[0, 1]),
-        ..OpenImageOptions::known(narrow)
-    };
-    let err = open_image_with(&src, opts).map(|_| ()).unwrap_err();
+    // One that does not cover the scope refuses.
+    let err = refusal(open(ring(&d.fx, titles(&[0]), &[K1])));
     assert_eq!(err.code(), E_NO_DISC_KEY, "{err}");
 }
 
@@ -167,38 +262,27 @@ fn known_set_makes_no_key_request() {
 /// and a title it does not cover is still refused.
 #[test]
 fn a_known_set_without_a_scope_opens_for_its_own_titles() {
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let calls = Calls::default();
-    let set = resolve(
-        &fx,
-        KeyScope::Titles(vec![1]),
-        &[(Answer::Keydb, &[K2])],
-        &calls,
-    )
-    .unwrap();
-    let asked = calls.len();
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
+    let d = image(bd(&[K1, K2]));
     let opts = OpenImageOptions {
-        disc: Some(bd_image(&[Some(K1), Some(K2)], 2).disc),
-        ..OpenImageOptions::known(set)
+        disc: Some(bd(&[K1, K2]).disc),
+        ..OpenImageOptions::known(ring(&d.fx, titles(&[1]), &[K2]))
     };
-    let opened = open_image_with(&src, opts).expect("opens for title 1");
-    mux_all(&opened, vec![1], dir.path());
-    let out = mux_image_titles(
-        &opened,
-        &MuxPlan::new(vec![0]),
-        &mkv_dest(dir.path()),
-        &crate::NoopSink,
-    );
-    assert!(
-        matches!(
-            out,
-            RipOutcome::Failed { title_index: 0, .. } | RipOutcome::NoKey
-        ),
-        "{out:?}"
-    );
-    assert_eq!(calls.len(), asked, "0 requests");
+    let opened = d.open(opts).expect("opens for title 1");
+    d.mux_all(&opened, &[1]);
+    let told = Told::default();
+    d.mux(&opened, &[0], &told);
+    let told = told.0.into_inner().unwrap();
+    assert_eq!(told.last(), Some(&(0, Some(E_NO_DISC_KEY))));
+}
+
+// The drive could not read any anchor of forensic index 1: the set of `scope` is Pending.
+fn pending_ring(fx: &Fx, scope: KeyScope, sources: &libfreemkv::KeySourceFactory) -> KeyRing {
+    let (clip, _) = fx.img.files[1];
+    let mut drive = Drive::new(&fx.img.image);
+    drive.set(Damage::Range(clip, clip + 16 * 3));
+    let set = acquire(fx, &mut drive, scope, sources).unwrap();
+    assert!(set.forensic_pending());
+    set
 }
 
 /// EK14, FMTS (KS-25, KS-26: evidence, no public spec): a set carrying the forensic keys
@@ -206,108 +290,60 @@ fn a_known_set_without_a_scope_opens_for_its_own_titles() {
 /// the one anchor request from the image, with the seed's in-memory VID.
 #[test]
 fn known_set_makes_no_key_request_fmts() {
-    let fx = fmts_image();
-    let (clip, _) = fx.img.files[1];
-    let calls = Calls::default();
-    let f = fmts_factory(&[(Answer::Online, &[K1, K2])], &[F1, F2], &calls);
-    let scope = KeyScope::Titles(vec![0, 1, 2]);
-    let whole = |d: &mut Drive| {
-        KeyRing::acquire_for_disc(
-            &fx.disc,
-            d,
-            scope.clone(),
-            &f,
-            Default::default(),
-            &libfreemkv::Ctx::default(),
-        )
+    let d = image(fmts_image());
+    let (clip, _) = d.fx.img.files[1];
+    let scope = titles(&[0, 1, 2]);
+    let online: &[(Answer, &[Key])] = &[(Answer::Online, &[K1, K2])];
+    let open = |opts: OpenImageOptions| {
+        let opts = OpenImageOptions {
+            disc: Some(fmts_image().disc),
+            scope: Some(scope.clone()),
+            ..opts
+        };
+        d.open(opts).unwrap()
     };
-    let drive = Drive::new(&fx.img.image);
-    let set = whole(&mut drive.clone()).unwrap().keys;
+    let calls = Calls::default();
+    let sources = fmts_factory(online, &[F1, F2], &calls);
+    let set = acquire(&d.fx, &mut d.fx.source(), scope.clone(), &sources).unwrap();
     assert!(!set.forensic_pending());
     let asked = calls.len();
-    let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "uhd.iso");
-    let src = ImageSource::Iso(iso.clone());
-    let disc = || Some(fmts_image().disc);
-    let opts = OpenImageOptions {
-        disc: disc(),
-        scope: Some(scope.clone()),
-        ..OpenImageOptions::known(set)
-    };
-    let opened = open_image_with(&src, opts).unwrap();
-    let raw = libfreemkv::FileSectorSource::open(&iso).unwrap();
-    let mut r = opened.keys.title_reader(&opened.disc, 1, raw).unwrap();
-    r.set_unit_base(clip);
-    let mut buf = vec![0u8; 3 * 2048];
-    r.read_sectors(clip, 3, &mut buf, true).unwrap();
-    assert_eq!(buf[4], 0x47, "index-1 unit 0 decrypts with the held F1");
+    let opened = open(OpenImageOptions::known(set));
+    let unit = d.unit(&opened.keys, clip, 0);
+    assert_eq!(unit[4], 0x47, "index-1 unit 0 decrypts with the held F1");
     assert_eq!(calls.len(), asked, "0 requests with the forensic set held");
 
-    // Every index-1 anchor unreadable at the drive: Pending, then one anchor request.
-    drive.set(Damage::Range(clip, clip + 16 * 3));
-    let pending = whole(&mut drive.clone()).unwrap().keys;
-    assert!(pending.forensic_pending());
+    let pending = pending_ring(&d.fx, scope.clone(), &sources);
     let calls = Calls::default();
-    let f = fmts_factory(&[(Answer::Online, &[K1, K2])], &[F1, F2], &calls);
-    let opts = OpenImageOptions {
-        disc: disc(),
-        scope: Some(scope),
-        ..OpenImageOptions::seeded(f, pending)
-    };
-    let opened = open_image_with(&src, opts).unwrap();
+    let sources = fmts_factory(online, &[F1, F2], &calls);
+    let opened = open(OpenImageOptions::seeded(sources, pending));
     assert!(!opened.keys.forensic_pending());
     let all = calls.all();
     assert_eq!(all.len(), 1, "exactly the one anchor request: {all:?}");
     assert_eq!((calls.forensic(), all[0].who), (1, "online"));
-    assert_eq!(
-        all[0].vid,
-        Some(VID),
-        "with the seed's in-memory VID (coord 3)"
-    );
+    assert_eq!(all[0].vid, Some(VID), "the seed's in-memory VID (coord 3)");
 }
 
 /// A `Known` set whose forensic keys are Pending opens for what does not read the forensic clip,
 /// as `preflight` says, and is refused (E7026) for what does.
 #[test]
 fn a_pending_known_set_opens_only_outside_the_forensic_clip() {
-    let fx = fmts_image();
-    let (clip, _) = fx.img.files[1];
-    let drive = Drive::new(&fx.img.image);
-    drive.set(Damage::Range(clip, clip + 16 * 3));
-    let f = fmts_factory(&[(Answer::Keydb, &[K1, K2])], &[F1, F2], &Calls::default());
-    let pending = KeyRing::acquire_for_disc(
-        &fx.disc,
-        &mut drive.clone(),
-        KeyScope::Titles(vec![0, 1]),
-        &f,
-        Default::default(),
-        &libfreemkv::Ctx::default(),
-    )
-    .unwrap()
-    .keys;
-    assert!(pending.forensic_pending());
-    let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "uhd.iso");
-    let src = ImageSource::Iso(iso.clone());
+    let d = image(fmts_image());
+    let sources = fmts_factory(&[(Answer::Keydb, &[K1, K2])], &[F1, F2], &Calls::default());
+    let pending = pending_ring(&d.fx, titles(&[0, 1]), &sources);
     let open = |scope: Option<KeyScope>| {
-        let opts = OpenImageOptions {
+        d.open(OpenImageOptions {
             disc: Some(fmts_image().disc),
             scope,
             ..OpenImageOptions::known(pending.clone())
-        };
-        open_image_with(&src, opts)
+        })
     };
-    let opened = open(titles(&[0])).expect("title 0 reads no forensic clip");
-    let raw = libfreemkv::FileSectorSource::open(&iso).unwrap();
+    let opened = open(Some(titles(&[0]))).expect("title 0 reads no forensic clip");
+    let raw = libfreemkv::FileSectorSource::open(&d.iso).unwrap();
     assert!(opened.keys.title_reader(&opened.disc, 0, raw).is_ok());
     open(Some(KeyScope::None)).expect("a raw mux needs no key");
-    for scope in [titles(&[1]), None] {
-        let err = open(scope.clone()).map(|_| ()).unwrap_err();
-        assert_eq!(
-            err.code(),
-            libfreemkv::error::E_FMTS_KEY_MISSING,
-            "{scope:?}: {err}"
-        );
+    for scope in [Some(titles(&[1])), None] {
+        let err = refusal(open(scope.clone()));
+        assert_eq!(err.code(), E_FMTS_KEY_MISSING, "{scope:?}: {err}");
     }
 }
 
@@ -316,451 +352,445 @@ fn a_pending_known_set_opens_only_outside_the_forensic_clip() {
 // leaves the drive's set in use.
 #[test]
 fn a_segment_table_only_the_image_has_is_resolved_from_it() {
-    let fx = late_fmts_image();
-    let (table, _) = fx.img.files[2];
-    let drive = Drive::new(&fx.img.image);
+    let d = image(late_fmts_image());
+    let (table, _) = d.fx.img.files[2];
+    let mut drive = Drive::new(&d.fx.img.image);
     drive.set(Damage::Range(table, table + 1));
-    let calls = Calls::default();
-    let both: &[(Answer, &[[u8; 16]])] = &[(Answer::Keydb, &[K1, K2])];
-    let scope = KeyScope::Titles(vec![0, 1, 2]);
-    let set = KeyRing::acquire_for_disc(
-        &fx.disc,
-        &mut drive.clone(),
-        scope.clone(),
-        &fmts_factory(both, &[F1, F2], &calls),
-        Default::default(),
-        &libfreemkv::Ctx::default(),
-    )
-    .unwrap()
-    .keys;
+    let both: &[(Answer, &[Key])] = &[(Answer::Keydb, &[K1, K2])];
+    let scope = titles(&[0, 1, 2]);
+    let sources = fmts_factory(both, &[F1, F2], &Calls::default());
+    let set = acquire(&d.fx, &mut drive, scope.clone(), &sources).unwrap();
     assert_eq!(set.status().forensic, ForensicState::None);
 
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "uhd.iso"));
-    let open = |specs: &[(Answer, &[[u8; 16]])], fmts: &[[u8; 16]]| {
-        let f = fmts_factory(specs, fmts, &Calls::default());
+    let open = |specs: &[(Answer, &[Key])], fmts: &[Key]| {
+        let sources = fmts_factory(specs, fmts, &Calls::default());
         let opts = OpenImageOptions {
             disc: Some(late_fmts_image().disc),
             scope: Some(scope.clone()),
-            ..OpenImageOptions::seeded(f, set.clone())
+            ..OpenImageOptions::seeded(sources, set.clone())
         };
-        open_image_with(&src, opts).map(|o| o.keys.status().forensic)
+        let (opened, trace) = crate::open_image_with_traced(&d.src(), opts);
+        (opened.unwrap(), trace)
     };
-    assert_eq!(open(both, &[F1, F2]).unwrap(), ForensicState::Resolved);
-    assert_eq!(open(&[], &[]).unwrap(), ForensicState::None);
-
+    let forensic = |opened: &OpenedImage| opened.keys.status().forensic;
+    assert_eq!(forensic(&open(both, &[F1, F2]).0), ForensicState::Resolved);
+    assert_eq!(forensic(&open(&[], &[]).0), ForensicState::None);
     // The drive's keys serve, and the trace still says what was asked.
-    let opts = OpenImageOptions {
-        disc: Some(late_fmts_image().disc),
-        scope: Some(scope.clone()),
-        ..OpenImageOptions::seeded(fmts_factory(both, &[], &Calls::default()), set.clone())
-    };
-    let (r, trace) = crate::open_image_with_traced(&src, opts);
-    let opened = r.unwrap();
-    assert_eq!(opened.keys.status().forensic, ForensicState::None);
+    let (opened, trace) = open(both, &[]);
+    assert_eq!(forensic(&opened), ForensicState::None);
     assert!(!trace.keys.is_empty(), "{trace:?}");
     assert_eq!(opened.trace, trace);
 }
+
+/// EK14, `Phase::Verify` (KU §5.3; KS-25, KS-26 evidence): an index whose every phase probe
+/// faulted at the drive is held as `Verify`. A Known set carrying it makes 0 requests from
+/// the image, and each unit is kept decrypted only if it opens clean: here both halves of
+/// index 2 open with F2, which only `Verify` decrypts (a resolved phase leaves one half).
+#[test]
+fn known_set_with_a_verify_phase_decrypts_both_halves() {
+    let d = image(fmts_image_with(true));
+    let (clip, _) = d.fx.img.files[1];
+    let calls = Calls::default();
+    let sources = fmts_factory(&[(Answer::Online, &[K1, K2])], &[F1, F2], &calls);
+    let mut drive = Drive::new(&d.fx.img.image);
+    drive.set(Damage::Range(clip + 20 * 3, clip + 36 * 3));
+    let set = acquire(&d.fx, &mut drive, titles(&[1]), &sources).unwrap();
+    let asked = calls.len();
+    let opts = OpenImageOptions {
+        disc: Some(fmts_image_with(true).disc),
+        scope: Some(titles(&[1])),
+        ..OpenImageOptions::known(set)
+    };
+    let opened = d.open(opts).unwrap();
+    for u in [20, 21] {
+        assert!(in_clear(&d.unit(&opened.keys, clip, u)), "index-2 unit {u}");
+    }
+    assert_eq!(calls.len(), asked, "0 requests from the image");
+
+    // Control: with the phase probes readable, index 2 resolves to Even and unit 21 (odd)
+    // is left as ciphertext, so the decrypt above is Verify's.
+    let set = acquire(&d.fx, &mut d.fx.source(), titles(&[1]), &sources).unwrap();
+    assert!(!in_clear(&d.unit(&set, clip, 21)), "skipped");
+}
+
+/// `KeyRing::none()` holds no AACS key, so it never covers an AACS disc's titles
+/// (`covers(scope)` alone has no disc): `Seeded(f, none)` resolves, asking once; `Known(none)`
+/// refuses E7022 up front. On a clear disc `none()` still covers.
+#[test]
+fn a_none_set_never_covers_an_aacs_title() {
+    let d = image(bd(&[K1]));
+    let calls = Calls::default();
+    let sources = factory(&[(Answer::Online, &[K1])], &calls);
+    let opened = d.open(OpenImageOptions::seeded(sources, KeyRing::none()));
+    assert!(opened.expect("Seeded(none) resolves").keys.is_aacs());
+    assert_eq!(calls.len(), 1, "the factory was asked once");
+    let none = || OpenImageOptions::known(KeyRing::none());
+    let err = refusal(d.open(none()));
+    assert_eq!(err.code(), E_NO_DISC_KEY, "{err}");
+    let folder = d.dir.path().join("clear");
+    clear_folder(&folder);
+    open_image_with(&ImageSource::Dir(folder), none()).expect("none() covers a clear disc");
+}
+
+// ── Resolving from the image ──
 
 /// EK12 (KU §3.2, §7.7 item 2): the engine image front door resolves once and hands the set
 /// to every title; nothing asks after the open. `input_options` carries `keys`.
 #[test]
 fn open_image_resolves_once_and_hands_the_set_to_every_title() {
-    let fx = bd_image(&[Some(K1), Some(K2), Some(K1)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
+    let d = image(bd(&[K1, K2, K1]));
+    let online: &[(Answer, &[Key])] = &[(Answer::Online, &[K1, K2])];
     let calls = Calls::default();
-    let f = factory(&[(Answer::Online, &[K1, K2])], &calls);
     let opts = OpenImageOptions {
-        scope: titles(&[0, 1, 2]),
-        ..OpenImageOptions::resolve(f.clone())
+        scope: Some(titles(&[0, 1, 2])),
+        ..OpenImageOptions::resolve(factory(online, &calls))
     };
-    let opened = open_image_with(&src, opts).unwrap();
+    let opened = d.open(opts).unwrap();
     assert_eq!(calls.len(), 2, "one request per key group");
-    mux_all(&opened, vec![0, 1, 2], dir.path());
+    d.mux_all(&opened, &[0, 1, 2]);
     assert_eq!(calls.len(), 2, "0 after open");
 
-    // Opened for the main title only: ONE scope top-up before the first output byte.
-    let calls = Calls::default();
-    let f = factory(&[(Answer::Online, &[K1, K2])], &calls);
-    let opened = open_image_with(&src, OpenImageOptions::resolve(f)).unwrap();
-    assert_eq!(calls.len(), 1);
-    mux_all(&opened, vec![0, 1, 2], dir.path());
-    assert_eq!(calls.len(), 2, "the top-up asked only for K2's group");
-
-    let input = opened.input_options(1, libfreemkv::StreamSelection::default());
+    let selection = libfreemkv::StreamSelection {
+        audio: libfreemkv::PidFilter::Only(vec![0x1100]),
+        subtitle: libfreemkv::PidFilter::Only(Vec::new()),
+    };
+    let input = opened.input_options(3, selection.clone());
     assert!(input.keys.is_some(), "the set, not banked keys or a fetch");
+    assert_eq!(input.title_index, Some(3));
+    assert_eq!(input.selection, selection);
 
     // remux_iso: one open, one resolution round for its title, then the mux.
     let calls = Calls::default();
-    let f = factory(&[(Answer::Online, &[K1, K2])], &calls);
-    let job = crate::RemuxJob {
-        iso: src,
-        title: Some(1),
-        streams: crate::StreamChoice::default(),
-        target: dir.path().join("remux.mkv"),
-        replace: false,
-        default_audio_language: None,
-    };
-    crate::remux::remux_iso_sources(&job, f, &crate::NoopSink, &crate::Halt::new()).unwrap();
+    let job = d.remux_job(Some(1));
+    remux_iso_sources(
+        &job,
+        factory(online, &calls),
+        &NoopSink,
+        &crate::Halt::new(),
+    )
+    .unwrap();
     assert_eq!(calls.len(), 1, "one request, for title 1's group");
     assert!(job.target.exists());
 }
 
-// A VID-derivable disc (KS-16: the key needs the VID) with a sidecar mapfile.
-struct VidCase {
-    dir: tempfile::TempDir,
-    iso: std::path::PathBuf,
-}
-
-fn vid_case(sidecar_vidfp: bool) -> VidCase {
-    let fx = bd_image(&[Some(K1)], 1);
+/// KU §3.2 / §3.1 `ExtractOptions.keys`: a decrypted-folder extract of an AACS image reads
+/// through the rip's set (scope `WholeDisc`), with no disc-banked key, via the engine.
+#[test]
+fn extract_tree_reads_through_the_key_set() {
+    let fx = bd(&[K1]);
+    let set = ring(&fx, KeyScope::WholeDisc, &[K1]);
     let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "capture.iso");
-    let mut map = Mapfile::create(&mapfile_path_for(&iso), fx.img.image.len() as u64, "t").unwrap();
-    map.record(0, fx.img.image.len() as u64, crate::SectorStatus::Finished)
-        .unwrap();
-    map.set_disc_hash(&fx.disc.aacs.as_ref().unwrap().disc_hash);
-    if sidecar_vidfp {
-        map.set_vid_fingerprint(vid_fingerprint(&VID));
+    let dest = dir.path().join("tree");
+    let (reader, keys) = (&mut fx.source(), (false, Some(&set)));
+    let r = crate::test_fixtures::run_tree(&fx.disc, reader, &dest, keys, &NoopSink).unwrap();
+    assert!(!r.halted);
+    let (s, n) = fx.clip(0);
+    let mut got = std::fs::read(dest.join("BDMV/STREAM/00000.m2ts")).unwrap();
+    let mut want = fx.img.plain[s as usize * 2048..(s + n) as usize * 2048].to_vec();
+    for packet in got.chunks_mut(192).chain(want.chunks_mut(192)) {
+        packet[0] &= 0x3F;
     }
-    map.flush().unwrap();
-    VidCase { dir, iso }
+    assert!(got == want, "the stream file is decrypted");
 }
 
-fn needs_vid(calls: &Calls) -> libfreemkv::KeySourceFactory {
-    factory(&[(Answer::OnlineNeedsVid, &[K1])], calls)
-}
+/// The operator's "why no key": the per-source walk comes back on a refusal too, from both
+/// front doors, and matches `OpenedImage.trace` on success.
+#[test]
+fn the_front_doors_return_the_trace_on_a_refusal() {
+    let d = image(bd(&[K1, K2]));
+    let specs: &[(Answer, &[Key])] = &[(Answer::Keydb, &[K1]), (Answer::Online, &[K1])];
+    let f = factory(specs, &Calls::default());
+    let drive = &mut d.fx.source();
+    let scope = titles(&[1]);
+    let (r, trace) =
+        crate::keys::resolve_for_rip_traced(&d.fx.disc, drive, scope.clone(), &f, None, None);
+    assert_eq!(refusal(r).code(), E_NO_DISC_KEY);
+    let who: Vec<&str> = trace.keys.iter().map(|s| s.who.as_str()).collect();
+    assert_eq!(who, ["keydb", "online"], "{trace:?}");
 
-fn open_needing_vid(
-    c: &VidCase,
-    calls: &Calls,
-    disc_vid: Option<[u8; 16]>,
-    vid: Option<[u8; 16]>,
-) -> crate::Result<crate::OpenedImage> {
-    let disc = disc_vid.map(|v| {
-        let mut d = bd_image(&[Some(K1)], 1).disc;
-        d.aacs.as_mut().unwrap().volume_id = v;
-        d
-    });
     let opts = OpenImageOptions {
-        disc,
-        vid,
-        ..OpenImageOptions::resolve(needs_vid(calls))
+        scope: Some(scope),
+        ..OpenImageOptions::resolve(f.clone())
     };
-    open_image_with(&ImageSource::Iso(c.iso.clone()), opts)
+    let (r, trace) = crate::open_image_with_traced(&d.src(), opts);
+    assert_eq!(refusal(r).code(), E_NO_DISC_KEY);
+    assert_eq!(trace.keys.len(), 2, "{trace:?}");
+    let (r, trace) = crate::open_image_with_traced(&d.src(), OpenImageOptions::resolve(f));
+    assert_eq!(r.unwrap().trace, trace);
 }
+
+/// A halt raised before the open stops it with no work, whether the disc is scanned here or
+/// given (J14), and whatever the keys: a held set (`Known`) included.
+#[test]
+fn an_open_whose_halt_is_raised_is_halted() {
+    let d = image(bd(&[K1]));
+    let set = ring(&d.fx, titles(&[0]), &[K1]);
+    let halt = libfreemkv::Halt::new();
+    halt.cancel();
+    let calls = Calls::default();
+    for prescanned in [false, true] {
+        let known = OpenImageOptions::known(set.clone());
+        let resolving = OpenImageOptions::resolve(factory(&[(Answer::Keydb, &[K1])], &calls));
+        for opts in [known, resolving] {
+            let opts = OpenImageOptions {
+                disc: prescanned.then(|| bd(&[K1]).disc),
+                halt: Some(halt.clone()),
+                ..opts
+            };
+            let err = refusal(d.open(opts));
+            assert!(
+                matches!(err, Error::Halted),
+                "prescanned {prescanned}: {err}"
+            );
+        }
+    }
+    assert_eq!(calls.len(), 0, "no key request");
+}
+
+// ── When the volume ID is missing ──
 
 /// EK15 (J11, J12; KS-16 "Kvu = AES-G(Km, IDv)", KS-29 the VID "from the media"): a resume
 /// that needs the VID asks once without it, then needs the disc (E7034), touching nothing.
 #[test]
 fn resume_needing_the_vid_asks_once_then_needs_the_disc() {
-    let c = vid_case(true);
-    let map_path = mapfile_path_for(&c.iso);
-    let before = (
-        std::fs::read(&c.iso).unwrap(),
-        std::fs::read(&map_path).unwrap(),
-    );
-    // (a) No VID in hand: one request, then E7034; image and mapfile byte-identical.
-    let calls = Calls::default();
-    let err = open_needing_vid(&c, &calls, None, None)
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(err.code(), E_AACS_VID_NEEDS_DISC, "{err}");
-    assert!(matches!(err, Error::AacsVidNeedsDisc));
-    assert_eq!(calls.len(), 1);
-    assert_eq!(
-        (
-            std::fs::read(&c.iso).unwrap(),
-            std::fs::read(&map_path).unwrap()
-        ),
-        before,
-        "nothing written"
-    );
-    // (b) The drive's scanned disc carries the VID: one request, Ok, and the mux succeeds.
-    let calls = Calls::default();
-    let opened = open_needing_vid(&c, &calls, Some(VID), None).unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls.all()[0].vid, Some(VID));
-    mux_all(&opened, vec![0], c.dir.path());
-    // (c) A VID whose fingerprint differs from the sidecar's: mismatch, 0 requests.
-    let calls = Calls::default();
-    let err = open_needing_vid(&c, &calls, None, Some([0x33; 16]))
-        .map(|_| ())
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::MapfileInvalid {
-                kind: "disc-mismatch"
-            }
-        ),
-        "{err:?}"
-    );
-    assert_eq!(calls.len(), 0);
-    // (d) No sidecar vidfp: E7022, not E7034.
-    let d = vid_case(false);
-    let err = open_needing_vid(&d, &Calls::default(), None, None)
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(err.code(), E_NO_DISC_KEY, "{err}");
-    // (e) No raw VID in any file the rip wrote (FK10's scan).
-    let hex: String = VID.iter().map(|b| format!("{b:02x}")).collect();
-    for e in std::fs::read_dir(c.dir.path()).unwrap() {
+    let d = image(bd(&[K1]));
+    d.sidecar(&[], &(d.disc_line() + &vidfp_line()));
+    let open = |disc: Option<Disc>, vid: Option<Key>| {
+        let calls = Calls::default();
+        let sources = factory(&[(Answer::OnlineNeedsVid, &[K1])], &calls);
+        let opts = OpenImageOptions {
+            disc,
+            vid,
+            ..OpenImageOptions::resolve(sources)
+        };
+        (d.open(opts), calls.all())
+    };
+    let files = || [&d.iso, &mapfile_path_for(&d.iso)].map(|p| std::fs::read(p).unwrap());
+    let before = files();
+    // No VID in hand.
+    let (r, asked) = open(None, None);
+    assert!(matches!(r, Err(Error::AacsVidNeedsDisc)));
+    assert_eq!(asked.len(), 1);
+    assert!(files() == before, "nothing written");
+    // One that is not the sidecar's: another disc, and nothing is asked.
+    let (r, asked) = open(None, Some([0x33; 16]));
+    assert!(is_another_discs(r));
+    assert_eq!(asked.len(), 0);
+    // The disc's, as the drive scanned it.
+    let (r, asked) = open(Some(scanned(&[K1], VID)), None);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].vid, Some(VID));
+    d.mux_all(&r.unwrap(), &[0]);
+    // No raw VID in any file the rip wrote (FK10's scan).
+    for e in std::fs::read_dir(d.dir.path()).unwrap() {
         let bytes = std::fs::read(e.unwrap().path()).unwrap();
-        assert!(
-            !bytes.windows(16).any(|w| w == VID),
-            "raw VID bytes on disk"
-        );
-        assert!(
-            !String::from_utf8_lossy(&bytes).contains(&hex),
-            "VID hex on disk"
-        );
+        assert!(!bytes.windows(16).any(|w| w == VID), "raw VID on disk");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(&hex(&VID)), "VID hex on disk");
     }
 }
 
 /// SG28 — per spec; do not change without a spec citation — KS-16, KS-29: "Kvu =
 /// AES-G(Km, IDv)"; the drive "reads Volume ID … from the media". E7034 only when a piece
 /// is Missing, no VID is in hand and the sidecar has a `vidfp`; with the VID, E7022.
+///
+/// J23 amends it: and only when the VID would actually help, as a Km is obtainable (a keydb
+/// reports "matched, Media Key, no VID") or a configured source consumes the VID (online).
+/// D8: an all-zero `vid` is no VID, and never hides the scanned disc's real one.
 #[test]
 fn vid_needed_only_when_no_vid_in_hand_and_disc_has_one() {
     use libfreemkv::spec::keys::{KS_16_KVU, KS_29_VID_FROM_MEDIA};
     assert!(KS_16_KVU.text.contains("Kvu = AES-G(Km, IDv)"));
     assert!(KS_29_VID_FROM_MEDIA.text.contains("from the media"));
-    let c = vid_case(true);
-    let never = |calls: &Calls| factory(&[(Answer::Online, &[])], calls);
-    let open = |disc_vid: Option<[u8; 16]>, vid: Option<[u8; 16]>, c: &VidCase| {
-        let disc = disc_vid.map(|v| {
-            let mut d = bd_image(&[Some(K1)], 1).disc;
-            d.aacs.as_mut().unwrap().volume_id = v;
-            d
-        });
-        let opts = OpenImageOptions {
-            disc,
-            vid,
-            ..OpenImageOptions::resolve(never(&Calls::default()))
-        };
-        open_image_with(&ImageSource::Iso(c.iso.clone()), opts)
-            .map(|_| ())
-            .unwrap_err()
-            .code()
-    };
-    assert_eq!(
-        open(None, None, &c),
-        E_AACS_VID_NEEDS_DISC,
-        "no VID in hand"
-    );
-    assert_eq!(open(None, Some(VID), &c), E_NO_DISC_KEY, "the caller's VID");
-    assert_eq!(
-        open(Some(VID), None, &c),
-        E_NO_DISC_KEY,
-        "the scanned disc's VID"
-    );
-    assert_eq!(
-        open(None, None, &vid_case(false)),
-        E_NO_DISC_KEY,
-        "no vidfp"
-    );
-}
-
-/// KU §2.3 step 13 / Stop T31: a Stop before an image mux's scope top-up stops that resolve
-/// too (no request), and the loop reports the halt.
-#[test]
-fn a_stopped_image_mux_makes_no_top_up_request() {
-    struct Stopped;
-    impl crate::Sink for Stopped {
-        fn should_cancel(&self) -> bool {
-            true
-        }
-    }
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let calls = Calls::default();
-    let f = factory(&[(Answer::Online, &[K1, K2])], &calls);
-    let opened = open_image_with(&src, OpenImageOptions::resolve(f)).unwrap();
-    assert_eq!(calls.len(), 1);
-    let plan = MuxPlan::new(vec![0, 1]);
-    let out = mux_image_titles(&opened, &plan, &mkv_dest(dir.path()), &Stopped);
-    assert_eq!(out, RipOutcome::Halted);
-    assert_eq!(calls.len(), 1, "the top-up saw the Stop and asked nothing");
-}
-
-/// KU §2.3 step 13 / Stop T31: `remux_iso` resolves under the sink's Stop, so a stopped
-/// remux asks no key source and ends `Halted`.
-#[test]
-fn a_stopped_remux_makes_no_key_request() {
-    struct Stopped;
-    impl crate::Sink for Stopped {
-        fn should_cancel(&self) -> bool {
-            true
-        }
-    }
-    let fx = bd_image(&[Some(K1)], 1);
-    let dir = tempfile::tempdir().unwrap();
-    let calls = Calls::default();
-    let job = crate::RemuxJob {
-        iso: ImageSource::Iso(fx.write(dir.path(), "d.iso")),
-        title: None,
-        streams: crate::StreamChoice::default(),
-        target: dir.path().join("remux.mkv"),
-        replace: false,
-        default_audio_language: None,
-    };
-    let f = factory(&[(Answer::Online, &[K1])], &calls);
-    let err = crate::remux::remux_iso_sources(&job, f, &Stopped, &crate::Halt::new()).unwrap_err();
-    assert!(libfreemkv::is_halt(&err), "{err}");
-    assert_eq!(calls.len(), 0, "the Stop reached the resolve");
-}
-
-/// D1 (KU §2.1 invariant 4, "never call the key service twice"): the server muxes one title
-/// per `mux_image_titles` call on one opened image. The one top-up is remembered: a later
-/// call for another title of the same group asks nothing, the keydb included.
-#[test]
-fn the_top_up_is_asked_once_across_mux_calls() {
-    let fx = bd_image(&[Some(K1), Some(K2), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let calls = Calls::default();
-    let f = factory(
-        &[(Answer::Keydb, &[K1]), (Answer::Online, &[K1, K2])],
-        &calls,
-    );
-    let opened = open_image_with(&src, OpenImageOptions::resolve(f)).unwrap();
-    let count = |who: &str| calls.all().iter().filter(|c| c.who == who).count();
-    assert_eq!((count("keydb"), count("online")), (1, 0), "the open");
-    mux_all(&opened, vec![1], dir.path());
-    assert_eq!(
-        (count("keydb"), count("online")),
-        (2, 1),
-        "one top-up for K2"
-    );
-    mux_all(&opened, vec![2], dir.path());
-    mux_all(&opened, vec![1, 2], dir.path());
-    assert_eq!(
-        (count("keydb"), count("online")),
-        (2, 1),
-        "never asked again"
-    );
-}
-
-/// D3: a key refusal before any output (E7022 here; E7026/E7034 alike) is reported as the
-/// first planned title's failure (TitleStart, then TitleDone with the error), never as the
-/// silence a consumer reads as a user Stop.
-#[test]
-fn an_up_front_key_refusal_reports_the_first_title_failed() {
-    #[derive(Default)]
-    struct Events(std::sync::Mutex<Vec<String>>);
-    impl crate::Sink for Events {
-        fn event(&self, e: &crate::Event<'_>) {
-            let s = match e {
-                crate::Event::TitleStart { idx, .. } => format!("start:{idx}"),
-                crate::Event::TitleDone { idx, result, .. } => format!(
-                    "done:{idx}:{:?}",
-                    result.as_ref().err().and_then(|e| crate::error_code(e))
-                ),
-                _ => return,
-            };
-            self.0.lock().unwrap().push(s);
-        }
-    }
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let narrow = resolve(
-        &fx,
-        KeyScope::Titles(vec![0]),
-        &[(Answer::Keydb, &[K1])],
-        &Calls::default(),
-    )
-    .unwrap();
-    let opened = open_image_with(&src, OpenImageOptions::known(narrow)).unwrap();
-    let sink = Events::default();
-    let out = mux_image_titles(
-        &opened,
-        &MuxPlan::new(vec![1, 0]),
-        &mkv_dest(dir.path()),
-        &sink,
-    );
-    assert!(
-        matches!(
-            out,
-            RipOutcome::Failed { title_index: 1, .. } | RipOutcome::NoKey
+    type Case<'a> = (&'a str, &'a [Answer], bool, [Option<Key>; 2], u16);
+    let online: &[Answer] = &[Answer::Online];
+    let (keydb, no_vid) = (Answer::Keydb, Answer::KeydbKmNoVid);
+    // The sources, whether the sidecar has a vidfp, and the VID of the scanned disc and the
+    // caller's.
+    let cases: [Case<'_>; 9] = [
+        ("no VID", online, true, [None; 2], E_AACS_VID_NEEDS_DISC),
+        (
+            "the caller's",
+            online,
+            true,
+            [None, Some(VID)],
+            E_NO_DISC_KEY,
         ),
-        "{out:?}"
-    );
-    let want = [
-        "start:1".to_string(),
-        format!("done:1:Some({E_NO_DISC_KEY})"),
+        ("the disc's", online, true, [Some(VID), None], E_NO_DISC_KEY),
+        (
+            "the disc's and a zero one",
+            online,
+            true,
+            [Some(VID), Some([0; 16])],
+            E_NO_DISC_KEY,
+        ),
+        ("no vidfp", online, false, [None; 2], E_NO_DISC_KEY),
+        (
+            "no vidfp, a source that asks for the VID",
+            &[Answer::OnlineNeedsVid],
+            false,
+            [None; 2],
+            E_NO_DISC_KEY,
+        ),
+        (
+            "no Km path, no online source",
+            &[keydb],
+            true,
+            [None; 2],
+            E_NO_DISC_KEY,
+        ),
+        (
+            "a Km path",
+            &[no_vid],
+            true,
+            [None; 2],
+            E_AACS_VID_NEEDS_DISC,
+        ),
+        (
+            "an online source too",
+            &[keydb, Answer::Online],
+            true,
+            [None; 2],
+            E_AACS_VID_NEEDS_DISC,
+        ),
     ];
-    assert_eq!(*sink.0.lock().unwrap(), want);
+    let d = image(bd(&[K1]));
+    for (case, sources, vidfp, [disc_vid, vid], code) in cases {
+        let vidfp = if vidfp { vidfp_line() } else { String::new() };
+        d.sidecar(&[], &(d.disc_line() + &vidfp));
+        let specs: Vec<(Answer, &[Key])> = sources.iter().map(|a| (*a, &[][..])).collect();
+        let opts = OpenImageOptions {
+            disc: disc_vid.map(|v| scanned(&[K1], v)),
+            vid,
+            ..OpenImageOptions::resolve(factory(&specs, &Calls::default()))
+        };
+        assert_eq!(refusal(d.open(opts)).code(), code, "{case}");
+    }
 }
+
+/// Review B-1: with the key service down, an image open over two Missing pieces (the larger
+/// title's asked first, the other skipped as the source is dead) refuses with the outage
+/// (E7028), never E7022 turned into E7034 ("insert the disc") by the vidfp sidecar.
+#[test]
+fn an_outage_is_never_e7034() {
+    let d = image(bd_image_sized(&[(Some(K1), 10), (Some(K2), 20)], 2));
+    d.sidecar(&[], &(d.disc_line() + &vidfp_line()));
+    let sources = factory(&[(Answer::Unavailable, &[])], &Calls::default());
+    let err = refusal(d.open(OpenImageOptions {
+        scope: Some(titles(&[0, 1])),
+        ..OpenImageOptions::resolve(sources)
+    }));
+    assert_eq!(err.code(), E_KEY_SERVICE_UNAVAILABLE, "{err}");
+}
+
+// A VID the caller gave beside a seed that covers the open is used when a later title needs
+// a key; an all-zero one is no VID and leaves the seed's.
+#[test]
+fn a_vid_given_with_a_covering_seed_reaches_the_top_up() {
+    let d = image(bd(&[K1, K2]));
+    let seed = |vid| {
+        let sources = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+        let opts = AcquireOptions {
+            vid,
+            ..Default::default()
+        };
+        let (drive, ctx) = (&mut d.fx.source(), libfreemkv::Ctx::default());
+        KeyRing::acquire_for_disc(&d.fx.disc, drive, titles(&[0]), &sources, opts, &ctx)
+            .unwrap()
+            .keys
+    };
+    // The last at the open itself, which the seed does not cover.
+    for (seed_vid, given, scope) in [
+        (None, VID, None),
+        (Some(VID), [0; 16], None),
+        (Some(VID), [0; 16], Some(titles(&[0, 1]))),
+    ] {
+        let calls = Calls::default();
+        let sources = factory(&[(Answer::OnlineNeedsVid, &[K2])], &calls);
+        let covered = scope.is_none();
+        let opts = OpenImageOptions {
+            vid: Some(given),
+            scope,
+            ..OpenImageOptions::seeded(sources, seed(seed_vid))
+        };
+        let opened = d.open(opts).unwrap();
+        assert_eq!(calls.len() == 0, covered, "the seed covers the open");
+        let keys = opened.keys_for(&[1], None).expect("keyed with the VID");
+        assert!(keys.covers(&titles(&[1])));
+        assert_eq!(calls.all().last().unwrap().vid, Some(VID));
+    }
+}
+
+// ── Whose image it is ──
 
 /// D5 (judgement 6: an identity header that cannot be read is refused, never "no identity"):
 /// a sidecar mapfile that exists but does not load refuses the open; only a missing one is
-/// no identity.
+/// no identity. One that cannot be read at all (here a folder in its place) is an I/O error.
 #[test]
 fn an_unreadable_sidecar_refuses_the_open() {
-    let fx = bd_image(&[Some(K1)], 1);
-    let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "d.iso");
-    std::fs::write(mapfile_path_for(&iso), "# freemkv-vidfp: zz\n0x0 0x800 +\n").unwrap();
     let calls = Calls::default();
-    let opts = OpenImageOptions::resolve(factory(&[(Answer::Keydb, &[K1])], &calls));
-    let err = open_image_with(&ImageSource::Iso(iso), opts)
-        .map(|_| ())
-        .unwrap_err();
+    let open = |d: &Image| {
+        let sources = factory(&[(Answer::Keydb, &[K1])], &calls);
+        refusal(d.open(OpenImageOptions::resolve(sources)))
+    };
+    let d = image(bd(&[K1]));
+    d.corrupt_sidecar();
+    let err = open(&d);
     assert!(matches!(err, Error::MapfileInvalid { .. }), "{err:?}");
+    let d = image(bd(&[K1]));
+    std::fs::create_dir(mapfile_path_for(&d.iso)).unwrap();
+    let err = open(&d);
+    assert!(matches!(err, Error::IoError { .. }), "{err:?}");
     assert_eq!(calls.len(), 0, "refused before any request");
 }
 
-/// D4 (KU §3.2 "the disc hash is checked when the image's `Unit_Key_RO.inf` is readable";
-/// §4.4 decides otherwise): with no sidecar identity an image whose key file cannot be
-/// checked is refused, since a same-capacity wrong image would decrypt its Keyed pieces
-/// to garbage. With a sidecar, only sectors it marks unread are exempt.
+/// D4 (KU §3.2 "the disc hash is checked when the image's `Unit_Key_RO.inf` is readable"; §4.4
+/// decides otherwise), review minors 5-7: a same-capacity wrong image would decrypt its Keyed
+/// pieces to garbage. So the key-file check is skipped only for sectors the sidecar marks
+/// unread (a UDF that cannot locate the file counts only if some sector is unread), and only
+/// when the sidecar identifies the disc: a disc hash, a `vidfp` with a VID in hand, or legacy
+/// key fingerprints a proven key of the set matches (rule 3).
 #[test]
-fn a_prescanned_disc_refuses_an_image_it_cannot_identify() {
-    let fx = bd_image(&[Some(K1)], 1);
-    let set = resolve(
-        &fx,
-        KeyScope::Titles(vec![0]),
-        &[(Answer::Keydb, &[K1])],
-        &Calls::default(),
-    )
-    .unwrap();
-    let inf = *fx.metadata.last().unwrap();
-    let open = |iso: &Path| {
-        let opts = OpenImageOptions {
-            disc: Some(bd_image(&[Some(K1)], 1).disc),
+fn a_prescanned_image_is_identified_only_by_real_identity() {
+    let d = image(bd(&[K1]));
+    let set = ring(&d.fx, titles(&[0]), &[K1]);
+    let inf = *d.fx.metadata.last().unwrap();
+    let last = (d.fx.img.image.len() / 2048) as u32 - 1;
+    let anchors = [(256, 1), (last - 256, 1), (last, 1)];
+    let open = |vid: Key| {
+        d.open(OpenImageOptions {
+            disc: Some(scanned(&[K1], vid)),
             ..OpenImageOptions::known(set.clone())
-        };
-        open_image_with(&ImageSource::Iso(iso.to_path_buf()), opts).map(|_| ())
+        })
     };
-    let zero_inf = |iso: &Path| zero_sectors(iso, &[inf]);
-    let dir = tempfile::tempdir().unwrap();
-    // No sidecar, key file unreadable: refused.
-    let bare = fx.write(dir.path(), "bare.iso");
-    zero_inf(&bare);
-    let err = open(&bare).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::MapfileInvalid {
-                kind: "disc-mismatch"
-            }
-        ),
-        "{err:?}"
-    );
-    // A sidecar that says the key file WAS read: its zero bytes are the image's; refused.
-    let finished = fx.write(dir.path(), "finished.iso");
-    zero_inf(&finished);
-    staged_sidecar(&fx, &finished, &[]);
-    assert!(matches!(open(&finished), Err(Error::MapfileInvalid { .. })));
-    // A sidecar marking the key file unread, with the disc's identity: rules 1-2 decide.
-    let staged = fx.write(dir.path(), "staged.iso");
-    zero_inf(&staged);
-    staged_sidecar(&fx, &staged, &[inf]);
-    open(&staged).expect("a sweep-zeroed key file with sidecar identity passes");
+    let (hash, vidfp) = (d.disc_line(), vidfp_line());
+    // The legacy prefix is assembled so only `parse_legacy_key_lines` spells it (EK9).
+    let uk = |k: &Key| format!("# {}uk: 1:{}\n", "freemkv-", hex(k));
+    type Sidecar<'a> = Option<(&'a [(u32, u32)], &'a str)>;
+    let check = |case: &str, sidecar: Sidecar<'_>, vid: Key, ours: bool| {
+        let _ = std::fs::remove_file(mapfile_path_for(&d.iso));
+        if let Some((unread, identity)) = sidecar {
+            d.sidecar(unread, identity);
+        }
+        match open(vid) {
+            Ok(_) => assert!(ours, "{case}: opened"),
+            Err(e) => assert!(!ours && is_another_discs(Err(e)), "{case}: refused"),
+        }
+    };
+    const NONE: Key = [0; 16];
+    // The key file reads as zeros.
+    d.zero(&[inf]);
+    check("no sidecar", None, NONE, false);
+    check("the zeros were read", Some((&[], &hash)), NONE, false);
+    check("the key file was not", Some((&[inf], &hash)), NONE, true);
+    check("vidfp, no VID", Some((&[inf], &vidfp)), NONE, false);
+    check("vidfp and VID", Some((&[inf], &vidfp)), VID, true);
+    check("a proven key", Some((&[inf], &uk(&K1))), NONE, true);
+    check("no proven key", Some((&[inf], &uk(&K2))), NONE, false);
+    // Nor can it be located: every UDF anchor is gone.
+    d.zero(&anchors);
+    check("no UDF, all read", Some((&[], &hash)), NONE, false);
+    check("no UDF, unread", Some((&[(256, 1)], &hash)), NONE, true);
 }
 
 /// D6 (J14 holds for `iso://` only): a `dir://` folder muxes through `input()`, which scans
@@ -770,839 +800,233 @@ fn a_prescanned_disc_refuses_an_image_it_cannot_identify() {
 fn a_prescanned_disc_is_refused_for_a_folder() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("disc");
-    crate::test_fixtures::clear_folder(&folder);
+    clear_folder(&folder);
     let src = ImageSource::Dir(folder);
-    let none = || factory(&[], &Calls::default());
-    let (disc, _) = crate::scan_image(&src).unwrap();
-    let opts = OpenImageOptions {
-        disc: Some(disc),
-        ..OpenImageOptions::resolve(none())
+    let open = |disc: Option<Disc>| {
+        let opts = OpenImageOptions::resolve(factory(&[], &Calls::default()));
+        open_image_with(&src, OpenImageOptions { disc, ..opts })
     };
-    let err = open_image_with(&src, opts).map(|_| ()).unwrap_err();
-    assert_eq!(err.code(), libfreemkv::error::E_DECRYPT_FAILED, "{err}");
-    let opened = open_image_with(&src, OpenImageOptions::resolve(none())).unwrap();
-    let out = dir.path().join("out");
-    std::fs::create_dir(&out).unwrap();
-    mux_all(&opened, vec![0], &out);
+    let err = refusal(open(Some(crate::scan_image(&src).unwrap().0)));
+    assert_eq!(err.code(), E_DECRYPT_FAILED, "{err}");
+    let out = mux_into(dir.path(), &open(None).unwrap(), &[0], &NoopSink);
+    assert_eq!(out, RipOutcome::Ok { titles_written: 1 });
 }
 
-/// D8: an all-zero `vid` is no VID (KS-29: a VID is read from the media); it never hides the
-/// scanned disc's real one, so a Missing piece with the disc's VID in hand stays E7022.
-#[test]
-fn a_zero_vid_never_hides_the_discs_vid() {
-    let c = vid_case(true);
-    let mut disc = bd_image(&[Some(K1)], 1).disc;
-    disc.aacs.as_mut().unwrap().volume_id = VID;
-    let opts = OpenImageOptions {
-        disc: Some(disc),
-        vid: Some([0; 16]),
-        ..OpenImageOptions::resolve(factory(&[(Answer::Online, &[])], &Calls::default()))
-    };
-    let err = open_image_with(&ImageSource::Iso(c.iso.clone()), opts)
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(err.code(), E_NO_DISC_KEY, "{err}");
-}
+// ── Keys for a title beyond the open's scope ──
 
-/// EK14, `Phase::Verify` (KU §5.3; KS-25, KS-26 evidence): an index whose every phase probe
-/// faulted at the drive is held as `Verify`. A Known set carrying it makes 0 requests from
-/// the image, and each unit is kept decrypted only if it opens clean: here both halves of
-/// index 2 open with F2, which only `Verify` decrypts (a resolved phase leaves one half).
+/// D1 (KU §2.1 invariant 4, "never call the key service twice"): the server muxes one title
+/// per `mux_image_titles` call on one opened image. The one top-up is remembered: a later
+/// call for another title of the same group asks nothing, the keydb included.
 #[test]
-fn known_set_with_a_verify_phase_decrypts_both_halves() {
-    let fx = fmts_image_with(true);
-    let (clip, _) = fx.img.files[1];
+fn the_top_up_is_asked_once_across_mux_calls() {
+    let d = image(bd(&[K1, K2, K2]));
     let calls = Calls::default();
-    let f = fmts_factory(&[(Answer::Online, &[K1, K2])], &[F1, F2], &calls);
-    let drive = Drive::new(&fx.img.image);
-    drive.set(Damage::Range(clip + 20 * 3, clip + 36 * 3));
-    let scope = KeyScope::Titles(vec![1]);
-    let set = KeyRing::acquire_for_disc(
-        &fx.disc,
-        &mut drive.clone(),
-        scope.clone(),
-        &f,
-        Default::default(),
-        &libfreemkv::Ctx::default(),
-    )
-    .unwrap()
-    .keys;
-    let asked = calls.len();
-    let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "uhd.iso");
-    let opts = OpenImageOptions {
-        disc: Some(fmts_image_with(true).disc),
-        scope: Some(scope),
-        ..OpenImageOptions::known(set)
-    };
-    let opened = open_image_with(&ImageSource::Iso(iso.clone()), opts).unwrap();
-    let raw = libfreemkv::FileSectorSource::open(&iso).unwrap();
-    let mut r = opened.keys.title_reader(&opened.disc, 1, raw).unwrap();
-    r.set_unit_base(clip);
-    for u in [20u32, 21] {
-        let mut buf = vec![0u8; 3 * 2048];
-        r.read_sectors(clip + u * 3, 3, &mut buf, true).unwrap();
-        assert!(
-            buf.chunks(192).all(|p| p[4] == 0x47),
-            "index-2 unit {u} decrypted"
-        );
-    }
-    assert_eq!(calls.len(), asked, "0 requests from the image");
-
-    // Control: with the phase probes readable, index 2 resolves to Even and unit 21 (odd)
-    // is left as ciphertext, so the decrypt above is Verify's.
-    let set = KeyRing::acquire_for_disc(
-        &fx.disc,
-        &mut fx.source(),
-        KeyScope::Titles(vec![1]),
-        &f,
-        Default::default(),
-        &libfreemkv::Ctx::default(),
-    )
-    .unwrap()
-    .keys;
-    let raw = libfreemkv::FileSectorSource::open(&iso).unwrap();
-    let mut r = set.title_reader(&fx.disc, 1, raw).unwrap();
-    r.set_unit_base(clip);
-    let mut buf = vec![0u8; 3 * 2048];
-    r.read_sectors(clip + 21 * 3, 3, &mut buf, true).unwrap();
-    assert!(
-        !buf.chunks(192).all(|p| p[4] == 0x47),
-        "a resolved phase skips unit 21"
-    );
-}
-
-/// KU §3.2 / §3.1 `ExtractOptions.keys`: a decrypted-folder extract of an AACS image reads
-/// through the rip's set (scope `WholeDisc`), with no disc-banked key, via the engine.
-#[test]
-fn extract_tree_reads_through_the_key_set() {
-    let fx = bd_image(&[Some(K1)], 1);
-    let set = resolve(
-        &fx,
-        KeyScope::WholeDisc,
-        &[(Answer::Keydb, &[K1])],
-        &Calls::default(),
-    )
-    .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let dest = dir.path().join("tree");
-    let r = crate::test_fixtures::run_tree(
-        &fx.disc,
-        &mut fx.source(),
-        &dest,
-        (false, Some(&set)),
-        &crate::NoopSink,
-    )
-    .unwrap();
-    assert!(!r.halted);
-    let (s, n) = fx.clip(0);
-    let got = std::fs::read(dest.join("BDMV/STREAM/00000.m2ts")).unwrap();
-    let want = &fx.img.plain[s as usize * 2048..(s + n) as usize * 2048];
-    let mask = |b: &[u8]| {
-        b.chunks(192)
-            .flat_map(|p| {
-                let mut p = p.to_vec();
-                p[0] &= 0x3F;
-                p
-            })
-            .collect::<Vec<u8>>()
-    };
-    assert!(mask(&got) == mask(want), "the stream file is decrypted");
-}
-
-/// Up-front refusals keep the whole error: `TitleDone(Err)` carries the typed error, not
-/// only the code. A failed top-up whose sidecar turned unreadable stays the key refusal:
-/// the sidecar's own error never replaces it.
-#[test]
-fn an_up_front_refusal_keeps_the_whole_error() {
-    #[derive(Default)]
-    struct Done(std::sync::Mutex<Vec<String>>);
-    impl crate::Sink for Done {
-        fn event(&self, e: &crate::Event<'_>) {
-            if let crate::Event::TitleDone {
-                result: Err(err), ..
-            } = e
-            {
-                let typed = err.get_ref().and_then(|i| i.downcast_ref::<Error>());
-                self.0.lock().unwrap().push(format!("{typed:?}"));
-            }
-        }
-    }
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "d.iso");
-    // The top-up fails (no source holds K2), and its error path reads the corrupt sidecar.
-    let f = factory(&[(Answer::Online, &[K1])], &Calls::default());
-    let opened =
-        open_image_with(&ImageSource::Iso(iso.clone()), OpenImageOptions::resolve(f)).unwrap();
-    std::fs::write(mapfile_path_for(&iso), "# freemkv-vidfp: zz\n0x0 0x800 +\n").unwrap();
-    let sink = Done::default();
-    let out = mux_image_titles(
-        &opened,
-        &MuxPlan::new(vec![1]),
-        &mkv_dest(dir.path()),
-        &sink,
-    );
-    assert!(matches!(out, RipOutcome::NoKey), "{out:?}");
-    let events = sink.0.lock().unwrap();
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert!(events[0].starts_with("Some(NoDiscKey {"), "{events:?}");
-}
-
-/// J23 (amends J11 / SG28; KS-16 "Kvu = AES-G(Km, IDv)"): E7034 only when the VID would
-/// actually help: a Km is obtainable (a keydb reports "matched, Media Key, no VID") or a
-/// configured source consumes the VID (online). Otherwise a plain "no key yet" is E7022.
-#[test]
-fn vid_needs_disc_only_when_a_vid_would_help() {
-    let c = vid_case(true);
-    let code = |specs: &[(Answer, &[[u8; 16]])]| {
-        let opts = OpenImageOptions::resolve(factory(specs, &Calls::default()));
-        let r = open_image_with(&ImageSource::Iso(c.iso.clone()), opts);
-        r.map(|_| ()).unwrap_err().code()
-    };
-    assert_eq!(
-        code(&[(Answer::Keydb, &[])]),
-        E_NO_DISC_KEY,
-        "no Km path, no online source"
-    );
-    assert_eq!(
-        code(&[(Answer::KeydbKmNoVid, &[])]),
-        E_AACS_VID_NEEDS_DISC,
-        "a Km path"
-    );
-    let online = [(Answer::Keydb, &[][..]), (Answer::Online, &[][..])];
-    assert_eq!(
-        code(&online),
-        E_AACS_VID_NEEDS_DISC,
-        "an online source configured"
-    );
-}
-
-/// `KeyRing::none()` holds no AACS key, so it never covers an AACS disc's titles
-/// (`covers(scope)` alone has no disc): `Seeded(f, none)` resolves, asking once; `Known(none)`
-/// refuses E7022 up front. On a clear disc `none()` still covers.
-#[test]
-fn a_none_set_never_covers_an_aacs_title() {
-    let fx = bd_image(&[Some(K1)], 1);
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let calls = Calls::default();
-    let f = factory(&[(Answer::Online, &[K1])], &calls);
-    let opened = open_image_with(&src, OpenImageOptions::seeded(f, KeyRing::none()))
-        .expect("Seeded(none) resolves");
-    assert_eq!(calls.len(), 1, "the factory was asked once");
-    assert!(opened.keys.is_aacs());
-    let err = open_image_with(&src, OpenImageOptions::known(KeyRing::none()))
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(err.code(), E_NO_DISC_KEY, "{err}");
-    let folder = dir.path().join("clear");
-    crate::test_fixtures::clear_folder(&folder);
-    open_image_with(
-        &ImageSource::Dir(folder),
-        OpenImageOptions::known(KeyRing::none()),
-    )
-    .expect("none() covers a clear disc");
-}
-
-/// The operator's "why no key": the per-source walk comes back on a refusal too, from both
-/// front doors, and matches `OpenedImage.trace` on success.
-#[test]
-fn the_front_doors_return_the_trace_on_a_refusal() {
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let calls = Calls::default();
-    let f = factory(&[(Answer::Keydb, &[K1]), (Answer::Online, &[K1])], &calls);
-    let (r, trace) = crate::keys::resolve_for_rip_traced(
-        &fx.disc,
-        &mut fx.source(),
-        KeyScope::Titles(vec![1]),
-        &f,
-        None,
-        None,
-    );
-    assert_eq!(r.map(|_| ()).unwrap_err().code(), E_NO_DISC_KEY);
-    let who: Vec<&str> = trace.keys.iter().map(|s| s.who.as_str()).collect();
-    assert_eq!(who, ["keydb", "online"], "{trace:?}");
-
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let opts = OpenImageOptions {
-        scope: titles(&[1]),
-        ..OpenImageOptions::resolve(f.clone())
-    };
-    let (r, trace) = crate::open_image_with_traced(&src, opts);
-    assert_eq!(r.map(|_| ()).unwrap_err().code(), E_NO_DISC_KEY);
-    assert_eq!(trace.keys.len(), 2, "{trace:?}");
-    let (r, trace) = crate::open_image_with_traced(&src, OpenImageOptions::resolve(f));
-    assert_eq!(r.unwrap().trace, trace);
-}
-
-// Online and keydb calls so far.
-fn who_counts(calls: &Calls) -> (usize, usize) {
-    let all = calls.all();
-    let n = |w: &str| all.iter().filter(|c| c.who == w).count();
-    (n("keydb"), n("online"))
-}
-
-// The code each `TitleDone(Err)` carried, in order.
-#[derive(Default)]
-struct DoneCodes(std::sync::Mutex<Vec<Option<u16>>>);
-impl crate::Sink for DoneCodes {
-    fn event(&self, e: &crate::Event<'_>) {
-        if let crate::Event::TitleDone { result: Err(e), .. } = e {
-            self.0.lock().unwrap().push(crate::error_code(e));
-        }
-    }
-}
-
-/// B1: a first top-up whose request failed (E7028) spends the ask, and a later uncovered
-/// title re-raises THAT failure instead of E7022, which would claim every source answered.
-#[test]
-fn a_failed_top_up_is_remembered_not_reported_as_no_key() {
-    let fx = bd_image(&[Some(K1), Some(K2), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let calls = Calls::default();
-    let f = factory(
-        &[(Answer::Keydb, &[K1]), (Answer::Unavailable, &[])],
-        &calls,
-    );
-    let opened = open_image_with(&src, OpenImageOptions::resolve(f)).unwrap();
-    let plan = |t: usize| MuxPlan::new(vec![t]);
-    let sink = DoneCodes::default();
-    mux_image_titles(&opened, &plan(1), &mkv_dest(dir.path()), &sink);
-    let asked = calls.len();
-    mux_image_titles(&opened, &plan(2), &mkv_dest(dir.path()), &sink);
-    let e7028 = Some(libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE);
-    assert_eq!(*sink.0.lock().unwrap(), [e7028, e7028], "not E7022");
-    assert_eq!(calls.len(), asked, "the ask was spent: not asked again");
-}
-
-/// A top-up refused for a cause other than Missing (E7028) keeps that refusal when the
-/// sidecar has since turned unreadable (only a Missing reads it, for E7034), and remembers it.
-#[test]
-fn an_unreadable_sidecar_does_not_replace_a_top_up_refusal() {
-    let fx = bd_image(&[Some(K1), Some(K2), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "d.iso");
-    let f = factory(
-        &[(Answer::Keydb, &[K1]), (Answer::Unavailable, &[])],
-        &Calls::default(),
-    );
-    let opened =
-        open_image_with(&ImageSource::Iso(iso.clone()), OpenImageOptions::resolve(f)).unwrap();
-    std::fs::write(mapfile_path_for(&iso), "# freemkv-vidfp: zz\n0x0 0x800 +\n").unwrap();
-    let code = |t: usize| opened.keys_for(&[t], None).map(|_| ()).unwrap_err().code();
-    let e7028 = libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE;
-    assert_eq!(
-        (code(1), code(2)),
-        (e7028, e7028),
-        "not MapfileInvalid, then E7022"
-    );
-}
-
-/// B1: a top-up that made no request (a Stop before it, or an image that would not open)
-/// has not spent the ask: the next call asks and succeeds.
-#[test]
-fn a_top_up_that_made_no_request_is_not_spent() {
-    struct Stopped;
-    impl crate::Sink for Stopped {
-        fn should_cancel(&self) -> bool {
-            true
-        }
-    }
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "d.iso");
-    let calls = Calls::default();
-    let f = factory(
-        &[(Answer::Keydb, &[K1]), (Answer::Online, &[K1, K2])],
-        &calls,
-    );
-    let opened =
-        open_image_with(&ImageSource::Iso(iso.clone()), OpenImageOptions::resolve(f)).unwrap();
-    let plan = MuxPlan::new(vec![1]);
-    let out = mux_image_titles(&opened, &plan, &mkv_dest(dir.path()), &Stopped);
-    assert_eq!(out, RipOutcome::Halted);
-    let away = dir.path().join("away.iso");
-    std::fs::rename(&iso, &away).unwrap();
-    let out = mux_image_titles(&opened, &plan, &mkv_dest(dir.path()), &crate::NoopSink);
-    assert!(matches!(out, RipOutcome::Failed { .. }), "{out:?}");
-    std::fs::rename(&away, &iso).unwrap();
-    assert_eq!(who_counts(&calls), (1, 0), "no top-up request so far");
-    mux_all(&opened, vec![1], dir.path());
-    assert_eq!(who_counts(&calls), (2, 1), "the one top-up");
+    let specs: &[(Answer, &[Key])] = &[(Answer::Keydb, &[K1]), (Answer::Online, &[K1, K2])];
+    let opened = d.open(OpenImageOptions::resolve(factory(specs, &calls)));
+    let opened = opened.unwrap();
+    let asked = || (calls.by("keydb"), calls.by("online"));
+    assert_eq!(asked(), (1, 0), "the open");
+    d.mux_all(&opened, &[1]);
+    assert_eq!(asked(), (2, 1), "one top-up for K2");
+    d.mux_all(&opened, &[2]);
+    d.mux_all(&opened, &[1, 2]);
+    assert_eq!(asked(), (2, 1), "never asked again");
 }
 
 /// Minor 2: a top-up resolves the union of the held scope and the new titles, so muxing
 /// [0], [1], [0] resolves once.
 #[test]
 fn a_top_up_keeps_the_held_scope() {
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let f = factory(&[(Answer::Online, &[K1, K2])], &Calls::default());
-    let opened = open_image_with(&src, OpenImageOptions::resolve(f)).unwrap();
+    let d = image(bd(&[K1, K2]));
+    let sources = factory(&[(Answer::Online, &[K1, K2])], &Calls::default());
+    let opened = d.open(OpenImageOptions::resolve(sources)).unwrap();
     let held = opened.keys_for(&[1], None).unwrap();
-    assert!(held.covers(&KeyScope::Titles(vec![0, 1])), "{held:?}");
+    assert!(held.covers(&titles(&[0, 1])), "{held:?}");
 }
 
 /// Minor 3: when the only gap is forensic keys left Pending at the drive, a top-up over a
 /// scope the set already covers cannot fill it: the held set comes back, nothing is asked.
 #[test]
 fn a_pending_only_gap_is_not_re_resolved() {
-    let fx = fmts_image();
-    let (clip, _) = fx.img.files[1];
-    let drive = Drive::new(&fx.img.image);
-    drive.set(Damage::Range(clip, clip + 16 * 3));
+    let d = image(fmts_image());
     let calls = Calls::default();
-    let f = fmts_factory(&[(Answer::Keydb, &[K1, K2])], &[F1, F2], &calls);
-    let scope = KeyScope::Titles(vec![0, 1]);
-    let pending = KeyRing::acquire_for_disc(
-        &fx.disc,
-        &mut drive.clone(),
-        scope,
-        &f,
-        Default::default(),
-        &libfreemkv::Ctx::default(),
-    )
-    .unwrap()
-    .keys;
-    assert!(pending.forensic_pending());
-    let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "uhd.iso");
+    let sources = fmts_factory(&[(Answer::Keydb, &[K1, K2])], &[F1, F2], &calls);
+    let pending = pending_ring(&d.fx, titles(&[0, 1]), &sources);
     let asked = calls.len();
-    let opened =
-        crate::OpenedImage::for_test(&iso, fmts_image().disc, pending, Some(f), vec![0, 1]);
+    let disc = fmts_image().disc;
+    let opened = OpenedImage::for_test(&d.iso, disc, pending, Some(sources), vec![0, 1]);
     let held = opened.keys_for(&[1], None).unwrap();
     assert!(held.forensic_pending());
     assert_eq!(calls.len(), asked, "keydb not re-asked");
 }
 
-// `fx` written to `dir/name` with its key file zeroed, as a sweep leaves one it did not read.
-fn staged_with(fx: &Fx, dir: &Path, name: &str) -> std::path::PathBuf {
-    let iso = fx.write(dir, name);
-    zero_sectors(&iso, &[*fx.metadata.last().unwrap()]);
-    iso
-}
-
-fn open_prescanned(iso: &Path, disc_vid: [u8; 16], set: &KeyRing) -> crate::Result<()> {
-    let mut disc = bd_image(&[Some(K1)], 1).disc;
-    disc.aacs.as_mut().unwrap().volume_id = disc_vid;
-    let opts = OpenImageOptions {
-        disc: Some(disc),
-        ..OpenImageOptions::known(set.clone())
-    };
-    open_image_with(&ImageSource::Iso(iso.to_path_buf()), opts).map(|_| ())
-}
-
-// A sidecar marking `unread` NonTrimmed, with `identity` lines inserted after its header.
-fn sidecar_text(fx: &Fx, iso: &Path, unread: &[(u32, u32)], identity: &str) {
-    let total = fx.img.image.len() as u64;
-    let path = mapfile_path_for(iso);
-    let mut map = Mapfile::create(&path, total, "t").unwrap();
-    map.record(0, total, crate::SectorStatus::Finished).unwrap();
-    for &(s, n) in unread {
-        let (p, l) = (s as u64 * 2048, n as u64 * 2048);
-        map.record(p, l, crate::SectorStatus::NonTrimmed).unwrap();
-    }
-    map.flush().unwrap();
-    drop(map);
-    let text = std::fs::read_to_string(&path).unwrap();
-    let (head, rest) = text.split_once('\n').unwrap();
-    std::fs::write(&path, format!("{head}\n{identity}{rest}")).unwrap();
-}
-
-/// Review minors 5-7 (D4, KU §3.2 / §4.4): the key-file check is skipped only for sectors
-/// the sidecar marks unread (a UDF that cannot locate the file counts only if some sector is
-/// unread), and only when the sidecar identifies the disc: a disc hash, a `vidfp` with a VID
-/// in hand, or legacy key fingerprints a proven key of the set matches (rule 3).
+/// KU §2.3 step 13 / Stop T31, B1: a Stop before a top-up asks nothing and ends the mux
+/// Halted. A top-up that made no request (that one, or one whose image would not open) has not
+/// spent the ask: the next call asks and succeeds.
 #[test]
-fn a_prescanned_image_is_identified_only_by_real_identity() {
-    let fx = bd_image(&[Some(K1)], 1);
-    let set = resolve(
-        &fx,
-        KeyScope::Titles(vec![0]),
-        &[(Answer::Keydb, &[K1])],
-        &Calls::default(),
-    )
-    .unwrap();
-    let inf = *fx.metadata.last().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let hash = libfreemkv::hex::strip_hex_prefix(&fx.disc.aacs.as_ref().unwrap().disc_hash)
-        .to_ascii_lowercase();
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let mismatch = |r: crate::Result<()>| {
-        matches!(
-            r,
-            Err(Error::MapfileInvalid {
-                kind: "disc-mismatch"
-            })
-        )
-    };
-
-    // 5. Every UDF anchor is gone (the key file cannot be located): refused unless the
-    // sidecar marks some sector unread.
-    let broken = staged_with(&fx, dir.path(), "noudf.iso");
-    let mut b = std::fs::read(&broken).unwrap();
-    let last = b.len() / 2048 - 1;
-    for anchor in [256, last - 256, last] {
-        b[anchor * 2048..(anchor + 1) * 2048].fill(0);
-    }
-    std::fs::write(&broken, b).unwrap();
-    sidecar_text(&fx, &broken, &[], &format!("# freemkv-disc: {hash}\n"));
-    assert!(
-        mismatch(open_prescanned(&broken, [0; 16], &set)),
-        "nothing unread"
-    );
-    sidecar_text(
-        &fx,
-        &broken,
-        &[(256, 1)],
-        &format!("# freemkv-disc: {hash}\n"),
-    );
-    open_prescanned(&broken, [0; 16], &set).expect("the anchor was never read");
-
-    // 6. A vidfp alone identifies only with a VID in hand to compare.
-    let vidfp = staged_with(&fx, dir.path(), "vidfp.iso");
-    let fp = hex(&vid_fingerprint(&VID));
-    sidecar_text(&fx, &vidfp, &[inf], &format!("# freemkv-vidfp: {fp}\n"));
-    assert!(
-        mismatch(open_prescanned(&vidfp, [0; 16], &set)),
-        "no VID in hand"
-    );
-    open_prescanned(&vidfp, VID, &set).expect("the disc's VID matches the vidfp");
-
-    // 7. A pre-1.8 sidecar identified only by legacy key fingerprints: rule 3.
-    // The legacy prefix is assembled so only `parse_legacy_key_lines` spells it (EK9).
-    let uk = |k: &[u8; 16]| format!("# {}uk: 1:{}\n", "freemkv-", hex(k));
-    let legacy = staged_with(&fx, dir.path(), "legacy.iso");
-    sidecar_text(&fx, &legacy, &[inf], &uk(&K1));
-    open_prescanned(&legacy, [0; 16], &set).expect("a proven key matches");
-    sidecar_text(&fx, &legacy, &[inf], &uk(&K2));
-    assert!(
-        mismatch(open_prescanned(&legacy, [0; 16], &set)),
-        "no proven key matches"
-    );
-}
-
-/// Review minor 8 (D5): only an unparseable sidecar is `MapfileInvalid`; one that cannot be
-/// read at all (EIO, permissions; here a directory in its place) surfaces as an I/O error.
-#[test]
-fn an_unreadable_sidecar_is_an_io_error() {
-    let fx = bd_image(&[Some(K1)], 1);
-    let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "d.iso");
-    std::fs::create_dir(mapfile_path_for(&iso)).unwrap();
-    let opts = OpenImageOptions::resolve(factory(&[(Answer::Keydb, &[K1])], &Calls::default()));
-    let err = open_image_with(&ImageSource::Iso(iso), opts)
-        .map(|_| ())
-        .unwrap_err();
-    assert!(matches!(err, Error::IoError { .. }), "{err:?}");
-}
-
-/// D2 (review minor 9, behaviour): `remux_iso` runs its open, title pick and key top-up
-/// under one Stop. A Stop that lands once the open's one request is made reaches everything
-/// after it: the remux ends Halted and no further key request is made.
-#[test]
-fn a_stop_after_the_remux_open_asks_nothing_more() {
-    struct StopAfter(Calls, usize);
-    impl crate::Sink for StopAfter {
-        fn should_cancel(&self) -> bool {
-            self.0.len() >= self.1
-        }
-    }
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
+fn a_top_up_that_made_no_request_is_not_spent() {
+    let d = image(bd(&[K1, K2]));
     let calls = Calls::default();
-    let job = crate::RemuxJob {
-        iso: ImageSource::Iso(fx.write(dir.path(), "d.iso")),
-        title: Some(1),
-        streams: crate::StreamChoice::default(),
-        target: dir.path().join("remux.mkv"),
-        replace: false,
-        default_audio_language: None,
-    };
-    let f = factory(&[(Answer::Online, &[K1, K2])], &calls);
-    let err =
-        crate::remux::remux_iso_sources(&job, f, &StopAfter(calls.clone(), 1), &crate::Halt::new())
-            .unwrap_err();
-    assert!(libfreemkv::is_halt(&err), "{err}");
-    assert_eq!(calls.len(), 1, "the open's one request, then nothing");
-    assert!(!job.target.exists());
+    let specs: &[(Answer, &[Key])] = &[(Answer::Keydb, &[K1]), (Answer::Online, &[K1, K2])];
+    let opened = d.open(OpenImageOptions::resolve(factory(specs, &calls)));
+    let opened = opened.unwrap();
+    let asked = || (calls.by("keydb"), calls.by("online"));
+    let out = d.mux(&opened, &[1], &StopWhen(|| true));
+    assert_eq!(out, RipOutcome::Halted);
+    let away = d.dir.path().join("away.iso");
+    std::fs::rename(&d.iso, &away).unwrap();
+    let out = d.mux(&opened, &[1], &NoopSink);
+    assert!(matches!(out, RipOutcome::Failed { .. }), "{out:?}");
+    std::fs::rename(&away, &d.iso).unwrap();
+    assert_eq!(asked(), (1, 0), "no top-up request so far");
+    d.mux_all(&opened, &[1]);
+    assert_eq!(asked(), (2, 1), "the one top-up");
 }
 
-// The title index that plays clip `clip` (`0000{clip}.mpls`).
+// The title index that plays clip `clip` (`0000{clip}.mpls`): the largest title comes first.
 fn title_of(fx: &Fx, clip: usize) -> usize {
     let name = format!("{clip:05}.mpls");
-    fx.disc
-        .titles
-        .iter()
-        .position(|t| t.playlist == name)
-        .unwrap()
+    let mut playlists = fx.disc.titles.iter().map(|t| &t.playlist);
+    playlists.position(|p| *p == name).unwrap()
 }
 
-// `fx` written with a sidecar carrying the disc hash and the VID's fingerprint.
-fn with_vidfp_sidecar(fx: &Fx, dir: &Path) -> std::path::PathBuf {
-    let iso = fx.write(dir, "capture.iso");
-    let total = fx.img.image.len() as u64;
-    let mut map = Mapfile::create(&mapfile_path_for(&iso), total, "t").unwrap();
-    map.record(0, total, crate::SectorStatus::Finished).unwrap();
-    map.set_disc_hash(&fx.disc.aacs.as_ref().unwrap().disc_hash);
-    map.set_vid_fingerprint(vid_fingerprint(&VID));
-    map.flush().unwrap();
-    iso
-}
-
-/// Review B-1: with the key service down, an image open over two Missing pieces (the larger
-/// title's asked first, the other skipped as the source is dead) refuses with the outage
-/// (E7028), never E7022 turned into E7034 ("insert the disc") by the vidfp sidecar.
+/// D3, B1, B-1, minor 2, KU-E1b item 3: a top-up's refusal is reported as the first planned
+/// title's failure (TitleStart, then TitleDone with the error), never as the silence a consumer
+/// reads as a user Stop. A later call for another title of the group raises the same refusal and
+/// asks nothing: not an E7022, which would claim that every source answered. A sidecar that
+/// turned unreadable since (only a Missing key reads it, for E7034) does not replace it.
 #[test]
-fn an_outage_is_never_e7034() {
-    let fx = bd_image_sized(&[(Some(K1), 10), (Some(K2), 20)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let iso = with_vidfp_sidecar(&fx, dir.path());
-    let f = factory(&[(Answer::Unavailable, &[])], &Calls::default());
-    let opts = OpenImageOptions {
-        scope: titles(&[0, 1]),
-        ..OpenImageOptions::resolve(f)
-    };
-    let err = open_image_with(&ImageSource::Iso(iso), opts)
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(
-        err.code(),
-        libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
-        "{err}"
-    );
-}
-
-/// Review B-1 and minor 2 at the top-up: the outage is the top-up's refusal and is
-/// remembered (a later call re-raises it); a first top-up's E7034 is re-raised too, never
-/// a later E7022.
-#[test]
-fn a_top_up_outage_or_vid_need_is_remembered() {
-    let fx = bd_image_sized(&[(Some(K1), 10), (Some(K2), 10), (Some(K2), 20)], 2);
-    let (t0, t1, t2) = (title_of(&fx, 0), title_of(&fx, 1), title_of(&fx, 2));
-    let dir = tempfile::tempdir().unwrap();
-    let iso = with_vidfp_sidecar(&fx, dir.path());
-    let src = ImageSource::Iso(iso);
-    let open = |second: Answer| {
-        let f = factory(
-            &[(Answer::Keydb, &[K1]), (second, &[K2])],
-            &Calls::default(),
-        );
+fn a_top_up_s_refusal_is_reported_and_remembered() {
+    enum Sidecar {
+        Vidfp,
+        Corrupt,
+    }
+    use Sidecar::{Corrupt, Vidfp};
+    type Case<'a> = (&'a str, &'a [(Answer, &'a [Key])], Sidecar, u16);
+    let down: &[(Answer, &[Key])] = &[(Answer::Keydb, &[K1]), (Answer::Unavailable, &[])];
+    let needs_vid: &[(Answer, &[Key])] = &[(Answer::Keydb, &[K1]), (Answer::OnlineNeedsVid, &[K2])];
+    let unreadable: &[(Answer, &[Key])] = &[(Answer::KeydbThenUnreadable, &[K1])];
+    let missing: &[(Answer, &[Key])] = &[(Answer::Online, &[K1])];
+    let cases: [Case<'_>; 5] = [
+        ("an outage", down, Vidfp, E_KEY_SERVICE_UNAVAILABLE),
+        (
+            "an outage, corrupt sidecar",
+            down,
+            Corrupt,
+            E_KEY_SERVICE_UNAVAILABLE,
+        ),
+        ("the VID is needed", needs_vid, Vidfp, E_AACS_VID_NEEDS_DISC),
+        (
+            "the keydb went unreadable",
+            unreadable,
+            Vidfp,
+            E_KEYDB_INVALID,
+        ),
+        (
+            "no source has it, corrupt sidecar",
+            missing,
+            Corrupt,
+            E_NO_DISC_KEY,
+        ),
+    ];
+    for (case, specs, sidecar, code) in cases {
+        let sized = [(Some(K1), 10), (Some(K2), 10), (Some(K2), 20)];
+        let d = image(bd_image_sized(&sized, 2));
+        let [t0, t1, t2] = [0, 1, 2].map(|clip| title_of(&d.fx, clip));
+        d.sidecar(&[], &(d.disc_line() + &vidfp_line()));
+        let calls = Calls::default();
         let opts = OpenImageOptions {
-            scope: titles(&[t0]),
-            ..OpenImageOptions::resolve(f)
+            scope: Some(titles(&[t0])),
+            ..OpenImageOptions::resolve(factory(specs, &calls))
         };
-        open_image_with(&src, opts).unwrap()
-    };
-    let codes = |opened: &crate::OpenedImage, plans: &[Vec<usize>]| {
-        let sink = DoneCodes::default();
-        for p in plans {
-            mux_image_titles(
-                opened,
-                &MuxPlan::new(p.clone()),
-                &mkv_dest(dir.path()),
-                &sink,
-            );
+        let opened = d.open(opts).unwrap_or_else(|e| panic!("{case}: {e}"));
+        if matches!(sidecar, Corrupt) {
+            d.corrupt_sidecar();
         }
-        sink.0.into_inner().unwrap()
-    };
-    let e7028 = Some(libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE);
-    let got = codes(&open(Answer::Unavailable), &[vec![t1, t2], vec![t1]]);
-    assert_eq!(got, [e7028, e7028], "the outage, then remembered");
-    let e7034 = Some(E_AACS_VID_NEEDS_DISC);
-    let got = codes(&open(Answer::OnlineNeedsVid), &[vec![t1], vec![t1]]);
-    assert_eq!(got, [e7034, e7034], "the VID need, then remembered");
+        let told = |titles: &[usize]| {
+            let told = Told::default();
+            d.mux(&opened, titles, &told);
+            told.0.into_inner().unwrap()
+        };
+        let refused = |t: usize| [(t, None), (t, Some(code))];
+        assert_eq!(told(&[t1, t2]), refused(t1), "{case}");
+        let asked = calls.len();
+        assert_eq!(told(&[t2]), refused(t2), "{case}, remembered");
+        assert_eq!(calls.len(), asked, "{case}: the ask was spent");
+    }
+}
+
+/// D3: the same for a held set that lacks a title, with no source to ask.
+#[test]
+fn an_up_front_key_refusal_reports_the_first_title_failed() {
+    let d = image(bd(&[K1, K2]));
+    let narrow = ring(&d.fx, titles(&[0]), &[K1]);
+    let opened = d.open(OpenImageOptions::known(narrow)).unwrap();
+    let told = Told::default();
+    let out = d.mux(&opened, &[1, 0], &told);
+    assert!(
+        matches!(
+            out,
+            RipOutcome::Failed { title_index: 1, .. } | RipOutcome::NoKey
+        ),
+        "{out:?}"
+    );
+    let want = [(1, None), (1, Some(E_NO_DISC_KEY))];
+    assert_eq!(*told.0.lock().unwrap(), want);
 }
 
 /// Review minor 2: a first top-up stopped after its request went out spends the ask, but a
 /// later call that nobody stopped is not reported as cancelled.
 #[test]
 fn a_remembered_stop_does_not_cancel_a_later_call() {
-    struct StopAfter(Calls, usize);
-    impl crate::Sink for StopAfter {
-        fn should_cancel(&self) -> bool {
-            self.0.len() >= self.1
-        }
-    }
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let (t0, t1) = (title_of(&fx, 0), title_of(&fx, 1));
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
+    let d = image(bd(&[K1, K2]));
     let calls = Calls::default();
-    let f = factory(&[(Answer::Keydb, &[K1]), (Answer::Down, &[K2])], &calls);
-    let opts = OpenImageOptions {
-        scope: titles(&[t0]),
-        ..OpenImageOptions::resolve(f)
-    };
-    let opened = open_image_with(&src, opts).unwrap();
-    let plan = MuxPlan::new(vec![t1]);
-    let stop = StopAfter(calls.clone(), 3);
-    let out = mux_image_titles(&opened, &plan, &mkv_dest(dir.path()), &stop);
+    let specs: &[(Answer, &[Key])] = &[(Answer::Keydb, &[K1]), (Answer::Down, &[K2])];
+    let opened = d.open(OpenImageOptions::resolve(factory(specs, &calls)));
+    let opened = opened.unwrap();
+    let out = d.mux(&opened, &[1], &StopWhen(|| calls.len() >= 3));
     assert_eq!(out, RipOutcome::Halted, "stopped during the retry");
     let asked = calls.len();
-    let out = mux_image_titles(&opened, &plan, &mkv_dest(dir.path()), &crate::NoopSink);
-    assert_eq!(
-        out,
-        RipOutcome::NoKey,
-        "nobody stopped this call: the spent ask leaves t1 Missing (E7022), no Stop re-raised"
-    );
+    // The spent ask leaves title 1 Missing (E7022); no Stop is raised again.
+    assert_eq!(d.mux(&opened, &[1], &NoopSink), RipOutcome::NoKey);
     assert_eq!(calls.len(), asked, "the ask was spent");
 }
 
-/// KU-E1b item 3: a top-up that made a request remembers any refusal but Missing and a
-/// Stop, keydb failures included: a keydb that went unreadable after a keyed open is E8002
-/// for the top-up and for a later call, never a later E7022 that hides it.
+/// KU §2.3 step 13 / Stop T31, D2: `remux_iso` runs its open, title pick and key top-up under
+/// one Stop. Raised before it, no key source is asked; raised once the open's one request is
+/// made, nothing more is.
 #[test]
-fn a_top_up_remembers_a_keydb_failure() {
-    let fx = bd_image(&[Some(K1), Some(K2), Some(K2)], 2);
-    let (t0, t1, t2) = (title_of(&fx, 0), title_of(&fx, 1), title_of(&fx, 2));
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let f = factory(&[(Answer::KeydbThenUnreadable, &[K1])], &Calls::default());
-    let opts = OpenImageOptions {
-        scope: titles(&[t0]),
-        ..OpenImageOptions::resolve(f)
-    };
-    let opened = open_image_with(&src, opts).unwrap();
-    let sink = DoneCodes::default();
-    for plan in [vec![t1], vec![t2]] {
-        mux_image_titles(&opened, &MuxPlan::new(plan), &mkv_dest(dir.path()), &sink);
+fn a_stopped_remux_asks_nothing_more_and_ends_halted() {
+    for asked in [0, 1] {
+        let d = image(bd(&[K1, K2]));
+        let calls = Calls::default();
+        let sources = factory(&[(Answer::Online, &[K1, K2])], &calls);
+        let job = d.remux_job(Some(1));
+        let stop = StopWhen(|| calls.len() >= asked);
+        let err = remux_iso_sources(&job, sources, &stop, &crate::Halt::new()).unwrap_err();
+        assert!(libfreemkv::is_halt(&err), "after {asked}: {err}");
+        assert_eq!(calls.len(), asked);
+        assert!(!job.target.exists());
     }
-    let e8002 = Some(libfreemkv::error::E_KEYDB_INVALID);
-    assert_eq!(*sink.0.lock().unwrap(), [e8002, e8002]);
-}
-
-// A one-title keyed image opened for the keep-out tests.
-fn keepout_opened(dir: &Path) -> crate::OpenedImage {
-    let fx = bd_image(&[Some(K1)], 1);
-    let iso = fx.write(dir, "d.iso");
-    let f = factory(&[(Answer::Online, &[K1])], &Calls::default());
-    open_image_with(&ImageSource::Iso(iso), OpenImageOptions::resolve(f)).unwrap()
 }
 
 /// A title that fails before its output opens leaves the file already at that path.
 #[test]
 fn a_title_failing_before_output_keeps_the_existing_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let opened = keepout_opened(dir.path());
-    let out = dir.path().join("t0.mkv");
+    let d = image(bd(&[K1]));
+    let set = ring(&d.fx, titles(&[0]), &[K1]);
+    let opened = d.open(OpenImageOptions::known(set)).unwrap();
+    let out = d.dir.path().join("t0.mkv");
     std::fs::write(&out, b"earlier rip").unwrap();
     // An audio PID the title lacks is refused before the output opens.
+    let selection = libfreemkv::StreamSelection {
+        audio: libfreemkv::PidFilter::Only(vec![0xFFFE]),
+        ..Default::default()
+    };
     let mut plan = MuxPlan::new(vec![0]);
-    plan.streams = vec![(
-        0,
-        libfreemkv::StreamSelection {
-            audio: libfreemkv::PidFilter::Only(vec![0xFFFE]),
-            ..Default::default()
-        },
-    )];
-    let res = mux_image_titles(&opened, &plan, &mkv_dest(dir.path()), &crate::NoopSink);
+    plan.streams = vec![(0, selection)];
+    let dest = |_| format!("mkv://{}", out.display());
+    let res = mux_image_titles(&opened, &plan, &dest, &NoopSink);
     assert!(matches!(res, RipOutcome::Failed { .. }), "{res:?}");
     assert_eq!(std::fs::read(&out).unwrap(), b"earlier rip");
-}
-
-/// A halt raised before the open stops it with no work, whether the disc is scanned here or
-/// given (J14), and whatever the keys: a held set (`Known`) included.
-#[test]
-fn an_open_whose_halt_is_raised_is_halted() {
-    let fx = bd_image(&[Some(K1)], 1);
-    let dir = tempfile::tempdir().unwrap();
-    let iso = fx.write(dir.path(), "d.iso");
-    let set = resolve(
-        &fx,
-        KeyScope::Titles(vec![0]),
-        &[(Answer::Keydb, &[K1])],
-        &Calls::default(),
-    )
-    .unwrap();
-    let halt = libfreemkv::Halt::new();
-    halt.cancel();
-    let calls = Calls::default();
-    for prescanned in [false, true] {
-        let disc = || prescanned.then(|| bd_image(&[Some(K1)], 1).disc);
-        let known = OpenImageOptions::known(set.clone());
-        let resolving = OpenImageOptions::resolve(factory(&[(Answer::Keydb, &[K1])], &calls));
-        for opts in [known, resolving] {
-            let opts = OpenImageOptions {
-                disc: disc(),
-                halt: Some(halt.clone()),
-                ..opts
-            };
-            let r = open_image_with(&ImageSource::Iso(iso.clone()), opts).map(|_| ());
-            assert!(
-                matches!(r, Err(Error::Halted)),
-                "prescanned {prescanned}: {r:?}"
-            );
-        }
-    }
-    assert_eq!(calls.len(), 0, "no key request");
-}
-
-#[test]
-fn input_options_carry_the_title_index_and_selection() {
-    let fx = bd_image(&[Some(K1)], 1);
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
-    let opened = open_image_with(&src, OpenImageOptions::resolve(f)).unwrap();
-    let selection = libfreemkv::StreamSelection {
-        audio: libfreemkv::PidFilter::Only(vec![0x1100]),
-        subtitle: libfreemkv::PidFilter::Only(Vec::new()),
-    };
-    let input = opened.input_options(3, selection.clone());
-    assert_eq!(input.title_index, Some(3));
-    assert_eq!(input.selection, selection);
-}
-
-// A VID the caller gave beside a seed that covers the open is used when a later title needs
-// a key; an all-zero one is no VID and leaves the seed's.
-#[test]
-fn a_vid_given_with_a_covering_seed_reaches_the_top_up() {
-    let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let dir = tempfile::tempdir().unwrap();
-    let src = ImageSource::Iso(fx.write(dir.path(), "d.iso"));
-    let seed = |vid| {
-        let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
-        let opts = libfreemkv::keys::AcquireOptions {
-            vid,
-            ..Default::default()
-        };
-        KeyRing::acquire_for_disc(
-            &fx.disc,
-            &mut fx.source(),
-            KeyScope::Titles(vec![0]),
-            &f,
-            opts,
-            &libfreemkv::Ctx::default(),
-        )
-        .unwrap()
-        .keys
-    };
-    for (seed_vid, given) in [(None, VID), (Some(VID), [0; 16])] {
-        let calls = Calls::default();
-        let f = factory(&[(Answer::OnlineNeedsVid, &[K2])], &calls);
-        let opts = OpenImageOptions {
-            vid: Some(given),
-            ..OpenImageOptions::seeded(f, seed(seed_vid))
-        };
-        let opened = open_image_with(&src, opts).unwrap();
-        assert_eq!(calls.len(), 0, "the seed covers the open");
-        let keys = opened.keys_for(&[1], None).expect("keyed with the VID");
-        assert!(keys.covers(&KeyScope::Titles(vec![1])));
-        assert_eq!(calls.all().last().unwrap().vid, Some(VID));
-    }
-    // The same at the open itself, when the seed does not cover it.
-    let calls = Calls::default();
-    let f = factory(&[(Answer::OnlineNeedsVid, &[K2])], &calls);
-    let opts = OpenImageOptions {
-        vid: Some([0; 16]),
-        scope: Some(KeyScope::Titles(vec![0, 1])),
-        ..OpenImageOptions::seeded(f, seed(Some(VID)))
-    };
-    open_image_with(&src, opts).expect("keyed with the seed's VID");
-    assert_eq!(calls.all().last().unwrap().vid, Some(VID));
 }

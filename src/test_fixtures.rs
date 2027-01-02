@@ -317,6 +317,10 @@ impl Calls {
     pub(crate) fn forensic(&self) -> usize {
         self.all().iter().filter(|c| c.forensic).count()
     }
+    /// The requests `who` answered: `"keydb"` or `"online"`.
+    pub(crate) fn by(&self, who: &str) -> usize {
+        self.all().iter().filter(|c| c.who == who).count()
+    }
 }
 
 /// How a fake answers.
@@ -499,16 +503,34 @@ pub(crate) fn resolve(
     specs: &[(Answer, &[[u8; 16]])],
     calls: &Calls,
 ) -> libfreemkv::Result<libfreemkv::keys::KeyRing> {
-    let f = factory(specs, calls);
+    acquire(fx, &mut fx.source(), scope, &factory(specs, calls))
+}
+
+/// The keys `sources` give for `scope` of the disc of `fx`, read by `drive`.
+pub(crate) fn acquire(
+    fx: &Fx,
+    drive: &mut dyn SectorSource,
+    scope: libfreemkv::keys::KeyScope,
+    sources: &KeySourceFactory,
+) -> libfreemkv::Result<libfreemkv::keys::KeyRing> {
     libfreemkv::keys::KeyRing::acquire_for_disc(
         &fx.disc,
-        &mut fx.source(),
+        drive,
         scope,
-        &f,
+        sources,
         libfreemkv::keys::AcquireOptions::default(),
         &libfreemkv::Ctx::default(),
     )
     .map(|r| r.keys)
+}
+
+/// A front end that asks to stop whenever the closure says so.
+pub(crate) struct StopWhen<F>(pub F);
+
+impl<F: Fn() -> bool + Send + Sync> crate::Sink for StopWhen<F> {
+    fn should_cancel(&self) -> bool {
+        (self.0)()
+    }
 }
 
 /// What a fake drive refuses (media damage), switchable between phases of a test.
