@@ -41,11 +41,7 @@ pub(super) fn single_pass(
             let sweep_opts = SweepOptions {
                 decrypt: copy_opts.decrypt,
                 // With no map there is nothing to resume; a failed stat must not say so.
-                resume: resume.unwrap_or(true)
-                    && disc
-                        .mapfile_for(iso_path)
-                        .try_exists()
-                        .map_err(libfreemkv::Error::from)?,
+                resume: resume.unwrap_or(true) && disc.mapfile_for(iso_path).try_exists()?,
                 batch_sectors: None,
                 skip_on_error: false,
                 progress: copy_opts.progress,
@@ -77,8 +73,7 @@ pub(super) fn single_pass(
         (None, _) => (true, covered),
         (Some(_), None) => (false, covered.max(1)),
         (Some(asked), Some(map)) => {
-            let empty = libfreemkv::DiscTitle::empty();
-            let titles = measured_titles(disc, job, &empty);
+            let titles = measured_titles(disc, job);
             let asked = crate::recovery::sector_scope_to_bytes(asked);
             let own = bad_sector_statuses();
             let bad = scoped_bad_sectors(&map, &asked, &own, &titles, false);

@@ -120,7 +120,7 @@ impl MediaMetadata {
             season: (!movie)
                 .then(|| operator.season.or(matched.season))
                 .flatten()
-                .or_else(|| tv.then(|| label(tmdb::season_from_label)).flatten()),
+                .or(label_season.filter(|_| tv)),
             disc: (!movie)
                 .then(|| operator.disc.or(matched.disc))
                 .flatten()

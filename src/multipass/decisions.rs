@@ -1,6 +1,6 @@
 //! Pure pass decisions: the pass plan, convergence, exhaustion and promotion.
 
-use super::loss::{abort_lost_bytes, loss_is_unscopable};
+use super::loss::abort_lost_bytes;
 #[cfg(doc)]
 use super::multipass_rip;
 use crate::recovery::mapfile::SectorStatus;
@@ -63,21 +63,6 @@ pub fn scope_bad_bytes(
     abort_lost_bytes(is_iso, title, bad_ranges)
 }
 
-/// [`scope_bad_bytes`] for the patch loop: `None` (unmeasured, never converges)
-/// when the loss is [`loss_is_unscopable`], whose scoped count reads a false 0.
-/// With no extents, out-of-title (menu/trailer) damage then also earns passes:
-/// fail-safe, and bounded by the loop's no-progress stop.
-pub(crate) fn measured_scope_bad(
-    is_iso: bool,
-    bad_ranges: &[(u64, u64)],
-    title: &libfreemkv::DiscTitle,
-) -> Option<u64> {
-    if loss_is_unscopable(is_iso, title, bad_ranges) {
-        return None;
-    }
-    Some(scope_bad_bytes(is_iso, bad_ranges, title))
-}
-
 /// Loop-top convergence gate: the muxable scope is 100% recovered (nothing left
 /// to retry) exactly when its scope-aware bad-byte count is zero.
 pub fn scope_converged(mux_scope_bad: u64) -> bool {
@@ -106,13 +91,7 @@ pub enum PatchDecision {
 }
 
 pub fn patch_pass_decision(mux_scope_bad: u64, recovered: Option<u64>) -> PatchDecision {
-    if scope_converged(mux_scope_bad) {
-        PatchDecision::Converged
-    } else if matches!(recovered, Some(r) if !patch_made_progress(r)) {
-        PatchDecision::NoProgress
-    } else {
-        PatchDecision::Continue
-    }
+    patch_pass_decision_measured(Some(mux_scope_bad), recovered)
 }
 
 /// [`patch_pass_decision`] when the muxable scope may not have been measurable.
@@ -128,12 +107,12 @@ pub(crate) fn patch_pass_decision_measured(
     mux_scope_bad: Option<u64>,
     recovered: Option<u64>,
 ) -> PatchDecision {
-    match mux_scope_bad {
-        Some(bad) => patch_pass_decision(bad, recovered),
-        None if matches!(recovered, Some(r) if !patch_made_progress(r)) => {
-            PatchDecision::NoProgress
-        }
-        None => PatchDecision::Continue,
+    if mux_scope_bad.is_some_and(scope_converged) {
+        PatchDecision::Converged
+    } else if recovered.is_some_and(|r| !patch_made_progress(r)) {
+        PatchDecision::NoProgress
+    } else {
+        PatchDecision::Continue
     }
 }
 

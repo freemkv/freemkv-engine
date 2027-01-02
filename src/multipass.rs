@@ -44,15 +44,13 @@ use loss::{
     stopped_severity,
 };
 use single::single_pass;
-use titles::{measured_titles, missing_in, scoped_bad_sectors, titles_lost_ms, titles_scope_bad};
+use titles::{measured_titles, missing_in, scoped_bad_sectors, titles_scope_bad};
 
 // Names the test module takes from `super::*`.
 #[cfg(test)]
-use decisions::measured_scope_bad;
+use loss::{end_of_recovery_lost_ms, interrupted_severity, loss_is_unscopable};
 #[cfg(test)]
-use loss::{end_of_recovery_lost_ms, interrupted_severity, loss_is_unscopable, main_title_lost_ms};
-#[cfg(test)]
-use titles::titles_abort_lost_bytes;
+use titles::{titles_abort_lost_bytes, titles_lost_ms};
 
 /// Bytes in one optical sector — the unit damage is scored in.
 pub(crate) const SECTOR_BYTES: u64 = 2048;
@@ -299,11 +297,10 @@ fn cut_short(
     sink: &dyn Sink,
     halt: &crate::EngineHalt<'_>,
     passes: u32,
-    good_bytes: u64,
-    unreadable_bytes: u64,
-    pending_bytes: u64,
+    last: &MapStats,
     wedged: bool,
 ) -> MultipassResult {
+    let (unreadable_bytes, pending_bytes) = (last.bytes_unreadable, last.bytes_pending);
     if wedged {
         sink.log(
             Level::Warn,
@@ -315,7 +312,7 @@ fn cut_short(
     MultipassResult {
         unreadable_bytes,
         pending_bytes,
-        good_bytes,
+        good_bytes: last.bytes_good,
         main_lost_ms: interrupted_lost_ms(
             unreadable_bytes.saturating_add(halt.blanked_bytes()),
             pending_bytes,
@@ -421,8 +418,7 @@ pub(crate) fn recover(
     if map_mode.is_some_and(|r| r != job.raw) {
         halt.note_other_mode();
     }
-    let empty_title = libfreemkv::DiscTitle::empty();
-    let titles = measured_titles(disc, job, &empty_title);
+    let titles = measured_titles(disc, job);
     let main_title = progress_main_title(disc, job);
     if !plan.multipass {
         // Every pass loads its own copy.
@@ -453,110 +449,110 @@ pub(crate) fn recover(
     // Every pass loads its own copy.
     drop(prior);
     let mut passes = 0u32;
-    let (mut last_good, mut last_unreadable, mut last_pending, mut halted);
-    {
-        milestone(
-            sink,
-            RecoveryEvent::PassStart {
-                pass: 1,
-                good: resumed.bytes_good,
-                pending: resumed.bytes_pending,
-                unreadable: resumed.bytes_unreadable,
-            },
+    // The counts of the last pass that ended.
+    let counts = |good, unreadable, pending| MapStats {
+        bytes_good: good,
+        bytes_unreadable: unreadable,
+        bytes_pending: pending,
+        ..MapStats::default()
+    };
+    milestone(
+        sink,
+        RecoveryEvent::PassStart {
+            pass: 1,
+            good: resumed.bytes_good,
+            pending: resumed.bytes_pending,
+            unreadable: resumed.bytes_unreadable,
+        },
+    );
+    // A retry resumes what a failed attempt wrote, never a map the fresh sweep was still
+    // to replace: that one's file is unchanged.
+    let map_file = || {
+        let meta = std::fs::metadata(&mapfile_path);
+        crate::if_found(meta.and_then(|m| Ok((m.modified()?, m.len()))))
+    };
+    let before = map_file()?;
+    let mut attempt = 0u32;
+    let mut last_err = None;
+    // A Stop during a fault of the drive, or while the host recovers it, ends the run as a Stop.
+    let failed = |e: libfreemkv::Error| match halt.is_cancelled() {
+        true => libfreemkv::Error::Halted,
+        false => e,
+    };
+    let sr = loop {
+        attempt += 1;
+        if attempt > opts.max_sweep_attempts.max(1) {
+            return Err(failed(
+                last_err.unwrap_or(libfreemkv::Error::SourceTerminated),
+            ));
+        }
+        let bridge = ProgressBridge::new(sink);
+        // With no map before, whatever is there is the attempt's own. Else a failed stat
+        // cannot tell the two apart: the run ends, and the map and image stay.
+        let resume = resume
+            || (attempt > 1
+                && match map_file() {
+                    Ok(now) => now.is_some() && now != before,
+                    Err(_) if before.is_none() && !halt.is_cancelled() => true,
+                    Err(e) => return Err(failed(libfreemkv::Error::from(e))),
+                });
+        let sweep_opts = SweepOptions {
+            decrypt: pass_should_decrypt(job.raw),
+            resume,
+            batch_sectors: None,
+            skip_on_error: true,
+            progress: Some(&bridge),
+            halt: None,
+            keys: job.keys.clone(),
+        };
+        let mut reads = DriveReads {
+            inner: host.reader(),
+            io_failed: false,
+        };
+        let swept = crate::recovery::sweep_titled(
+            disc,
+            &mut reads,
+            iso_path,
+            &sweep_opts,
+            scope.clone(),
+            halt,
+            main_title,
         );
-        // A retry resumes what a failed attempt wrote, never a map the fresh sweep was still
-        // to replace: that one's file is unchanged.
-        let map_file = || {
-            let meta = std::fs::metadata(&mapfile_path);
-            crate::if_found(meta.and_then(|m| Ok((m.modified()?, m.len()))))
-        };
-        let before = map_file().map_err(libfreemkv::Error::from)?;
-        let mut attempt = 0u32;
-        let mut last_err = None;
-        // A Stop during a fault of the drive, or while the host recovers it, ends the run as a Stop.
-        let failed = |e: libfreemkv::Error| match halt.is_cancelled() {
-            true => libfreemkv::Error::Halted,
-            false => e,
-        };
-        let sr = loop {
-            attempt += 1;
-            if attempt > opts.max_sweep_attempts.max(1) {
-                return Err(failed(
-                    last_err.unwrap_or(libfreemkv::Error::SourceTerminated),
-                ));
-            }
-            let bridge = ProgressBridge::new(sink);
-            // With no map before, whatever is there is the attempt's own. Else a failed stat
-            // cannot tell the two apart: the run ends, and the map and image stay.
-            let resume = resume
-                || (attempt > 1
-                    && match map_file() {
-                        Ok(now) => now.is_some() && now != before,
-                        Err(_) if before.is_none() && !halt.is_cancelled() => true,
-                        Err(e) => return Err(failed(libfreemkv::Error::from(e))),
-                    });
-            let sweep_opts = SweepOptions {
-                decrypt: pass_should_decrypt(job.raw),
-                resume,
-                batch_sectors: None,
-                skip_on_error: true,
-                progress: Some(&bridge),
-                halt: None,
-                keys: job.keys.clone(),
-            };
-            let mut reads = DriveReads {
-                inner: host.reader(),
-                io_failed: false,
-            };
-            let swept = crate::recovery::sweep_titled(
-                disc,
-                &mut reads,
-                iso_path,
-                &sweep_opts,
-                scope.clone(),
-                halt,
-                main_title,
-            );
-            let io_failed = reads.io_failed;
-            match swept {
-                Ok(sr) => break sr,
-                Err(e) if is_drive_fault(&e, io_failed) => {
-                    if halt.is_cancelled()
-                        || halt.output_hung()
-                        || !host.recover_transport(attempt, &e)
-                    {
-                        return Err(failed(e));
-                    }
-                    last_err = Some(e);
+        let io_failed = reads.io_failed;
+        match swept {
+            Ok(sr) => break sr,
+            Err(e) if is_drive_fault(&e, io_failed) => {
+                if halt.is_cancelled() || halt.output_hung() || !host.recover_transport(attempt, &e)
+                {
+                    return Err(failed(e));
                 }
-                Err(e) => return Err(e),
+                last_err = Some(e);
             }
-        };
-        passes += 1;
-        last_good = sr.bytes_good;
-        last_unreadable = sr.bytes_unreadable;
-        last_pending = sr.bytes_pending;
-        halted = sr.halted;
-        milestone(
-            sink,
-            RecoveryEvent::PassDone {
-                pass: 1,
-                good: last_good,
-                unreadable: last_unreadable,
-                pending: last_pending,
-                recovered: 0,
-                wedged: false,
-                halted,
-            },
-        );
-    }
+            Err(e) => return Err(e),
+        }
+    };
+    passes += 1;
+    let mut last = counts(sr.bytes_good, sr.bytes_unreadable, sr.bytes_pending);
+    let mut halted = sr.halted;
+    milestone(
+        sink,
+        RecoveryEvent::PassDone {
+            pass: 1,
+            good: last.bytes_good,
+            unreadable: last.bytes_unreadable,
+            pending: last.bytes_pending,
+            recovered: 0,
+            wedged: false,
+            halted,
+        },
+    );
 
     // ── Pass 2..N: patch passes over the mapfile's bad ranges. ──
     milestone(
         sink,
         RecoveryEvent::PatchesStart {
             max: plan.patch_passes as u32,
-            pending: last_pending,
+            pending: last.bytes_pending,
         },
     );
     // The error of a pass whose output hung.
@@ -592,7 +588,7 @@ pub(crate) fn recover(
                     None
                 }
             };
-            if pre_pass_converged(mux_scope_bad, last_good) {
+            if pre_pass_converged(mux_scope_bad, last.bytes_good) {
                 milestone(sink, RecoveryEvent::Converged { pass });
                 sink.log(
                     Level::Info,
@@ -605,9 +601,9 @@ pub(crate) fn recover(
                 sink,
                 RecoveryEvent::PassStart {
                     pass,
-                    good: last_good,
-                    pending: last_pending,
-                    unreadable: last_unreadable,
+                    good: last.bytes_good,
+                    pending: last.bytes_pending,
+                    unreadable: last.bytes_unreadable,
                 },
             );
             host.before_patch(pass);
@@ -672,17 +668,15 @@ pub(crate) fn recover(
                 Err(e) => return Err(e),
             };
             passes += 1;
-            last_good = pr.bytes_good;
-            last_unreadable = pr.bytes_unreadable;
-            last_pending = pr.bytes_pending;
+            last = counts(pr.bytes_good, pr.bytes_unreadable, pr.bytes_pending);
             let recovered = pr.bytes_recovered_this_pass;
             milestone(
                 sink,
                 RecoveryEvent::PassDone {
                     pass,
-                    good: last_good,
-                    unreadable: last_unreadable,
-                    pending: last_pending,
+                    good: last.bytes_good,
+                    unreadable: last.bytes_unreadable,
+                    pending: last.bytes_pending,
                     recovered,
                     wedged: pr.wedged_exit,
                     halted: pr.halted,
@@ -705,7 +699,7 @@ pub(crate) fn recover(
                 Level::Info,
                 &format!(
                     "multipass_rip: pass {passes} recovered {recovered} bytes; {} bytes still pending",
-                    last_pending
+                    last.bytes_pending
                 ),
             );
             // Loop-bottom exhaustion gate, evaluated against the SAME pre-pass
@@ -725,9 +719,7 @@ pub(crate) fn recover(
     }
     // A Stop that landed as the last pass ended still keeps the image resumable.
     if wedged || halted || halt.is_cancelled() {
-        let (good, unreadable, pending) = (last_good, last_unreadable, last_pending);
-        let r = cut_short(sink, halt, passes, good, unreadable, pending, wedged);
-        return Ok(r);
+        return Ok(cut_short(sink, halt, passes, &last, wedged));
     }
 
     // ── End-of-recovery promotion + abort-on-loss gate. ──
@@ -740,126 +732,116 @@ pub(crate) fn recover(
     // `verdict` is the engine's one loss verdict; `bad_sectors` is carried out of the match,
     // not derived after: the Ok branch has the mapfile split; the Err branch has only
     // unsplittable counters.
-    let (verdict, good_bytes, unreadable_bytes, pending_bytes, bad_sectors, titles_read) =
-        match loaded {
-            Ok(mut map) => {
-                // Only the pass's scope is promoted. The gate below counts every damage
-                // status, so what stays retryable never drops out of the loss.
-                let mut promotion_intact = true;
-                let (promote_from, promote_to) = end_of_recovery_promotion();
-                // Only what a finished patch pass tried is confirmed lost: with none (converged
-                // after the sweep, or the first one failed) the damage stays retryable.
-                let promoted = match crate::recovery::scope_of_pass(&map, scope.as_deref()) {
-                    _ if passes < 2 => Ok(()),
-                    None => map.promote(promote_from, promote_to),
-                    Some(within) => intersect(&map.ranges_with(promote_from), &within)
-                        .into_iter()
-                        .try_for_each(|(pos, len)| map.record_unpersisted(pos, len, promote_to)),
-                };
-                if let Err(e) = promoted {
-                    promotion_intact = false;
-                    sink.log(
-                        Level::Warn,
-                        &format!("multipass_rip: end-of-recovery promotion failed: {e}"),
-                    );
-                }
-                if let Err(e) = map.flush() {
-                    promotion_intact = false;
-                    sink.log(
-                        Level::Warn,
-                        &format!("multipass_rip: failed to flush promoted mapfile: {e}"),
-                    );
-                }
-                milestone(
-                    sink,
-                    RecoveryEvent::Promoted {
-                        map: &map,
-                        intact: promotion_intact,
-                    },
+    let (verdict, stats, bad_sectors, titles_read) = match loaded {
+        Ok(mut map) => {
+            // Only the pass's scope is promoted. The gate below counts every damage
+            // status, so what stays retryable never drops out of the loss.
+            let mut promotion_intact = true;
+            let (promote_from, promote_to) = end_of_recovery_promotion();
+            // Only what a finished patch pass tried is confirmed lost: with none (converged
+            // after the sweep, or the first one failed) the damage stays retryable.
+            let promoted = match crate::recovery::scope_of_pass(&map, scope.as_deref()) {
+                _ if passes < 2 => Ok(()),
+                None => map.promote(promote_from, promote_to),
+                Some(within) => intersect(&map.ranges_with(promote_from), &within)
+                    .into_iter()
+                    .try_for_each(|(pos, len)| map.record_unpersisted(pos, len, promote_to)),
+            };
+            if let Err(e) = promoted {
+                promotion_intact = false;
+                sink.log(
+                    Level::Warn,
+                    &format!("multipass_rip: end-of-recovery promotion failed: {e}"),
                 );
-                let stats = map
-                    .stats()
-                    .less(&crate::recovery::outside_scope(&map, scope.as_deref()));
-                let bad_ranges =
-                    map.ranges_with(&crate::recovery::mapfile::damage_sector_statuses());
-                let mut verdict =
-                    loss_verdict(opts.is_iso_output, &titles, &bad_ranges, effective_abort);
-                if !promotion_intact {
-                    // Fail-safe: an incomplete damage record cannot vouch for any figure
-                    // derived from it, so the rip is not shipped as within tolerance.
-                    let (ms, why) = titles_lost_ms(false, &titles, &bad_ranges);
-                    if let Some(why) = why {
-                        sink.log(Level::Error, why);
-                    }
-                    verdict.lost_ms = ms;
-                    verdict.aborts = true;
-                } else if verdict.lost_ms.is_nan() {
+            }
+            if let Err(e) = map.flush() {
+                promotion_intact = false;
+                sink.log(
+                    Level::Warn,
+                    &format!("multipass_rip: failed to flush promoted mapfile: {e}"),
+                );
+            }
+            milestone(
+                sink,
+                RecoveryEvent::Promoted {
+                    map: &map,
+                    intact: promotion_intact,
+                },
+            );
+            let stats = map
+                .stats()
+                .less(&crate::recovery::outside_scope(&map, scope.as_deref()));
+            let bad_ranges = map.ranges_with(&crate::recovery::mapfile::damage_sector_statuses());
+            let mut verdict =
+                loss_verdict(opts.is_iso_output, &titles, &bad_ranges, effective_abort);
+            if !promotion_intact {
+                // Fail-safe: an incomplete damage record cannot vouch for any figure
+                // derived from it, so the rip is not shipped as within tolerance.
+                sink.log(
+                    Level::Error,
+                    "multipass_rip: damage record is incomplete after a failed \
+                         promotion — treating loss as unquantifiable",
+                );
+                verdict.lost_ms = f64::NAN;
+                verdict.aborts = true;
+            } else if verdict.lost_ms.is_nan() {
+                sink.log(
+                    Level::Warn,
+                    &format!(
+                        "multipass_rip: a ripped title reports no extents, so its loss \
+                             cannot be timed — {} bytes unreadable, reported in bytes",
+                        verdict.lost_bytes
+                    ),
+                );
+                if verdict.aborts && effective_abort > 0 {
                     sink.log(
                         Level::Warn,
                         &format!(
-                            "multipass_rip: a ripped title reports no extents, so its loss \
-                             cannot be timed — {} bytes unreadable, reported in bytes",
-                            verdict.lost_bytes
+                            "multipass_rip: the loss timed in the other titles already exceeds \
+                             {effective_abort} seconds"
                         ),
                     );
-                    if verdict.aborts && effective_abort > 0 {
-                        sink.log(
-                            Level::Warn,
-                            &format!(
-                                "multipass_rip: the loss timed in the other titles already exceeds \
-                             {effective_abort} seconds"
-                            ),
-                        );
-                    }
                 }
-                // A scope narrower than its titles must not hide what they miss.
-                let titles_read = missing_in(&map, &titles).max(verdict.lost_bytes) == 0;
-                // What the titles miss outside the scope is not in `stats`.
-                let bad_sectors = match &scope {
-                    Some(asked) => scoped_bad_sectors(
-                        &map,
-                        asked,
-                        &crate::recovery::mapfile::damage_sector_statuses(),
-                        &titles,
-                        opts.is_iso_output,
-                    ),
-                    None => end_of_recovery_bad_sectors(&stats),
-                };
-                (
-                    verdict,
-                    stats.bytes_good,
-                    stats.bytes_unreadable,
-                    stats.bytes_pending,
-                    bad_sectors,
-                    titles_read,
-                )
             }
-            Err(e) => {
-                // Fail-safe: the mapfile — the rip's only damage record — couldn't be read at
-                // the abort-decision point, so the rip is not shipped as perfect.
-                milestone(sink, RecoveryEvent::LossUnmeasured { error: &e });
-                sink.log(
+            // A scope narrower than its titles must not hide what they miss.
+            let titles_read = missing_in(&map, &titles).max(verdict.lost_bytes) == 0;
+            // What the titles miss outside the scope is not in `stats`.
+            let bad_sectors = match &scope {
+                Some(asked) => scoped_bad_sectors(
+                    &map,
+                    asked,
+                    &crate::recovery::mapfile::damage_sector_statuses(),
+                    &titles,
+                    opts.is_iso_output,
+                ),
+                None => end_of_recovery_bad_sectors(&stats),
+            };
+            (verdict, stats, bad_sectors, titles_read)
+        }
+        Err(e) => {
+            // Fail-safe: the mapfile — the rip's only damage record — couldn't be read at
+            // the abort-decision point, so the rip is not shipped as perfect.
+            milestone(sink, RecoveryEvent::LossUnmeasured { error: &e });
+            sink.log(
                     Level::Error,
                     &format!(
                         "multipass_rip: mapfile could not be loaded to verify loss — forcing abort ({e})"
                     ),
                 );
-                // No `MapStats` to split, so the score keeps the whole in-flight aggregate
-                // deliberately: this fail-safe path must over-report, not under-report.
-                (
-                    LossVerdict {
-                        lost_bytes: last_unreadable + halt.retryable(),
-                        lost_ms: f64::NAN,
-                        aborts: true,
-                    },
-                    last_good,
-                    last_unreadable,
-                    last_pending,
-                    bad_sector_count(last_unreadable, last_pending),
-                    false,
-                )
-            }
-        };
+            // No `MapStats` to split, so the score keeps the whole in-flight aggregate
+            // deliberately: this fail-safe path must over-report, not under-report.
+            (
+                LossVerdict {
+                    lost_bytes: last.bytes_unreadable + halt.retryable(),
+                    lost_ms: f64::NAN,
+                    aborts: true,
+                },
+                last,
+                bad_sector_count(last.bytes_unreadable, last.bytes_pending),
+                false,
+            )
+        }
+    };
 
     let aborted_for_loss = verdict.aborts;
     // A loss reported in bytes only is scored by its sectors; an aborting NaN (an untrustworthy
@@ -877,14 +859,17 @@ pub(crate) fn recover(
     } else {
         verdict.lost_ms
     };
-    let complete = recovery_is_complete(aborted_for_loss, unreadable_bytes, pending_bytes)
-        && titles_read
+    let complete = recovery_is_complete(
+        aborted_for_loss,
+        stats.bytes_unreadable,
+        stats.bytes_pending,
+    ) && titles_read
         && halt.blanked() == 0;
 
     Ok(MultipassResult {
-        unreadable_bytes,
-        pending_bytes,
-        good_bytes,
+        unreadable_bytes: stats.bytes_unreadable,
+        pending_bytes: stats.bytes_pending,
+        good_bytes: stats.bytes_good,
         main_lost_ms,
         lost_bytes: verdict.lost_bytes,
         severity,
