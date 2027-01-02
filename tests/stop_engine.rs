@@ -124,10 +124,6 @@ fn default_copy_options_sleep_is_cancellable() {
         multipass: true,
         ..Default::default()
     };
-    assert!(
-        opts.halt.is_none(),
-        "the CLI's options wire no narrower flag"
-    );
     let delay = Duration::from_millis(300);
     let stopper = cancel_later(&op, delay);
     let out = freemkv_engine::test_api::copy_with(&op, &disc(64), &mut reader, &iso, &opts);
@@ -437,7 +433,7 @@ fn swept_with_damage(iso: &std::path::Path) {
 }
 
 fn patch_opts() -> PatchOptions<'static> {
-    PatchOptions::for_patch_pass(false, None, None)
+    PatchOptions::for_patch_pass(false, None)
 }
 
 // ET5 `patch_stop_at_each_phase`, case "before the first READ".
@@ -596,29 +592,26 @@ fn patch_stop_during_the_error_pause() {
 }
 
 // ET5 "(+ the latch is exempt)" — §4.2: "The patch latch is exempt": a Stop raised from the
-// pass's progress events through the options' flag (no op token cancelled) still ends it
-// as halted.
+// pass's progress events still ends it as halted.
 #[test]
 fn patch_latch_is_exempt() {
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("d.iso");
     swept_with_damage(&iso);
     let mut reader = Script::new(256, 0..256);
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let raise = flag.clone();
+    let op = Halt::new();
+    let raise = op.clone();
     let stop = move |e: &libfreemkv::Event<'_>| {
         if let libfreemkv::Event::Pass(_) = e {
-            raise.store(true, std::sync::atomic::Ordering::Relaxed);
+            raise.cancel();
         }
     };
-    let opts = PatchOptions::for_patch_pass(false, Some(&stop), Some(flag));
-    let op = Halt::new();
+    let opts = PatchOptions::for_patch_pass(false, Some(&stop));
     // Held across the pass, so the clock never counts the start of an OS helper.
     let _awake = freemkv_engine::KeepAwake::acquire();
     let t0 = Instant::now();
     let out = freemkv_engine::test_api::patch_with(&op, &disc(256), &mut reader, &iso, &opts);
     assert!(t0.elapsed() < STOP_LATENCY, "{:?}", t0.elapsed());
-    assert!(!op.is_cancelled());
     let r = out.value().expect("an artifact result, not an error");
     assert!(r.halted && out.is_stopped(), "{out:?}");
     mapfile_is_sane(&iso, 256, 192..=192);

@@ -153,7 +153,7 @@ fn a_patch_over_a_scoped_map_reruns_only_in_scope_damage_without_the_gate() {
         map.flush().unwrap();
     }
     let (mut r, reads) = reader(true);
-    let popts = PatchOptions::for_patch_pass(false, None, None);
+    let popts = PatchOptions::for_patch_pass(false, None);
     let Ok(_) = freemkv_engine::test_api::patch(&disc(), &mut r, &iso, &popts) else {
         panic!("{SPEC_BD_3_7_NOT_STREAM}: a scoped patch needs no bus-map gate");
     };

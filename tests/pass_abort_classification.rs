@@ -208,7 +208,7 @@ fn patch_with(
         fault: Fault::Err(fault),
         hits: 0,
     };
-    let popts = PatchOptions::for_patch_pass(false, None, None);
+    let popts = PatchOptions::for_patch_pass(false, None);
     let r = freemkv_engine::test_api::patch(&disc(CAPACITY), &mut reader, &iso, &popts);
     (r, iso, tmp, reader.hits)
 }

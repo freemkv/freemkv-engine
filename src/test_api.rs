@@ -27,12 +27,12 @@ pub fn copy(
     path: &Path,
     opts: &CopyOptions,
 ) -> Result<CopyResult> {
-    let halt = EngineHalt::legacy(opts.halt.clone());
+    let halt = EngineHalt::legacy(None);
     copy_titled(disc, reader, path, opts, &halt, None)
 }
 
 /// [`copy()`] under the op token `op` (stop design v5 §4.2): the token is observed at every
-/// read, pause and hand-off, OR'd with `opts.halt`. A Stop is [`EngineOutcome::Stopped`].
+/// read, pause and hand-off. A Stop is [`EngineOutcome::Stopped`].
 pub fn copy_with(
     op: &libfreemkv::Halt,
     disc: &libfreemkv::Disc,
@@ -40,7 +40,7 @@ pub fn copy_with(
     path: &Path,
     opts: &CopyOptions,
 ) -> EngineOutcome<CopyResult> {
-    let halt = EngineHalt::new(op, opts.halt.clone());
+    let halt = EngineHalt::new(op, None);
     let r = copy_titled(disc, reader, path, opts, &halt, None);
     EngineOutcome::from_result(r, &halt, |r| r.halted)
 }
@@ -60,7 +60,7 @@ pub fn sweep(
     path: &Path,
     opts: &SweepOptions,
 ) -> Result<CopyResult> {
-    let halt = EngineHalt::legacy(opts.halt.clone());
+    let halt = EngineHalt::legacy(None);
     sweep_titled(disc, reader, path, opts, None, &halt, None)
 }
 
@@ -72,7 +72,7 @@ pub fn sweep_with(
     path: &Path,
     opts: &SweepOptions,
 ) -> EngineOutcome<CopyResult> {
-    let halt = EngineHalt::new(op, opts.halt.clone());
+    let halt = EngineHalt::new(op, None);
     let r = sweep_titled(disc, reader, path, opts, None, &halt, None);
     EngineOutcome::from_result(r, &halt, |r| r.halted)
 }
@@ -91,7 +91,7 @@ pub fn sweep_scoped(
     opts: &SweepOptions,
     scope: &[(u32, u32)],
 ) -> Result<CopyResult> {
-    let halt = EngineHalt::legacy(opts.halt.clone());
+    let halt = EngineHalt::legacy(None);
     let scope = Some(sector_scope_to_bytes(scope));
     sweep_titled(disc, reader, path, opts, scope, &halt, None)
 }
@@ -111,12 +111,12 @@ pub fn patch(
     path: &Path,
     opts: &PatchOptions,
 ) -> Result<PatchOutcome> {
-    let halt = EngineHalt::legacy(opts.halt.clone());
+    let halt = EngineHalt::legacy(None);
     patch_titled(disc, reader, path, opts, &halt, None, None)
 }
 
-/// [`patch()`] under the op token `op` (stop design v5 §4.2), OR'd with `opts.halt`; the
-/// pass latch stays exempt. A Stop is [`EngineOutcome::Stopped`].
+/// [`patch()`] under the op token `op` (stop design v5 §4.2); the pass latch
+/// stays exempt. A Stop is [`EngineOutcome::Stopped`].
 pub fn patch_with(
     op: &libfreemkv::Halt,
     disc: &libfreemkv::Disc,
@@ -124,7 +124,7 @@ pub fn patch_with(
     path: &Path,
     opts: &PatchOptions,
 ) -> EngineOutcome<PatchOutcome> {
-    let halt = EngineHalt::new(op, opts.halt.clone());
+    let halt = EngineHalt::new(op, None);
     let r = patch_titled(disc, reader, path, opts, &halt, None, None);
     EngineOutcome::from_result(r, &halt, |r| r.halted)
 }

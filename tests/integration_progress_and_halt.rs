@@ -10,13 +10,11 @@ mod ticks;
 
 use disc::blank_disc;
 use fn_reader::fn_reader;
-use freemkv_engine::test_api::{CopyOptions, copy};
+use freemkv_engine::test_api::{CopyOptions, copy, copy_with};
 use freemkv_engine::{CopyResult, Mapfile, SectorStatus};
 use libfreemkv::error::{Error, Result};
 use libfreemkv::{DiscTitle, Extent, FileSectorSource, SectorSource};
 use std::io::Write;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use ticks::Ticks;
 
@@ -97,24 +95,21 @@ fn test_halt_aborts_disc_copy_promptly() {
     let sectors: u32 = 60_000; // ~1000 batches at 60 sectors/batch
     let halt_after_reads = 5;
 
-    let halt = Arc::new(AtomicBool::new(false));
+    let op = libfreemkv::Halt::new();
     let mut reads = 0;
     let mut reader = fn_reader(sectors, |_, _, buf| {
         reads += 1;
         if reads == halt_after_reads {
-            halt.store(true, Ordering::Relaxed);
+            op.cancel();
         }
         buf.fill(0);
         Ok(())
     });
     let dir = tempfile::tempdir().unwrap();
     let iso_path = dir.path().join("d.iso");
-    let opts = CopyOptions {
-        halt: Some(halt.clone()),
-        ..Default::default()
-    };
-    let r = copy(&blank_disc(sectors), &mut reader, &iso_path, &opts)
-        .expect("copy returns Ok with halted=true on halt");
+    let opts = CopyOptions::default();
+    let r = copy_with(&op, &blank_disc(sectors), &mut reader, &iso_path, &opts);
+    let r = r.value().expect("copy returns Ok with halted=true on halt");
 
     assert!(r.halted);
     assert!(!r.complete);
@@ -165,24 +160,21 @@ fn test_file_sector_reader_round_trip() {
 fn test_disc_copy_halts_promptly_on_failing_reader() {
     let sectors: u32 = 1024 * 1024; // 2 GB
 
-    let halt = Arc::new(AtomicBool::new(false));
+    let op = libfreemkv::Halt::new();
     let mut reads = 0;
     let mut reader = fn_reader(sectors, |_, _, _| {
         reads += 1;
-        halt.store(true, Ordering::Relaxed);
+        op.cancel();
         Err(medium_error())
     });
     let dir = tempfile::tempdir().unwrap();
     let iso_path = dir.path().join("d.iso");
-    let opts = CopyOptions {
-        halt: Some(halt.clone()),
-        ..multipass_opts()
-    };
+    let (disc, opts) = (blank_disc(sectors), multipass_opts());
 
     let t0 = Instant::now();
-    let r =
-        copy(&blank_disc(sectors), &mut reader, &iso_path, &opts).expect("copy returns Ok on halt");
+    let r = copy_with(&op, &disc, &mut reader, &iso_path, &opts);
     let elapsed = t0.elapsed();
+    let r = r.value().expect("copy returns Ok on halt");
 
     assert_eq!(reads, 1, "no read may follow the one that raised halt");
     // The cooldown after a failure (30 s on entry to a damage zone) must itself end on a halt.

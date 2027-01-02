@@ -27,7 +27,6 @@ pub(super) fn single_pass(
         decrypt: !job.raw,
         multipass: false,
         progress: Some(&bridge),
-        halt: None,
         keys: job.keys.clone(),
     };
     let cr = match (scope, opts.resume_sweep) {
@@ -44,7 +43,6 @@ pub(super) fn single_pass(
                 batch_sectors: None,
                 skip_on_error: false,
                 progress: copy_opts.progress,
-                halt: copy_opts.halt.clone(),
                 keys: copy_opts.keys.clone(),
             };
             let scope = scope.map(crate::recovery::sector_scope_to_bytes);

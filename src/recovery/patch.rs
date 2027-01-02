@@ -100,7 +100,7 @@ struct PatchCtx<'a, 'o> {
     opts: &'a PatchOptions<'o>,
     // Index into `disc.titles` of the title progress reports as the main one; `None`: title 0.
     main_title: Option<usize>,
-    // The op's cancellation (with `opts.halt`) and the libfreemkv token that follows it.
+    // The op's cancellation and the libfreemkv token that follows it.
     halt: &'a EngineHalt<'a>,
     lib: &'a libfreemkv::halt::Halt,
     total_bytes: u64,
@@ -256,7 +256,7 @@ impl PatchCtx<'_, '_> {
         };
 
         // Pass-local cancel latch: the tick's `should_cancel()` answer reaches the handlers
-        // through it even with no `opts.halt`. `Arc` so it doubles as a `Halt` when unset.
+        // through it even with no op token. `Arc` so it doubles as a `Halt` when unset.
         let pass_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // Halt token for the sends below: the op's when wired, not the pass latch — a
@@ -309,7 +309,7 @@ impl PatchCtx<'_, '_> {
                 reader: &mut *self.reader,
                 sink: &mut sink,
                 now: &Instant::now,
-                // The latch, not `opts.halt` directly: it carries BOTH the
+                // The latch, not the op token directly: it carries BOTH the
                 // external token (mirrored above) and the front-end's
                 // `should_cancel()` answer from the progress tick.
                 halt: Some(pass_cancel.as_ref()),
@@ -513,7 +513,7 @@ pub fn bytes_bad_in_title_from_mapfile(
 // `NonTrimmed` regions are usually sweep skip-ahead overshoot that reads straight back, so
 // taking them first recovers the bulk of the disc in the first minutes.
 //
-// It runs under `halt`, which already holds `opts.halt`, reporting `main_title` (an index
+// It runs under `halt`, reporting `main_title` (an index
 // into `disc.titles`; `None`: title 0) as the main title in its progress.
 // `scope` limits it to a staging's sectors when the map records none (see `scope_of_pass`).
 pub(crate) fn patch_titled(
@@ -697,9 +697,8 @@ fn patch_linked(
     }
 
     // The handler chain sizes the reads. `block_sectors` (at least 1) and `reverse` only pick the
-    // reported PassKind; `full_recovery` is only logged.
+    // reported PassKind.
     let initial_batch = initial_batch_of(opts);
-    let recovery = opts.full_recovery;
 
     tracing::info!(
         target: "freemkv::disc",
@@ -713,9 +712,9 @@ fn patch_linked(
         target: "freemkv::disc",
         phase = "patch.start",
         block_sectors = initial_batch,
-        recovery,
+        recovery = true,
         reverse = opts.reverse,
-        wedged_threshold = opts.wedged_threshold,
+        wedged_threshold = 50,
         num_ranges = bad_ranges.len(),
         work_total,
         bytes_good_start = bytes_good_before,

@@ -236,28 +236,27 @@ fn a_stopped_sweep_that_cannot_save_in_time_reports_the_saved_counts() {
     let td = tempfile::tempdir().unwrap();
     let iso = td.path().join("slow-save.iso");
     let map = saved_image(&iso, &[(32, 32)], SectorStatus::NonTried);
-    let flag = Arc::new(AtomicBool::new(false));
-    let (stop, stalled) = (flag.clone(), map.clone());
+    let op = libfreemkv::Halt::new();
+    let (stop, stalled) = (op.clone(), map.clone());
     let mut go = None;
     let mut reader = Clean {
         each: Duration::ZERO,
         on_read: || {
             go.get_or_insert_with(|| stall_the_next_save(&stalled));
-            stop.store(true, Ordering::SeqCst);
+            stop.cancel();
         },
     };
     let opts = crate::SweepOptions {
         resume: true,
         skip_on_error: true,
         batch_sectors: Some(32),
-        halt: Some(flag),
         ..Default::default()
     };
     let disc = crate::recovery::sweep_contract_tests::disc(64);
-    let r = crate::sweep(&disc, &mut reader, &iso, &opts);
+    let r = crate::test_api::sweep_with(&op, &disc, &mut reader, &iso, &opts);
     let saved = Mapfile::load(&map).unwrap().stats();
     release(go.expect("one read"), &map);
-    let r = r.expect("a Stop is not a failure");
+    let r = r.value().expect("a Stop is not a failure");
     assert!(r.halted && !r.complete, "{r:?}");
     assert_eq!(saved.bytes_good, 32 * SECTOR);
     assert_eq!(r.bytes_good, saved.bytes_good);
@@ -271,8 +270,8 @@ fn a_stopped_patch_that_cannot_save_in_time_reports_the_saved_counts() {
     let iso = td.path().join("slow-save-patch.iso");
     let bad: Vec<(u64, u64)> = (0..32).map(|i| (i * 2, 1)).collect();
     let map = saved_image(&iso, &bad, SectorStatus::NonTrimmed);
-    let flag = Arc::new(AtomicBool::new(false));
-    let (stop, stalled) = (flag.clone(), map.clone());
+    let op = libfreemkv::Halt::new();
+    let (stop, stalled) = (op.clone(), map.clone());
     let go = Mutex::new(None);
     // Stops once a recovered sector has reached the consumer's map.
     let events = |e: &libfreemkv::Event<'_>| {
@@ -281,20 +280,20 @@ fn a_stopped_patch_that_cannot_save_in_time_reports_the_saved_counts() {
         {
             let mut go = go.lock().unwrap();
             go.get_or_insert_with(|| stall_the_next_save(&stalled));
-            stop.store(true, Ordering::SeqCst);
+            stop.cancel();
         }
     };
     let mut reader = Clean {
         each: Duration::from_millis(40),
         on_read: || {},
     };
-    let opts = crate::PatchOptions::for_patch_pass(false, Some(&events), Some(flag));
+    let opts = crate::PatchOptions::for_patch_pass(false, Some(&events));
     let disc = crate::recovery::sweep_contract_tests::disc(64);
-    let r = crate::patch(&disc, &mut reader, &iso, &opts);
+    let r = crate::test_api::patch_with(&op, &disc, &mut reader, &iso, &opts);
     let saved = Mapfile::load(&map).unwrap().stats();
     let go = go.lock().unwrap().take();
     release(go.expect("a tick after the first recovery"), &map);
-    let r = r.expect("a Stop is not a failure");
+    let r = r.value().expect("a Stop is not a failure");
     assert!(r.halted, "{r:?}");
     assert_eq!(saved.bytes_good, 32 * SECTOR);
     assert_eq!(r.bytes_good, saved.bytes_good);
@@ -419,7 +418,7 @@ fn a_stopped_pass_reports_the_counts_of_one_save() {
         }),
     };
     let halt = crate::EngineHalt::new(&op, None).with_watched_sink(&sink);
-    let opts = crate::PatchOptions::for_patch_pass(false, None, None);
+    let opts = crate::PatchOptions::for_patch_pass(false, None);
     let out = crate::recovery::patch_titled(&d, &mut reader, &iso, &opts, &halt, None, None)
         .expect("a Stop is not an error");
     assert!(out.halted);

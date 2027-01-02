@@ -883,7 +883,7 @@ fn prep_patch(iso: &std::path::Path, image: &[u8], bad: &[(u32, u32)]) {
 fn patch_opts<'a>(keys: KeyRing) -> freemkv_engine::test_api::PatchOptions<'a> {
     freemkv_engine::test_api::PatchOptions {
         keys: Some(keys),
-        ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None, None)
+        ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None)
     }
 }
 
@@ -951,7 +951,7 @@ fn an_unprovable_patch_refuses_up_front() {
         let map_before = std::fs::read(&map_path).unwrap();
         let opts = freemkv_engine::test_api::PatchOptions {
             keys,
-            ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None, None)
+            ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None)
         };
         let r = freemkv_engine::test_api::patch(&d, &mut MemDisc::new(&fx.source), &iso, &opts);
         let Err(err) = r else {
@@ -986,7 +986,7 @@ fn a_patch_blanks_a_unit_no_key_opens() {
     prep_patch(&iso, &fx.expected, &[(o, UNIT_SECTORS)]);
     let opts = freemkv_engine::test_api::PatchOptions {
         keys: Some(lazy),
-        ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None, None)
+        ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None)
     };
     let r = freemkv_engine::test_api::patch(&d, &mut MemDisc::new(&fx.source), &iso, &opts)
         .expect("an unopenable unit is blanked, never a stop");
@@ -1046,7 +1046,7 @@ fn a_patch_that_blanks_a_unit_is_not_complete_afterwards() {
     prep_patch(&iso, &fx.expected, &[(o, UNIT_SECTORS)]);
     let opts = freemkv_engine::test_api::PatchOptions {
         keys: Some(lazy),
-        ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None, None)
+        ..freemkv_engine::test_api::PatchOptions::for_patch_pass(true, None)
     };
     freemkv_engine::test_api::patch(&d, &mut MemDisc::new(&fx.source), &iso, &opts)
         .expect("an unopenable unit is blanked, never a stop");
