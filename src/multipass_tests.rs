@@ -3,7 +3,7 @@ use crate::DamageSeverity::{self, Clean, Cosmetic, Moderate, Serious};
 use crate::NoopSink;
 use crate::SectorStatus::{Finished, NonScraped, NonTried, NonTrimmed, Unreadable};
 use crate::test_api::{multipass_rip, multipass_rip_staged, multipass_rip_with};
-use crate::test_fixtures::{Runs, clean, dead_bus, edit_map, heals_after, marked, plant};
+use crate::test_fixtures::{Host, Runs, clean, dead_bus, edit_map, heals_after, marked, plant};
 use libfreemkv::{Disc, DiscTitle, Error, Halt, SectorSource};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -248,52 +248,6 @@ fn lost_bridge(lba: u32) -> Error {
 }
 
 // ── The front end's side ──
-
-/// A front end around `reader`: what it does before a patch pass, each time the reader is asked
-/// for, and when a transport is lost (`true`: it is back). Keeps the attempts it was asked about.
-struct Host<R> {
-    reader: R,
-    on_reader: Box<dyn FnMut()>,
-    on_patch: Vec<Box<dyn FnMut()>>,
-    on_lost: Box<dyn FnMut() -> bool>,
-    lost: Vec<u32>,
-}
-
-impl<R: SectorSource> Host<R> {
-    fn of(reader: R) -> Self {
-        Host {
-            reader,
-            on_reader: Box::new(|| {}),
-            on_patch: Vec::new(),
-            on_lost: Box::new(|| false),
-            lost: Vec::new(),
-        }
-    }
-
-    fn before_patch(mut self, f: impl FnMut() + 'static) -> Self {
-        self.on_patch.push(Box::new(f));
-        self
-    }
-
-    fn when_lost(mut self, f: impl FnMut() -> bool + 'static) -> Self {
-        self.on_lost = Box::new(f);
-        self
-    }
-}
-
-impl<R: SectorSource> PassHost for Host<R> {
-    fn reader(&mut self) -> &mut dyn SectorSource {
-        (self.on_reader)();
-        &mut self.reader
-    }
-    fn recover_transport(&mut self, attempt: u32, _e: &Error) -> bool {
-        self.lost.push(attempt);
-        (self.on_lost)()
-    }
-    fn before_patch(&mut self, _pass: u32) {
-        self.on_patch.iter_mut().for_each(|f| f());
-    }
-}
 
 /// LBA 1000 is bad; every read from the first patch pass on fails with `error`.
 fn fails_in_patch(mut error: impl FnMut() -> Error + Send + 'static) -> Host<impl SectorSource> {

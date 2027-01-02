@@ -851,6 +851,18 @@ pub(crate) fn branch_titles() -> Vec<libfreemkv::DiscTitle> {
         .collect()
 }
 
+/// Asserts that `$r` is `Err($error)`; `$case` names it in the message.
+macro_rules! assert_err {
+    ($r:expr, $error:pat) => {
+        assert_err!($r, $error, "")
+    };
+    ($r:expr, $error:pat, $($case:tt)+) => {{
+        let r = &$r;
+        assert!(matches!(r, Err($error)), "{} {r:?}", format_args!($($case)+));
+    }};
+}
+pub(crate) use assert_err;
+
 /// A disc of `sectors` sectors of `marker`, each starting with its own LBA (zeros alone for
 /// marker 0). A read `fail` answers with an error fails.
 pub(crate) fn marked(
@@ -943,6 +955,52 @@ pub(crate) fn edit_map(path: &Path, edit: impl FnOnce(&mut crate::Mapfile)) {
     let mut map = crate::Mapfile::load(path).unwrap();
     edit(&mut map);
     map.flush().unwrap();
+}
+
+/// A front end around `reader`: what it does before a patch pass, each time the reader is asked
+/// for, and when a transport is lost (`true`: it is back). Keeps the attempts it was asked about.
+pub(crate) struct Host<R> {
+    pub(crate) reader: R,
+    pub(crate) on_reader: Box<dyn FnMut()>,
+    pub(crate) on_patch: Vec<Box<dyn FnMut()>>,
+    pub(crate) on_lost: Box<dyn FnMut() -> bool>,
+    pub(crate) lost: Vec<u32>,
+}
+
+impl<R: SectorSource> Host<R> {
+    pub(crate) fn of(reader: R) -> Self {
+        Host {
+            reader,
+            on_reader: Box::new(|| {}),
+            on_patch: Vec::new(),
+            on_lost: Box::new(|| false),
+            lost: Vec::new(),
+        }
+    }
+
+    pub(crate) fn before_patch(mut self, f: impl FnMut() + 'static) -> Self {
+        self.on_patch.push(Box::new(f));
+        self
+    }
+
+    pub(crate) fn when_lost(mut self, f: impl FnMut() -> bool + 'static) -> Self {
+        self.on_lost = Box::new(f);
+        self
+    }
+}
+
+impl<R: SectorSource> crate::PassHost for Host<R> {
+    fn reader(&mut self) -> &mut dyn SectorSource {
+        (self.on_reader)();
+        &mut self.reader
+    }
+    fn recover_transport(&mut self, attempt: u32, _e: &libfreemkv::Error) -> bool {
+        self.lost.push(attempt);
+        (self.on_lost)()
+    }
+    fn before_patch(&mut self, _pass: u32) {
+        self.on_patch.iter_mut().for_each(|f| f());
+    }
 }
 
 /// A clear disc of `titles`.
