@@ -14,6 +14,7 @@ project follows semantic versioning.
 
 - **A run takes the drive's host certificates from the same key sources as its keys, in the same order.** They came from the keydb in `KeyParamsData::cert_keydb`, also for a request that asks only the online service. That field is no longer read.
 - A keydb is read for host certificates only when a drive's scan needs one, no longer before every drive scan.
+- The engine builds with a libfreemkv whose file-system calls return an error type of their own, and whose `ContentFormat` may gain formats. A title of a format it does not know is timed like a DVD where its size or length is missing.
 
 ### Removed
 
